@@ -1,0 +1,15 @@
+{
+  "name": "agent-memory",
+  "version": "1.5.12",
+  "description": "跨 agent 持久记忆：项目/全局分域、事实层、关键词+向量召回、MEMORY.md 摘要",
+  "skills": "./skills",
+  "mcpServers": {
+    "agent-memory": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "<包目录>/engine/mcp-server.mjs"
+      ]
+    }
+  }
+}

@@ -1,0 +1,65 @@
+{
+  "version": "1.5.12",
+  "note": "安装器复制清单的唯一事实源。install.ps1、selfcheck-package.mjs、change-gate.mjs、delivery-sandbox.mjs 共用；新增/删除运行时要复制的项，先改本文件。",
+  "dirs": [
+    "engine",
+    "gui",
+    "models",
+    "node_modules",
+    "runtime",
+    "skills",
+    "adapters",
+    "tests",
+    "tools",
+    "licenses"
+  ],
+  "files": [
+    "local-memory.ts",
+    "package.json",
+    "package-lock.json",
+    "project-meta.json",
+    "install.ps1",
+    "uninstall.ps1",
+    "README.md",
+    "PLAN.md",
+    "CHANGELOG.md",
+    "VERSIONING.md",
+    "LICENSE",
+    "1.4.8-ACCEPTANCE.md",
+    "REVIEW-{{version}}.md",
+    "consistency.json",
+    "THIRD-PARTY-NOTICES.md",
+    "SBOM.json",
+    "engine/mcp-plugins.mjs",
+    "engine/mcp-github.mjs",
+    "engine/mcp-hosts.mjs",
+    "engine/jsonc.mjs",
+    "engine/consistency.mjs"
+  ],
+  "optionalFiles": [
+    "install.sh",
+    "memory.sh",
+    "start-gui.sh",
+    "linux-setup.sh",
+    "start-mcp-http.cmd"
+  ],
+  "entrypoints": [
+    "memory.cmd",
+    "start-gui.cmd",
+    "start-mcp-http.cmd"
+  ],
+  "runtimeChecks": [
+    "tools/change-gate.mjs",
+    "tools/selfcheck-package.mjs",
+    "tools/install-manifest.json",
+    "REVIEW-{{version}}.md"
+  ],
+  "packageChecks": [
+    "runtime/win32-x64/node.exe"
+  ],
+  "loomyShim": "adapters/loomy/agent-memory-loomy.mjs",
+  "loomyPlugin": "adapters/loomy/plugin/agent-memory-loomy.mjs",
+  "cleanup": [
+    ".test-sandbox"
+  ]
+}

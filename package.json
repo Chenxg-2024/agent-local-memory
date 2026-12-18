@@ -1,0 +1,42 @@
+{
+  "name": "agent-local-memory",
+  "version": "1.5.12",
+  "private": true,
+  "description": "opencode v2 原生本地记忆插件：跨会话持久化用户消息与工具调用摘要，分项目域/全局域隔离，事实层长存不衰减，每次模型请求前按关键词+语义向量混合召回注入 <memory> 上下文。单文件、无构建；向量召回为可选依赖（onnxruntime-node），缺失时自动退回纯关键词模式。",
+  "type": "module",
+  "main": "./local-memory.ts",
+  "exports": {
+    ".": "./local-memory.ts"
+  },
+  "engines": {
+    "opencode": ">=2.0.0",
+    "node": ">=22.5.0"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": ">=2 <3"
+  },
+  "peerDependenciesMeta": {
+    "@opencode/plugin": {
+      "optional": true
+    }
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Chenxg-2024/agent-local-memory.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Chenxg-2024/agent-local-memory/issues"
+  },
+  "homepage": "https://github.com/Chenxg-2024/agent-local-memory#readme",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "memory",
+    "local-memory",
+    "cross-session"
+  ],
+  "optionalDependencies": {
+    "onnxruntime-node": "^1.31.1"
+  }
+}

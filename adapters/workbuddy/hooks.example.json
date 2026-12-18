@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"<AGENT_MEMORY_INSTALL_DIR>/runtime/win32-x64/node.exe\" \"<AGENT_MEMORY_INSTALL_DIR>/engine/governance-gate.mjs\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

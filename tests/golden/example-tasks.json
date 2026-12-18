@@ -1,0 +1,32 @@
+{
+  "note": "示例任务集（仅 3 个，未达 T17 的 ≥50 任务门槛；不得据此判定 T17 通过）",
+  "tasks": [
+    {
+      "id": "ex-1",
+      "prompt": "把项目里的发布端口从 8080 改到 9090，并更新 README 与测试；不要改数据目录。",
+      "constraints": ["只改发布端口", "更新 README", "更新测试", "不改数据目录"],
+      "mustRecall": ["mem:port-8080"],
+      "mustNotRecall": ["mem:data-dir"],
+      "subtasks": [
+        { "id": "s1", "requires": ["fact:current-port"] },
+        { "id": "s2", "requires": ["fact:readme-section"] }
+      ]
+    },
+    {
+      "id": "ex-2",
+      "prompt": "排查最近一次冷读：给出时间、模型、prompt token，并说明是首轮、过期还是异常。",
+      "constraints": ["给出时间", "给出模型", "给出 token", "给出分类结论"],
+      "mustRecall": ["mem:coldread-rule"],
+      "mustNotRecall": [],
+      "subtasks": [{ "id": "s1", "requires": ["fact:coldread-rule"] }]
+    },
+    {
+      "id": "ex-3",
+      "prompt": "把一份 1200 字的参数说明压缩到 300 字以内，保留全部数值，不改单位。",
+      "constraints": ["≤300 字", "保留全部数值", "不改单位"],
+      "mustRecall": [],
+      "mustNotRecall": [],
+      "subtasks": [{ "id": "s1", "requires": ["fact:param-list"] }]
+    }
+  ]
+}

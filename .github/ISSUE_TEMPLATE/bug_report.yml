@@ -1,0 +1,47 @@
+name: Bug report
+description: Report a reproducible bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not include memory contents, logs with personal paths, or host configuration dumps. For security issues see SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: "1.5.12"
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host / environment
+      placeholder: "OpenCode / Codex / WorkBuddy / Pi / Loomy / CLI / GUI, OS"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. ..."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context
+      description: Sanitized logs or snippets only

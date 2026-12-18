@@ -1,0 +1,119 @@
+---
+name: project-governance
+description: 项目治理入口：项目新增、资产变更、根目录整理、规范调整、交付前检查时，按六目录归位并生成/更新 AGENTS.md、progress.md、docs/资产台账.md，运行 memory governance check（覆盖率 missing=0、ghost=0）；未通过不得写 pass、不得称完成。适用于 OpenCode/WorkBuddy/Codex/Pi。
+version: 1.5.12
+priority: 2
+category: "项目治理"
+---
+
+# project-governance 使用规范
+
+## 何时必须使用
+
+- 新项目初始化。
+- 资产新增、修改、移动、改名、删除。
+- 根目录整理、六目录归位。
+- `progress.md` 或 `docs/资产台账.md` 补登。
+- 规范、模板、流程变更。
+- 交付前治理检查。
+
+只要命中以上任一条，必须先加载本 skill，再动文件；不得先写后补。
+
+## 文档/运行时/安装包一致性（P0）
+
+- 代码、运行时、安装包、配置、命令行/MCP 工具任一变化，**同一轮**必须更新受影响的 `README.md`、`SKILL.md`、`PLAN.md`、`DESIGN.md`/`MCP-SETUP.md`、`CHANGELOG.md`、版本清单。
+- 旧版本文档必须移入 `history/`，或在标题/首 20 行标 `[历史归档]`（frontmatter `status: archived` 亦可）；不得与现行文档混放。
+- 交付前必须运行 `memory governance consistency --project <root>`；未通过不得写 pass、不得交付。
+- “代码改完、文档没跟上”视为任务未完成，不是后续优化；不得用“后续补文档”收尾。
+
+## 三件套
+
+| 文件 | 作用 | 必须包含 |
+|---|---|---|
+| `AGENTS.md` | 唯一治理入口 | 版本行、必读顺序、四条 P0、项目边界、六目录、禁止 |
+| `progress.md` | 唯一进度事实源 | 15 列表头、五维、标题版本号、基线 7 字段、证据格式 |
+| `docs/资产台账.md` | 唯一资产登记与变更追溯 | 12 列表头、有效性五值、变更记录 7 列、临时件删行、7 天归档、分片查询 |
+
+## 六目录
+
+| 目录 | 内容 |
+|---|---|
+| `docs/` | 约束、设计、资产台账、progress-detail、评审、说明 |
+| `history/` | 历史版本、旧文档、旧包、台账归档 |
+| `trash/` | 无用/待删/已否决资产 |
+| `scripts/` | 安装、构建、检查、迁移、工具脚本 |
+| `output/` | 构建产物、导出、报告、最终 zip |
+| `programfiles/` | 项目基础/原始文件、插件源码包、第三方运行时 bundle |
+
+根目录只允许 `AGENTS.md`、`progress.md` 两个文件与上述六目录；`.git`、`.gitignore`、`governance.json` 视为基础设施。
+
+代码项目（npm/pip 等）可在 `governance.json` 的 `rootFiles` 追加根文件（如 `package.json`、`README.md`、`install.ps1`）：只允许纯文件名、最多 20 项、默认两文件始终保留；`init --root-files a,b,c` 可直接写入。追加的根文件纳入覆盖率，必须登记台账。
+
+### 父子项目（各管各）
+
+- 独立根 = `AGENTS.md` + `progress.md` + `docs/资产台账.md` 三件套齐全；只建 `AGENTS.md` 会向上吸附父根。
+- 父根只治理自己的一摊；扫描遇到独立子根整目录跳过，不登记子项目内部文件；台账只登记“子项目指针”（位置=子项目 `AGENTS.md`）。
+- 子根自己管自己；不读/不改父项目或其他项目治理文件；跨项目操作先问用户。
+
+## 命令
+
+> `{GOVERNANCE}` 是安装器注入的稳定入口绝对路径（内部解析 `runtime.json` 并调 `engine/cli.mjs`）；未安装运行时则退出码 2。找不到入口时先用 `memory`，再提示安装。**只复制 SKILL.md 不构成可执行复用**：独立复用需要“运行时 + `bin/governance.mjs`”。
+
+```text
+{GOVERNANCE} init       --project <dir> --name <name> [--version 1.5.4] [--root-files a,b,c] [--json]
+{GOVERNANCE} sync       --project <dir> --change <manifest.json> [--json]
+{GOVERNANCE} check      --project <dir> [--no-coverage] [--json]
+{GOVERNANCE} classify   --path <path> [--json]
+{GOVERNANCE} upgrade    --project <dir> [--apply] [--json]
+memory ledger scan|snapshot|query|json|check-json|add|move|delete|archive ...
+memory rollback         --list | --to <runtime-*>
+python -X utf8 tools/doc/ledger_query.py --project <dir> --list
+python -X utf8 tools/doc/ledger_query.py --project <dir> --query <关键词>
+python -X utf8 tools/doc/ledger_query.py --project <dir> --anchor "#脚本"
+```
+
+## 执行步骤
+
+1. 识别项目根、变更类型、目标路径；读根 `governance.json` 确认 `roots`/`skip`/`bundles`/`rootFiles`。独立根=三件套齐全；父根只登记子项目指针，不扫描/登记子项目内部文件；子根不读/不改父根。
+2. **冻结文件清单**：变更前先列当前文件系统清单（新项目=现有全部文件；旧项目整顿=存量文件），以文件系统为准，不靠记忆。
+3. 运行 `{GOVERNANCE} classify --path <path>`，确认六目录归位；`target` 为空时停止，列候选让人工决定。
+4. 运行 `{GOVERNANCE} init`（新项目；代码项目加 `--root-files package.json,README.md,...`）或 `init --adopt`（旧项目存量接入，自动盘点并登记）或 `sync`（变更 manifest）；不覆盖已有三件套。旧项目四条 P0 过时用 `{GOVERNANCE} upgrade`（默认 dry-run）。
+5. 检查 `AGENTS.md`：版本号、四条 P0、六目录、禁止项齐全。
+6. 检查 `progress.md`：15 列表头、标题版本号、基线 7 字段；生成器只写待复核行，不代填 `pass`。
+7. 检查 `docs/资产台账.md`：12 列、有效性五值、同资产一条、移动/改名更新原行、普通删除保留原行、临时件清理删行并登记审计。
+8. **逐文件登记**：把第 2 步清单与台账“位置”列做差集；第三方/生成物/归档可按 bundle，但 bundle 必须写明覆盖范围。新增文件当轮登记，删除文件保留原行改有效性。
+9. 运行 `{GOVERNANCE} check --project <dir>`：必须 `missing=0`、`ghost=0`；失败立即停止，不覆盖、不删除、不交卷。补台账阶段可用 `--no-coverage` 只查格式，交付前必须去掉该参数跑完整 check。
+10. 成功：把命令、输出、哈希写入 `progress.md` 证据列；同步更新台账与文档；`memory ledger json` 重新生成 `docs/资产台账.json`（生成物，不手改）。
+
+## 禁止
+
+- 不根据文件名猜目录；无法判定就停下问人。
+- 不自动标 `pass`；`pass` 必须独立会话复核。
+- 不删除历史资产；普通删除保留原行并改有效性。
+- 不把“已更新/已同步/全绿”当证据。
+- 不在根目录新增文件。
+- 不跳过 `governance check`。
+- 父项目不扫描、不登记子项目内部文件；子项目不向上吸附父根。
+- 不把进度、待拍板、资产路径、临时状态写入记忆。
+
+## 验收
+
+```text
+{GOVERNANCE} check --project <dir> --json
+node tests/governance.mjs
+node tests/governance-rootfiles.mjs
+node tests/governance-isolation.mjs
+node tests/governance-gate.mjs
+node tests/ledger.mjs
+node tests/plan-selfcheck.mjs
+```
+
+通过判据：`check` 返回 `ok=true`、`errors=[]`；`tests/governance.mjs` 输出 `GOVERNANCE OK`；`tests/plan-selfcheck.mjs` 结构断言全过。
+
+## 失败处理
+
+- `exists:`：已有三件套，改用 `sync`，不得覆盖。
+- `根目录出现未归位项`：先 `classify` 归位，再 `check`。
+- `台账找不到资产`：停止，人工核对名称/位置，不静默新增重复行。
+- `P0 条款缺失`：从 `docs/PLAN.md` 0A.2 复制四条原文，不得改写。
+- 任何失败都记 `FAIL`/`BLOCKED`，不写 `pass`。

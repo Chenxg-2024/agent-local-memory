@@ -1,0 +1,66 @@
+# Installation
+
+## Requirements
+
+- Node.js **>= 22.5.0** (system or bundled in the installer package)
+- Windows 10/11 (PowerShell 5.1+), Linux, or macOS
+
+## Windows installer package
+
+If a release installer ZIP is published on GitHub Releases, download it and expand it (the archive name varies by release), then:
+
+```powershell
+Expand-Archive .\<release>.zip -DestinationPath .\agent-local-memory
+cd .\agent-local-memory
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Yes
+```
+
+> This public repository carries source only and does not include the bundled Node.js runtime or ONNX models. A separately published installer package must be prepared from source and must not include private/client-specific skills or internal documents.
+
+Common flags:
+
+| Flag | Effect |
+|---|---|
+| `-Target all|opencode|codex|workbuddy|pi|loomy|hermes` | Limit host registration |
+| `-DryRun` | Print plan only, no writes |
+| `-UseBundledNode` | Force bundled Node.js even when system Node.js >= 22.5.0 exists |
+| `-WithMcp` | Also register MCP server entries where supported |
+| `-NoElevate` | Do not request elevation |
+| `-NoGuiRestart` | Do not replace/restart the GUI process |
+
+### Node runtime policy
+
+1. Installer checks `node` on PATH; if version >= 22.5.0, it uses system Node and skips copying `runtime/win32-x64/node.exe`.
+2. A marker `runtime/system-node.json` records the absolute Node path and version snapshot; `runtime/node-run.cmd` invokes that path.
+3. If system Node is missing/too old (or `-UseBundledNode`), the bundled `node.exe` is copied and used; any stale system marker is removed.
+4. On upgrade from a bundled install, the old `runtime/win32-x64/node.exe` is removed only when no known host config references it; otherwise it is retained with a warning for compatibility.
+5. `memory doctor` reports `system-node-unavailable` if the recorded system Node later disappears or drops below 22.5.0.
+
+To switch back to the bundled runtime: rerun the installer with `-UseBundledNode`.
+
+## Linux / macOS
+
+```bash
+sh ./install.sh --yes
+# or force bundled runtime (if present in package):
+sh ./install.sh --yes --bundled-node
+```
+
+The shell installer follows the same system-first policy, writes `runtime/system-node.json` and `runtime/node-run.sh`, and updates launchers to point to the selected Node.
+
+## Uninstall
+
+- Run `uninstall.ps1` / `uninstall.sh` (inside the installed runtime or package) to remove installer-written host configuration and runtime copies.
+- Memory data under `~/.agent-memory` is **kept by default**; purge only with the explicit purge flag after reading the script.
+
+## Verification
+
+```text
+memory --version
+memory doctor --json
+memory logs status --json
+```
+
+## Manual/dev install
+
+The source tree does not include `node_modules/`, `models/`, or `runtime/`. For a source checkout, use Node.js >= 22.5.0 and `npm install --omit=optional` (or full `npm install` for vector recall).
