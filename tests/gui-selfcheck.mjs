@@ -116,8 +116,9 @@ try {
     JSON.stringify((pj.items || []).find((x) => x.id === pj.currentPid) || null),
   );
 } finally {
-  child.kill();
+  try { child.kill("SIGKILL"); } catch {}
 }
 
 console.log(fail ? "GUI SELFCHECK FAIL(" + fail + ")" : "GUI SELFCHECK OK");
+if (typeof process.reallyExit === "function") process.reallyExit(fail ? 1 : 0);
 process.exit(fail ? 1 : 0);
