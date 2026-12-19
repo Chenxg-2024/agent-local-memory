@@ -107,9 +107,21 @@ function toast(text, bad) {
   document.body.appendChild(el);
   setTimeout(() => el.remove(), 2600);
 }
+let MODAL_PREV_FOCUS = null;
+let MODAL_ON_ESC = null;
+function modalFocusables(box) {
+  if (!box) return [];
+  return Array.from(box.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')).filter((el) => !el.disabled && el.offsetParent !== null);
+}
 function closeModal() {
   const m = $("#modal");
+  const wasOpen = !!(m && m.style.display !== "none" && m.innerHTML);
   if (m) { m.style.display = "none"; m.innerHTML = ""; }
+  MODAL_ON_ESC = null;
+  if (wasOpen && MODAL_PREV_FOCUS && document.contains(MODAL_PREV_FOCUS)) {
+    try { MODAL_PREV_FOCUS.focus({ preventScroll: true }); } catch {}
+  }
+  MODAL_PREV_FOCUS = null;
 }
 // 1.5.7：行内操作统一用可控菜单（原生 select 在部分环境点开后立即收起）。
 // 点击按钮展开、点页面其他位置或 Esc 收起；fixed 定位避免被表格滚动容器裁剪。
@@ -189,9 +201,16 @@ function restoreModalSize(box) {
 }
 function modal(title, html, opts) {
   const m = $("#modal");
+  const wasVisible = !!(m && m.style.display !== "none" && m.innerHTML);
+  if (!wasVisible) {
+    const ae = document.activeElement;
+    MODAL_PREV_FOCUS = ae && ae !== document.body ? ae : null;
+  }
+  MODAL_ON_ESC = null;
   m.style.display = "block";
   const wide = opts && opts.wide ? " wide" : "";
-  m.innerHTML = `<div class="alm-mask" data-act="close"></div><div class="alm-modal${wide}"><div class="alm-modal-hd"><b>${esc(title)}</b><span class="alm-modal-hd-actions"><button class="icon-btn" data-act="max" title="最大化">⤢</button><button class="icon-btn" data-act="close">×</button></span></div><div class="alm-modal-bd">${html}</div></div>`;
+  const xwide = opts && opts.xwide ? " xwide" : "";
+  m.innerHTML = `<div class="alm-mask" data-act="close"></div><div class="alm-modal${wide}${xwide}" role="dialog" aria-modal="true" aria-label="${esc(title)}" tabindex="-1"><div class="alm-modal-hd"><b>${esc(title)}</b><span class="alm-modal-hd-actions"><button class="icon-btn" data-act="max" title="最大化">⤢</button><button class="icon-btn" data-act="close">×</button></span></div><div class="alm-modal-bd">${html}</div></div>`;
   const box = m.querySelector(".alm-modal");
   restoreModalSize(box);
   if (box) {
@@ -204,19 +223,52 @@ function modal(title, html, opts) {
         timer = setTimeout(() => saveModalSize(box), 200);
       }).observe(box);
     } catch {}
+    setTimeout(() => {
+      if (!box || !document.contains(box)) return;
+      const bodyFirst = modalFocusables(box.querySelector(".alm-modal-bd"))[0];
+      const target = bodyFirst || modalFocusables(box)[0] || box;
+      try { target.focus({ preventScroll: true }); } catch {}
+    }, 0);
   }
 }
+
+// 1.5.13（联合终稿 v3）：模态键盘可访问性——Esc 关闭/取消、Tab 焦点陷阱（按 e.code 判定，避免点号访问键名字面）。
+document.addEventListener("keydown", (e) => {
+  const m = $("#modal");
+  const box = m && m.style.display !== "none" ? m.querySelector(".alm-modal") : null;
+  if (!box) return;
+  if (e.code === "Escape") {
+    e.preventDefault();
+    if (typeof MODAL_ON_ESC === "function") { const fn = MODAL_ON_ESC; MODAL_ON_ESC = null; fn(); }
+    else closeModal();
+    return;
+  }
+  if (e.code === "Tab") {
+    const list = modalFocusables(box);
+    if (!list.length) { e.preventDefault(); try { box.focus(); } catch {} return; }
+    const first = list[0];
+    const last = list[list.length - 1];
+    const active = document.activeElement;
+    if (e.shiftKey) {
+      if (active === first || active === box || !box.contains(active)) { e.preventDefault(); last.focus(); }
+    } else if (active === last || active === box || !box.contains(active)) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+});
 
 // 统一危险确认：删除类操作必须显式警告，默认「取消」。
 function warnConfirm(title, message, confirmText) {
   return new Promise((resolve) => {
     modal(title, `<div class="alm-item" style="background:#fff7ed;border-color:#fed7aa"><b style="color:#9a3412">⚠ 此操作不可撤销</b><p style="color:#9a3412;margin-bottom:0">${esc(message)}</p></div>
       <div class="alm-modal-ft" style="padding:12px 0 0"><button class="btn" id="wcCancel">取消</button><button class="btn primary" id="wcOk" style="background:#dc2626;border-color:#dc2626">${esc(confirmText || "确认删除")}</button></div>`);
-    const done = (v) => { closeModal(); resolve(v); };
+    const done = (v) => { MODAL_ON_ESC = null; closeModal(); resolve(v); };
     $("#wcCancel").onclick = () => done(false);
     $("#wcOk").onclick = () => done(true);
     const mask = document.querySelector("#modal .alm-mask");
     if (mask) mask.onclick = () => done(false);
+    MODAL_ON_ESC = () => done(false);
   });
 }
 function dateStr(d) {
@@ -522,8 +574,40 @@ async function runLadder() {
   } catch (err) { toast("蒸馏失败: " + err.message, true); }
 }
 
-/** 1.5.13 合并界面：全局清单 + P0 候确认 + 隔离候选 + 待裁决冲突 → 一张表（类别列区分；展开为多张字段表格）。 */
-async function runMergedP0View() {
+/** 1.5.13 合并界面（apple-design 风格）：全局清单 + 待确认候选 + 已隔离候选 + 待裁决冲突 → 一张可勾选、可批量、表头吸顶、可展开多张字段表的表格。 */
+const MV_UI_KEY = "alm.mergedP0View.v2";
+let MV_ACTIVE = null;
+let MV_STORAGE_BOUND = false;
+function mvBindStorage() {
+  if (MV_STORAGE_BOUND || typeof window === "undefined") return;
+  MV_STORAGE_BOUND = true;
+  window.addEventListener("storage", (ev) => {
+    if (!MV_ACTIVE || ev["key"] !== MV_UI_KEY) return;
+    try {
+      const j = ev.newValue ? JSON.parse(ev.newValue) : null;
+      if (j && (j.mode === "all" || j.mode === "none" || j.mode === "custom") && j.open && typeof j.open === "object") {
+        MV_ACTIVE.ui.mode = j.mode;
+        MV_ACTIVE.ui.open = Object.assign({}, j.open);
+        MV_ACTIVE.applyExpand();
+      }
+    } catch {}
+  });
+}
+function mvLoadUi() {
+  try {
+    const raw = window.localStorage.getItem(MV_UI_KEY);
+    const j = raw ? JSON.parse(raw) : null;
+    if (j && (j.mode === "all" || j.mode === "none" || j.mode === "custom") && j.open && typeof j.open === "object") {
+      return { mode: j.mode, open: Object.assign({}, j.open) };
+    }
+  } catch {}
+  return { mode: "none", open: {} };
+}
+function mvSaveUi(ui) {
+  try { window.localStorage.setItem(MV_UI_KEY, JSON.stringify(ui)); } catch {}
+}
+
+async function runMergedP0View(carry = {}) {
   let gt, candRes, confRes;
   try {
     [gt, candRes, confRes] = await Promise.all([api("/api/global-triage"), api("/api/p0/candidates"), api("/api/p0/conflicts")]);
@@ -536,13 +620,15 @@ async function runMergedP0View() {
   const cands = Array.isArray(candRes.candidates) ? candRes.candidates : [];
   const quars = Array.isArray(candRes.quarantinedCandidates) ? candRes.quarantinedCandidates : [];
   const conflicts = (Array.isArray(confRes.conflicts) ? confRes.conflicts : []).filter((c) => c && c.resolved === false && c.a && c.b);
+  const loadedUi = mvLoadUi();
+
   const statusOfGlobal = (x) => {
-    if (x.disabled === true) return { label: "已忽略（停用·可恢复）", full: "已忽略（停用·可恢复）", cls: "warn" };
+    if (x.disabled === true) return { label: "已忽略", full: "已忽略（停用·可恢复）", cls: "warn" };
     const p = Number(x.priority);
     if (p === 0) return { label: "已是 P0", full: "已是 P0（每轮注入）", cls: "ok" };
-    if (x.status === "legacyIron" || (x.iron === true && p >= 1 && p <= 4)) return { label: "旧铁律·仍每轮生效", full: "旧铁律·仍每轮生效", cls: "info" };
-    if (x.status === "p6" || p === 6) return { label: "P6 归档·不注入", full: "P6 归档·不注入", cls: "muted" };
-    if (x.status === "p5" || p === 5) return { label: "P5 摘要·不注入", full: "P5 摘要·不注入", cls: "muted" };
+    if (x.status === "legacyIron" || (x.iron === true && p >= 1 && p <= 4)) return { label: "旧铁律", full: "旧铁律（仍每轮生效）", cls: "info" };
+    if (x.status === "p6" || p === 6) return { label: "P6 归档", full: "P6 归档（不注入）", cls: "muted" };
+    if (x.status === "p5" || p === 5) return { label: "P5 摘要", full: "P5 摘要（不注入）", cls: "muted" };
     if (x.status === "triage" || (p >= 1 && p <= 4)) return { label: "待处理", full: "待处理（未生效）", cls: "warn" };
     return { label: "其他", full: "其他", cls: "muted" };
   };
@@ -559,9 +645,13 @@ async function runMergedP0View() {
   };
   const candSourceKind = (c) => (c.source === "import" ? (c.relation === "conflict" ? "导入冲突" : "导入重复") : (c.restoredFromQuarantine === true ? "蒸馏·已从隔离恢复" : "蒸馏"));
   const actionShort = (c) => (c.action === "conflict" ? "替换现有 P0" : c.action === "duplicate" ? "合并入现有 P0" : "新建全局 P0");
-  const confirmLabelOf = (c) => (c.action === "conflict" ? "确认替换 P0" : c.action === "duplicate" ? "确认合并到 P0" : "确认晋升 P0");
+  const confirmLabelOf = (c) => (c.action === "conflict" ? "确认替换" : c.action === "duplicate" ? "确认合并" : "确认晋升");
   const beforeShort = (c) => (c.source === "import" ? "暂存候选（未生效）" : (c.restoredFromQuarantine === true ? "隔离恢复候选（待确认）" : "当前 P1 · " + (c.scope || "project")));
   const fmTime = (ts) => (ts && Number(ts) > 0 ? new Date(Number(ts)).toLocaleString() : "—");
+  const clip = (s, n) => {
+    const t = String(s == null ? "" : s).replace(/\s+/g, " ").trim();
+    return t.length > n ? t.slice(0, Math.max(0, n - 1)) + "…" : t;
+  };
   const splitClauses = (text) => String(text || "").split(/[；;。]\n?|\n+/).map((s) => s.trim()).filter((s) => s.length > 1).slice(0, 8);
   const clausesTableHtml = (row, title, party, text, idBase) => {
     const segs = splitClauses(text);
@@ -587,16 +677,26 @@ async function runMergedP0View() {
       return `<tr>${preParty}<td>${i + 1}</td><td><code class="mv-mono">${esc(cid)}</code></td><td>${esc(seg)}</td><td>${esc(seg)}</td><td>${esc(type)}</td><td>${esc(conflictTxt)}</td><td>${esc(ref)}</td></tr>`;
     }).join("");
     const heads = (party ? ["方"] : []).concat(["序号", "条款 ID", "条款", "内容", "类型", "冲突", "来源 / 引用"]);
-    return `<table class="mv-table"><thead><tr><th colspan="${heads.length}" style="background:#e8eef7;color:#1e293b;text-align:left">${esc(title)}</th></tr></thead><thead><tr>${heads.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table>`;
+    return `<table class="mv-table mv-detail-table"><thead><tr><th colspan="${heads.length}">${esc(title)}</th></tr></thead><thead><tr>${heads.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table>`;
   };
-  const tableHtml = (title, heads, rowsHtml) => `<table class="mv-table"><thead><tr><th colspan="${heads.length}" style="background:#e8eef7;color:#1e293b;text-align:left">${esc(title)}</th></tr></thead><thead><tr>${heads.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rowsHtml || `<tr>${heads.map(() => "<td>—</td>").join("")}</tr>`}</tbody></table>`;
+  const tableHtml = (title, heads, rowsHtml) => `<table class="mv-table mv-detail-table"><thead><tr><th colspan="${heads.length}">${esc(title)}</th></tr></thead><thead><tr>${heads.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rowsHtml || `<tr>${heads.map(() => "<td>—</td>").join("")}</tr>`}</tbody></table>`;
   const tdRow = (cells) => `<tr>${cells.map((c) => `<td>${c === "" || c == null ? "—" : c}</td>`).join("")}</tr>`;
 
   const rows = [];
-  for (const x of items) rows.push({ rk: String(x.id || ""), kind: "global", cat: "全局条目", item: x });
-  for (const c of cands) rows.push({ rk: String(c.id || ""), kind: "cand", cat: "待确认候选", item: c });
-  for (const q of quars) rows.push({ rk: String(q.id || ""), kind: "iso", cat: "已隔离候选", item: q });
-  for (const c of conflicts) rows.push({ rk: "conflict:" + String(c.a) + "::" + String(c.b), kind: "conflict", cat: "待裁决冲突", item: c });
+  for (const x of items) rows.push({ rk: "g:" + String(x.id || ""), kind: "global", cat: "全局条目", item: x });
+  for (const c of cands) rows.push({ rk: "c:" + String(c.id || ""), kind: "cand", cat: "待确认候选", item: c });
+  for (const q of quars) rows.push({ rk: "q:" + String(q.id || ""), kind: "iso", cat: "已隔离候选", item: q });
+  for (const c of conflicts) rows.push({ rk: "f:" + [String(c.a || ""), String(c.b || "")].sort().join("|"), kind: "conflict", cat: "待裁决冲突", item: c });
+  // 联合终稿 v3：上次全部展开但本次行数>30 时降级折叠并提示（不改写 localStorage，用户显式点全部展开才展开）。
+  let capNotice = false;
+  let ui = loadedUi;
+  if (loadedUi.mode === "all" && rows.length > 30) {
+    capNotice = true;
+    ui = { mode: "none", open: {} };
+  }
+  const carrySel = carry && carry.selected instanceof Set ? carry.selected : new Set();
+  const selected = new Set();
+  for (const rk of carrySel) if (rows.some((r) => r.rk === rk)) selected.add(rk);
 
   const viewOf = (row) => {
     const it = row.item;
@@ -607,21 +707,27 @@ async function runMergedP0View() {
       const levels = [4, 5, 6].filter((lv) => lv > curPrio);
       const tags = Array.isArray(it.tags) ? it.tags : [];
       const isIron = tags.map((t) => String(t).toLowerCase()).includes("iron");
+      const lowValue = it.lowValue === true;
+      const lowValueReason = String(it.lowValueReason || "");
       let before = "当前 P" + curPrio + " · 待处理";
       let after = "设为 P0 或降级/忽略/删除";
-      if (si.label === "已忽略（停用·可恢复）") { before = "已忽略（停用）"; after = "恢复启用或删除"; }
+      if (si.label === "已忽略") { before = "已忽略（停用）"; after = "恢复启用或删除"; }
       else if (si.label === "已是 P0") { before = "已是 P0 · 每轮注入"; after = "可降级/忽略/删除"; }
       else if (si.cls === "info") { before = "旧铁律 P" + curPrio + " · 仍每轮生效"; after = "可降级(P5+停注)/忽略/删除"; }
-      else if (si.label === "P6 归档·不注入" || si.label === "P5 摘要·不注入") { before = "P" + curPrio + " 归档 · 不注入"; after = "可忽略/删除"; }
+      else if (si.label === "P6 归档" || si.label === "P5 摘要") { before = "P" + curPrio + " 归档 · 不注入"; after = "可忽略/删除"; }
       return {
-        cat: "全局条目", id: String(it.id), idSub: String(it.kind || "note") + " · global", prio: curPrio, prioText: "",
-        titleMain: it.title || "(无标题)", titleSub: fmTime(it.ts), source: it.source || "—",
-        before, after, status: si.label, statusHtml: statusPill(it), conflict: null, levels, isIron,
+        cat: "全局条目", id: String(it.id), idSub: String(it.kind || "note") + " · global", prio: curPrio, prioText: "P" + curPrio,
+        titleLine: String(it.title || "").trim(), content: String(it.text || "").trim(), source: it.source || "—",
+        before, after, status: lowValue ? (curPrio === 0 ? "低价值·已是 P0（建议降级）" : "低价值·不可升 P0") : si.label,
+        statusHtml: lowValue ? mvPill(curPrio === 0 ? "⚠ 低价值·已是 P0" : "低价值·不可升 P0", "#fef3c7", "#92400e") : statusPill(it),
+        conflict: null, levels, isIron, lowValue, lowValueReason, lowValueManual: it.lowValueManual === true,
       };
     }
     if (row.kind === "cand") {
       const c = it;
       const cf = c.conflict || { hasConflict: false, duplicateCount: 0, conflictCount: 0, matches: [], summary: "" };
+      const lowValue = c.lowValue === true;
+      const lowValueReason = String(c.lowValueReason || "");
       const conflict = {
         label: cf.hasConflict ? "有冲突" : (cf.duplicateCount ? "重复/相似" : "未冲突"),
         cls: cf.hasConflict ? "bad" : (cf.duplicateCount ? "warn" : "ok"),
@@ -630,44 +736,54 @@ async function runMergedP0View() {
         summary: cf.summary || "",
       };
       return {
-        cat: "待确认候选", id: String(c.id), idSub: String(c.kind || "fact") + " · " + String(c.scope || "project"), prio: 1, prioText: "",
-        titleMain: c.theme || "(无主题)", titleSub: c.title || "", source: candSourceKind(c),
-        before: beforeShort(c), after: actionShort(c), status: "待确认", statusHtml: mvPill("待确认", "#ede9fe", "#6d28d9"), conflict,
+        cat: "待确认候选", id: String(c.id), idSub: String(c.kind || "fact") + " · " + String(c.scope || "project"), prio: 1, prioText: "P1→P0",
+        titleLine: "主题：" + String(c.theme || c.title || "—"), content: String(c.text || c.excerpt || "").trim(), source: candSourceKind(c),
+        before: beforeShort(c), after: actionShort(c), status: lowValue ? "低价值·不可升 P0" : "待确认",
+        statusHtml: lowValue ? mvPill("低价值·不可升 P0", "#fef3c7", "#92400e") : mvPill("待确认", "#ede9fe", "#6d28d9"),
+        conflict, levels: [], isIron: false, lowValue, lowValueReason, lowValueManual: c.lowValueManual === true,
       };
     }
     if (row.kind === "iso") {
       const q = it;
+      const lowValue = q.lowValue === true;
+      const lowValueReason = String(q.lowValueReason || "");
       return {
-        cat: "已隔离候选", id: String(q.id), idSub: String(q.kind || "fact") + " · " + String(q.scope || "project"), prio: 1, prioText: "",
-        titleMain: q.theme || "(无主题)", titleSub: q.title || "", source: "隔离候选",
-        before: "隔离候选（未生效）", after: "恢复候选 / 直接晋升 P0", status: "已隔离", statusHtml: mvPill("已隔离", "#ffedd5", "#c2410c"), conflict: null,
+        cat: "已隔离候选", id: String(q.id), idSub: String(q.kind || "fact") + " · " + String(q.scope || "project"), prio: 1, prioText: "P1",
+        titleLine: "主题：" + String(q.theme || q.title || "—"), content: String(q.text || "").trim(), source: "隔离候选",
+        before: "隔离候选（未生效）", after: lowValue ? "低价值·不可直接晋升 P0（可恢复候选/暂缓/否决）" : "恢复候选 / 直接晋升 P0", status: lowValue ? "低价值·不可升 P0" : "已隔离",
+        statusHtml: lowValue ? mvPill("低价值·不可升 P0", "#fef3c7", "#92400e") : mvPill("已隔离", "#ffedd5", "#c2410c"), conflict: null, levels: [], isIron: false, lowValue, lowValueReason, lowValueManual: false,
       };
     }
     const c = it;
     return {
-      cat: "待裁决冲突", id: String(c.a) + " ↔ " + String(c.b), idSub: "L0/L1 冲突对", prio: null, prioText: "P" + (c.aPriority == null ? "-" : c.aPriority) + "↔P" + (c.bPriority == null ? "-" : c.bPriority),
-      titleMain: "A：" + String(c.aText || c.a || "").slice(0, 30), titleSub: "B：" + String(c.bText || c.b || "").slice(0, 30), source: "人工冲突",
-      before: "未裁决（互斥并存）", after: "人工裁决：保留一方/合并/暂缓/否决", status: "待裁决", statusHtml: mvPill("待裁决", "#fee2e2", "#b91c1c"),
+      cat: "待裁决冲突", id: String(c.a) + " ↔ " + String(c.b), idSub: "L0/L1 冲突对", prio: null,
+      prioText: "P" + (c.aPriority == null ? "-" : c.aPriority) + "↔P" + (c.bPriority == null ? "-" : c.bPriority),
+      titleLine: "冲突对 A ↔ B（相似度 " + String(c.similarity == null ? "—" : c.similarity) + "）",
+      content: "A：" + String(c.aText || c.a || "") + "\nB：" + String(c.bText || c.b || ""), source: "人工冲突",
+      before: "未裁决（互斥并存）", after: "人工裁决：保留一方/合并/暂缓/否决",
+      status: "待裁决", statusHtml: mvPill("待裁决", "#fee2e2", "#b91c1c"),
       conflict: { label: "冲突", cls: "bad", bg: "#fee2e2", fg: "#b91c1c", summary: "极性相反 · " + String(c.similarity == null ? "—" : c.similarity) },
+      levels: [], isIron: false, lowValue: false, lowValueReason: "", lowValueManual: false,
     };
   };
-  const opButtonHtml = (op) => `${op.pre || ""}<button class="btn${op.kind === "primary" ? " primary" : ""}${op.kind === "danger" ? " danger" : ""}" type="button" ${op.attrs}${op.disabled ? " disabled" : ""}>${esc(op.label)}</button>`;
+
+  const opButtonHtml = (op) => `<button class="mv-opbtn${op.kind === "primary" ? " primary" : ""}${op.kind === "danger" ? " danger" : ""}" type="button" ${op.attrs}${op.disabled ? " disabled" : ""}>${esc(op.label)}</button>`;
   const dropSelectHtml = (id, levels) => {
     if (!levels || !levels.length) return "";
     const lvLabel = (lv) => (lv === 4 ? "P4 明细" : lv === 5 ? "P5 摘要" : "P6 归档");
-    return `<select class="select" data-gt-level="${esc(id)}" title="选择降级目标层级（默认 P6）" style="width:auto;min-width:72px">${levels.map((lv) => `<option value="${lv}"${lv === 6 ? " selected" : ""}>${lvLabel(lv)}</option>`).join("")}</select>`;
+    return `<select class="select mv-level" data-gt-level="${esc(id)}" title="选择降级目标层级（默认 P6）">${levels.map((lv) => `<option value="${lv}"${lv === 6 ? " selected" : ""}>${lvLabel(lv)}</option>`).join("")}</select>`;
   };
   const opsOf = (row) => {
     const it = row.item;
+    const v = viewOf(row);
     if (row.kind === "global") {
-      const v = viewOf(row);
       const id = String(it.id);
       const stInfo = statusOfGlobal(it);
       const ops = [];
-      if (stInfo.label === "待处理") {
-        ops.push({ label: "设为铁律 P0", kind: "primary", attrs: `data-gt-promote="${esc(id)}" data-gt-tokens="${esc(String(Number(it.planTokens) || 0))}"`, cli: "memory priority " + id + " 0 --confirm" });
+      if (stInfo.label === "待处理" && !v.lowValue) {
+        ops.push({ label: "设为 P0", kind: "primary", attrs: `data-gt-promote="${esc(id)}" data-gt-tokens="${esc(String(Number(it.planTokens) || 0))}"`, cli: "memory priority " + id + " 0 --confirm" });
       }
-      if (v.levels.length) ops.push({ label: "降级", kind: "", attrs: `data-gt-downgrade="${esc(id)}"`, pre: dropSelectHtml(id, v.levels), cli: "memory priority " + id + " 4|5|6 --allow-global-non-p0" });
+      if (v.levels.length) ops.push({ label: "降级", kind: "", control: "level", levelId: id, levels: v.levels, cli: "memory priority " + id + " 4|5|6 --allow-global-non-p0" });
       if (it.disabled === true) ops.push({ label: "恢复启用", kind: "", attrs: `data-gt-restore="${esc(id)}"`, cli: "memory enable " + id });
       else ops.push({ label: "忽略", kind: "", attrs: `data-gt-ignore="${esc(id)}"`, cli: "memory disable " + id });
       ops.push({ label: "删除", kind: "danger", attrs: `data-gt-delete="${esc(id)}"`, cli: "memory forget " + id + " --confirm" });
@@ -679,8 +795,9 @@ async function runMergedP0View() {
       const rel = c.relation || "";
       const action = c.action || "";
       const textOk = String(c.text || c.excerpt || "").trim().length > 0;
+      const lowTip = c.lowValue === true ? ` title="${esc("低价值内容，不可晋升 P0：" + String(c.lowValueReason || ""))}"` : "";
       const ops = [
-        { label: confirmLabelOf(c), kind: "primary", attrs: `data-p0="confirm" data-id="${esc(id)}" data-rel="${esc(rel)}" data-action="${esc(action)}"`, disabled: !textOk, cli: "memory p0-candidates --confirm " + id },
+        { label: confirmLabelOf(c), kind: "primary", attrs: `data-p0="confirm" data-id="${esc(id)}" data-rel="${esc(rel)}" data-action="${esc(action)}"${lowTip}`, disabled: !textOk || c.lowValue === true, cli: "memory p0-candidates --confirm " + id },
         { label: "否决", kind: "danger", attrs: `data-p0="reject" data-id="${esc(id)}"`, cli: "memory p0-candidates --reject " + id },
         { label: "暂缓 7 天", kind: "", attrs: `data-p0="defer" data-id="${esc(id)}"`, cli: "memory p0-candidates --defer " + id + " --days 7" },
       ];
@@ -689,11 +806,13 @@ async function runMergedP0View() {
       return ops;
     }
     if (row.kind === "iso") {
+      const v = viewOf(row);
       const id = String(it.id);
-      return [
+      const ops = [
         { label: "恢复候选", kind: "", attrs: `data-pq-restore="${esc(id)}"`, cli: "memory p0-candidates --quarantine-restore " + id },
-        { label: "直接晋升 P0", kind: "primary", attrs: `data-pq-promote="${esc(id)}"`, cli: "memory p0-candidates --quarantine-promote " + id + " --confirm" },
       ];
+      if (!v.lowValue) ops.push({ label: "直接晋升 P0", kind: "primary", attrs: `data-pq-promote="${esc(id)}"`, cli: "memory p0-candidates --quarantine-promote " + id + " --confirm" });
+      return ops;
     }
     const c = it;
     return [
@@ -718,33 +837,28 @@ async function runMergedP0View() {
   };
   const refsTableHtml = (refs, title) => {
     const body = refs.length ? refs.map((r) => tdRow([`<code class="mv-mono">${esc(r.id)}</code>`, esc(r.text || "—"), esc(r.note || "—")])).join("") : tdRow(["—", "—", "无引用来源"]);
-    return tableHtml(title || "来源引用表", ["引用 ID", "引用内容", "说明"], body);
+    return tableHtml(title || "来源引用", ["引用 ID", "引用内容", "说明"], body);
   };
   const detailHtmlOf = (row) => {
     const v = viewOf(row);
     const it = row.item;
+    const kvTable = (title, rows) => `<table class="mv-table mv-detail-table"><thead><tr><th colspan="2">${esc(title)}</th></tr></thead><tbody>${rows.map(([k, val]) => `<tr><th class="mv-kv-k">${esc(k)}</th><td class="mv-kv-v">${val == null || val === "" ? "—" : val}</td></tr>`).join("")}</tbody></table>`;
     if (row.kind === "conflict") {
       const c = it;
       const aText = String(c.aText || c.a || "");
       const bText = String(c.bText || c.b || "");
-      const basic = tableHtml("冲突基本信息表", ["类别", "状态", "原因", "相似度", "极性", "判定口径"], tdRow(["待裁决冲突", "待裁决", `<code class="mv-mono">${esc(c.reason || "pending-manual-review")}</code>`, esc(String(c.similarity == null ? "—" : c.similarity)), "相反", "相似度≥0.85 且极性相反；未裁决前不修改/降级任何一方、不写入目标，只写 meta:rule:conflicts 待裁决"]));
       const cmpRows = [
         ["完整 ID", `<code class="mv-mono">${esc(c.a)}</code>`, `<code class="mv-mono">${esc(c.b)}</code>`],
-        ["类别", "已是 P0（L0 铁律）", "待确认候选（L1 另一方）"],
-        ["优先级", "P" + esc(String(c.aPriority == null ? "—" : c.aPriority)), "P" + esc(String(c.bPriority == null ? "—" : c.bPriority))],
-        ["类型", esc(c.aKind || "—"), esc(c.bKind || "—")],
-        ["作用域", esc(c.aScope || "—"), esc(c.bScope || "—")],
+        ["类别 / 优先级", "已是 P0 · P" + esc(String(c.aPriority == null ? "—" : c.aPriority)), "待确认候选 · P" + esc(String(c.bPriority == null ? "—" : c.bPriority))],
+        ["类型 / 作用域", esc(c.aKind || "—") + " · " + esc(c.aScope || "—"), esc(c.bKind || "—") + " · " + esc(c.bScope || "—")],
         ["来源", esc(c.aSource || "—"), esc(c.bSource || "—")],
-        ["条款 ID", `<code class="mv-mono">${esc(c.a + "#c1")}</code>`, `<code class="mv-mono">${esc(c.b + "#c1")}</code>`],
-        ["条款", esc(aText), esc(bText)],
-        ["内容", esc(aText), esc(bText)],
-        ["冲突分析", "互斥：极性相反（相似度 " + esc(String(c.similarity == null ? "—" : c.similarity)) + "）", "互斥：极性相反（相似度 " + esc(String(c.similarity == null ? "—" : c.similarity)) + "）"],
-        ["前 → 后", "保留 A：A 保持 P0", "保留 A：B 降为 P3 留痕；保留 B 时相反"],
-      ].map((r) => tdRow([`<b>${esc(r[0])}</b>`, r[1], r[2]])).join("");
-      const cmpHtml = tableHtml("冲突方对比表（字段 / A / B）", ["字段", "A", "B"], cmpRows);
-      const aClauses = clausesTableHtml(row, "A 条款清单表（序号 / 条款 ID / 条款 / 内容 / 类型 / 冲突 / 来源 / 引用）", "A", aText, c.a);
-      const bClauses = clausesTableHtml(row, "B 条款清单表（序号 / 条款 ID / 条款 / 内容 / 类型 / 冲突 / 来源 / 引用）", "B", bText, c.b);
-      return basic + cmpHtml + aClauses + bClauses + opsTableHtml(row);
+        ["条款内容", esc(aText), esc(bText)],
+        ["冲突判定", "极性与现行 P0 相反（相似度 " + esc(String(c.similarity == null ? "—" : c.similarity)) + "）", "未裁决前不修改/降级任何一方"],
+        ["前 → 后", "保留 A：A 保持 P0；B 降为 P3 留痕", "保留 B 时相反；合并/暂缓/否决 B 见操作"],
+      ].map((r) => `<tr><th class="mv-kv-k">${esc(r[0])}</th><td>${r[1]}</td><td>${r[2]}</td></tr>`).join("");
+      const cmp = `<table class="mv-table mv-detail-table"><thead><tr><th colspan="3">冲突对比</th></tr><tr><th>字段</th><th>A</th><th>B</th></tr></thead><tbody>${cmpRows}</tbody></table>`;
+      const cli = kvTable("操作与 CLI 等价命令", opsOf(row).map((op) => [op.label, `<code class="mv-mono">${esc(op.cli)}</code>`]));
+      return cmp + cli;
     }
     const isCand = row.kind === "cand";
     const isIso = row.kind === "iso";
@@ -754,100 +868,396 @@ async function runMergedP0View() {
     const tags = Array.isArray(it.tags) ? it.tags : [];
     const tagsHtml = tags.length ? tags.map((t) => `<span class="pill muted">#${esc(t)}</span>`).join(" ") : "—";
     const prioCell = row.kind === "global" ? "P" + esc(String(it.priority)) : (isCand ? "P1 → P0" : "P1");
-    const statusFull = row.kind === "global" ? statusOfGlobal(it).full : (isCand ? "待确认（未生效）" : "已隔离（未生效）");
+    const lowTxt = v.lowValue ? "低价值·不可升 P0：" + (v.lowValueReason || "疑似测试残留/占位内容") : "";
+    const statusFull = row.kind === "global" ? (v.lowValue ? lowTxt : statusOfGlobal(it).full) : (isCand ? (v.lowValue ? "待确认（" + lowTxt + "）" : "待确认（未生效）") : "已隔离（未生效）");
     const source = row.kind === "global" ? (it.source || "—") : (isCand ? candSourceKind(it) : "隔离候选");
     const timeOrStage = row.kind === "global" ? fmTime(it.ts) : (isCand ? "暂存候选（未生效）" : "隔离暂存（未生效）");
-    const basic = tableHtml("基本信息表",
-      ["完整 ID", "类别", "主题", "标题", "类型", "作用域", "优先级", "状态", "来源", "写入时间 / 暂存", "标签"],
-      tdRow([`<code class="mv-mono" style="word-break:break-all">${esc(String(it.id || ""))}</code>`, catPill(v.cat), esc(String(it.theme || "—")), esc(String(it.title || "(无标题)")), esc(String(it.kind || "fact")), esc(String(it.scope || (row.kind === "global" ? "global" : "project"))), prioCell, esc(statusFull), esc(source), esc(timeOrStage), tagsHtml]));
     const score = isCand && why.kind !== "import" ? String(why.score == null ? (it.score == null ? "—" : it.score) : why.score) : "—";
     const threshold = isCand && why.kind !== "import" ? String(why.threshold == null ? "—" : why.threshold) : "—";
     const refCount = isCand && why.kind !== "import" ? String(why.sourceCount == null ? refs.length : why.sourceCount) : "—";
-    const similarity = isCand && why.kind === "import" ? String(why.similarity == null ? (it.score == null ? "—" : it.score) : why.similarity) : "—";
-    const protect = isCand && why.kind === "import" ? (why.protected ? "是" : "否") : "—";
     const isoReason = isIso ? String(it.reason || "测试/合成特征") : (isCand && it.restoredFromQuarantine === true ? String(it.quarantineReason || "测试/合成特征") : "—");
-    const isoScore = isIso ? String(it.score == null ? "—" : it.score) : "—";
-    const srcType = isCand ? (why.kind === "import" ? "导入候选" : "蒸馏候选") : (isIso ? "隔离候选" : "全局条目");
-    const meta = tableHtml("评分与隔离表", ["价值分", "门槛", "引用数", "相似度", "保护条", "隔离原因", "原始评分", "来源类型"], tdRow([score, threshold, refCount, similarity, protect, isoReason, isoScore, srcType]));
-    const clausesHtml = clausesTableHtml(row, "条款清单表（序号 / 条款 ID / 条款 / 内容 / 类型 / 冲突 / 来源 / 引用）", null, String(it.text || ""), String(it.id || "item"));
     const cfQual = isCand ? (cf.hasConflict ? "冲突" : (cf.duplicateCount ? "重复/相似" : "未冲突")) : "—";
-    const cfSummary = isCand ? (cf.summary || "—") : (isIso ? "隔离候选未做冲突分析" : "全局清单条目未做冲突分析");
     const cfRule = isCand ? (cf.semantics || "—") : "—";
-    const summaryTbl = tableHtml("冲突汇总表与判定口径", ["定性", "冲突数", "重复数", "同主题数", "摘要", "判定口径"], tdRow([cfQual, isCand ? String(cf.conflictCount || 0) : "—", isCand ? String(cf.duplicateCount || 0) : "—", isCand ? String(cf.themeOnlyCount || 0) : "—", cfSummary, cfRule]));
-    const matches = isCand && Array.isArray(cf.matches) ? cf.matches : [];
-    const matchBody = matches.length ? matches.map((m) => tdRow([`<code class="mv-mono">${esc(m.id || "")}</code>`, esc(m.relation === "conflict" ? "冲突" : (m.relation === "duplicate" ? "重复/相似" : "同主题低相似")), esc(String(m.similarity == null ? "—" : m.similarity)), m.protected ? "是" : "否", esc(m.text || "")])).join("") : tdRow(["—", "—", "—", "—", isCand ? "无匹配现有 P0（未冲突）" : "未做冲突分析"]);
-    const matchTbl = tableHtml("冲突对象表（对象 ID / 关系 / 相似度 / 保护条 / 原文 / 说明）", ["对象 ID", "关系", "相似度", "保护条", "原文 / 说明"], matchBody);
-    const refsTbl = refsTableHtml(refs, "来源引用表（引用 ID / 引用内容 / 说明）");
+    const rows = [
+      ["完整 ID", `<code class="mv-mono" style="word-break:break-all">${esc(String(it.id || ""))}</code>`],
+      ["类别 / 优先级 / 状态", `${catPill(v.cat)} · ${esc(prioCell)} · ${esc(statusFull)}`],
+      ["标题", esc(String(it.title || "(无标题)"))],
+      ["来源 / 类型 / 作用域", `${esc(source)} · ${esc(String(it.kind || "fact"))} · ${esc(String(it.scope || (row.kind === "global" ? "global" : "project")))}`],
+      ["写入时间 / 暂存", esc(timeOrStage)],
+      ["标签", tagsHtml],
+    ];
+    if (isCand) rows.push(["评分 / 门槛 / 引用数", `${esc(score)} / ${esc(threshold)} / ${esc(refCount)}`], ["冲突分析", `${esc(cfQual)}${cf.summary ? " · " + esc(cf.summary) : ""}${cfRule !== "—" ? " · " + esc(cfRule) : ""}`]);
+    if (isIso) rows.push(["隔离原因", esc(isoReason)]);
+    if (v.lowValue) rows.push(["低价值原因", esc(v.lowValueReason || "低价值内容，不可晋升为 P0")]);
     const beforeTxt = row.kind === "global" ? ("当前：" + v.before) : (isCand ? (it.before || "暂存候选（未生效）") : ("隔离候选（未生效；命中：" + isoReason + "）"));
     const afterTxt = row.kind === "global" ? ("按操作处理：" + v.after) : (isCand ? (it.effect || "确认后按动作处理") : "恢复后进入待确认候选表；直接晋升需显式确认后写入全局 P0 并记审计。");
-    const ba = tableHtml("前 → 后表", ["前", "后"], tdRow([esc(beforeTxt), esc(afterTxt)]));
-    return basic + meta + clausesHtml + summaryTbl + matchTbl + refsTbl + ba + opsTableHtml(row);
+    const clauses = splitClauses(String(it.text || ""));
+    const clauseRows = (clauses.length ? clauses : ["—"]).map((seg, i) => [`条款 ${i + 1}`, esc(seg)]);
+    for (const r of refs) clauseRows.push([`引用 ${r.id}`, esc(r.text || "—")]);
+    clauseRows.push(["前 → 后", esc(beforeTxt + " → " + afterTxt)]);
+    clauseRows.push(["CLI 等价命令", opsOf(row).map((op) => `<code class="mv-mono">${esc(op.cli)}</code>`).join("<br>") || "—"]);
+    return kvTable("基本信息", rows) + kvTable("条款与依据", clauseRows);
   };
 
+  const views = new Map();
+  for (const r of rows) views.set(r.rk, viewOf(r));
+  const expandedOf = (rk) => ui.mode === "all" || (ui.mode === "custom" && ui.open[rk] === true);
+
+  const levelSelectHtml = (op) => `<select class="mv-opctrl mv-select" data-gt-level-select="${esc(op.levelId)}" title="选择降级目标（P4/P5/P6）"><option value="">降级…</option>${(op.levels || []).map((lv) => `<option value="${lv}">${lv === 4 ? "P4 明细" : lv === 5 ? "P5 摘要" : "P6 归档"}</option>`).join("")}</select>`;
   const rowsHtml = rows.map((row) => {
-    const v = viewOf(row);
+    const v = views.get(row.rk);
     const ops = opsOf(row);
-    const opsHtml = ops.map((op) => opButtonHtml(op)).join(" ");
-    const conflictCell = v.conflict ? `<div><span class="mv-pill" style="background:${v.conflict.bg};color:${v.conflict.fg}">${esc(v.conflict.label)}</span></div><div class="alm-hint">${esc(v.conflict.summary || "")}</div>` : '<span class="alm-hint">—</span>';
-    const main = `<tr data-mv-row="${esc(row.rk)}" data-mv-cat="${esc(row.cat)}" style="border-top:1px solid #e5e7eb;vertical-align:top">
-      <td style="width:32px"><button class="btn" type="button" data-mv-toggle="${esc(row.rk)}" aria-expanded="false">▸</button></td>
-      <td style="width:128px;word-break:break-all" class="mono"><code>${esc(v.id)}</code><div class="alm-hint">${esc(v.idSub)}</div></td>
-      <td style="width:88px">${catPill(v.cat)}</td>
-      <td style="width:58px">${v.prio == null ? `<span class="mv-pill" style="background:#fee2e2;color:#b91c1c">${esc(v.prioText)}</span>` : prioChip(v.prio)}</td>
-      <td style="min-width:110px"><b>${esc(v.titleMain)}</b><div class="alm-hint">${esc(v.titleSub || "—")}</div></td>
-      <td style="width:70px">${esc(v.source || "—")}</td>
-      <td style="width:150px"><div class="alm-hint">前：${esc(String(v.before).slice(0, 46))}</div><div class="alm-hint" style="color:#15803d">后：${esc(String(v.after).slice(0, 46))}</div></td>
-      <td style="width:110px">${conflictCell}</td>
-      <td style="width:88px">${v.statusHtml}</td>
-      <td style="width:220px"><div class="mv-opbar">${opsHtml}</div></td>
+    const opsHtml = ops.map((op) => (op.control === "level" ? levelSelectHtml(op) : opButtonHtml(op))).join("");
+    const titleDup = v.titleLine && v.content && (v.content === v.titleLine || v.content.indexOf(v.titleLine) === 0);
+    const titleHtml = v.titleLine && !titleDup ? `<div class="mv-title-hint" title="${esc(v.titleLine)}">${esc(clip(v.titleLine, 70))}</div>` : "";
+    const contentText = v.content || "";
+    const metaBits = [`<span class="mv-id-inline" title="${esc(v.id)}">${esc(v.id)}</span>`, `<span>${esc(v.source || "—")}</span>`];
+    if (v.conflict) metaBits.push(`<span>${esc(v.conflict.label)}</span>`);
+    const contentHtml = `${titleHtml}<div class="mv-content${contentText ? "" : " mv-content-empty"}" title="${esc(clip(contentText, 800))}"><div class="mv-clamp">${esc(clip(contentText, 300)) || "（无内容）"}</div></div><div class="mv-meta">${metaBits.join('<span class="mv-dot">·</span>')}</div>${v.lowValue ? `<div class="mv-low-note" title="${esc(v.lowValueReason || "")}">⚠ ${esc(v.lowValueReason || "低价值内容，不可升为 P0")}</div>` : ""}`;
+    const open = expandedOf(row.rk);
+    const main = `<tr class="mv-row${selected.has(row.rk) ? " is-sel" : ""}" data-mv-row="${esc(row.rk)}" data-mv-cat="${esc(row.cat)}">
+      <td class="mv-td-chk"><label class="mv-chk-hit"><input type="checkbox" class="mv-chk" data-mv-check="${esc(row.rk)}" ${selected.has(row.rk) ? "checked" : ""} aria-label="选择 ${esc(v.id)}" /></label></td>
+      <td class="mv-td-exp"><button class="mv-expbtn" type="button" data-mv-toggle="${esc(row.rk)}" aria-expanded="${open ? "true" : "false"}" aria-label="展开详情" title="展开 / 收起详情">${open ? "▾" : "▸"}</button></td>
+      <td class="mv-td-cat">${catPill(v.cat)}</td>
+      <td class="mv-td-prio"><span class="mv-prio">${esc(v.prioText)}</span></td>
+      <td class="mv-td-content">${contentHtml}</td>
+      <td class="mv-td-st">${v.statusHtml}</td>
+      <td class="mv-td-ops"><div class="mv-acts">${opsHtml}</div></td>
     </tr>`;
-    const detail = `<tr data-mv-detail="${esc(row.rk)}" style="display:none;background:#f8fafc"><td colspan="10" class="mv-detail">${detailHtmlOf(row)}</td></tr>`;
+    const detail = `<tr class="mv-detail-row" data-mv-detail="${esc(row.rk)}" style="display:${open ? "table-row" : "none"}"><td colspan="7" class="mv-detail">${detailHtmlOf(row)}</td></tr>`;
     return main + detail;
   }).join("");
 
   const budget = pc ? `P0 预算 ${pc.count} 条 · ${pc.p0Tokens}/${pc.p0Budget} tokens${pc.p0Over ? "（已超预算）" : ""}` : "";
   const total = rows.length;
-  const headHtml = `<div class="alm-item" style="background:#eff6ff;border-color:#bfdbfe;padding:6px 10px;line-height:1.5;font-size:11.5px">
-      <b>全局清单与 P0 候选（合并单表）</b> · 全局 ${Number(st.total || items.length)} 条（已是 P0 ${Number(st.p0 || 0)} · 旧铁律 ${Number(st.legacyIron || 0)} · 待处理 ${Number(st.triage || 0)} · P6 归档 ${Number(st.p6 || 0)} · 已忽略 ${Number(st.disabled || 0)}） · 待确认候选 ${cands.length} · 已隔离候选 ${quars.length} · 待裁决冲突 ${conflicts.length}${budget ? " · " + esc(budget) : ""}<br>
-      <span class="alm-hint">一张表按类别列区分：全局条目 / 待确认候选 / 已隔离候选 / 待裁决冲突；点 ▸ 展开多张字段表格（含操作与 CLI 表）；行内写操作二次确认并记审计。</span>
+  const headHtml = `<div class="mv-head">
+      <div class="mv-head-main mv-summary">
+        <button class="mv-tbtn" type="button" data-mv-all="expand">全部展开</button>
+        <button class="mv-tbtn" type="button" data-mv-all="collapse">全部折叠</button>
+        <span class="mv-count">共 ${total} 条</span>
+        <span class="mv-count">全局 ${items.length}</span>
+        <span class="mv-count">候选 ${cands.length}</span>
+        <span class="mv-count">隔离 ${quars.length}</span>
+        <span class="mv-count">冲突 ${conflicts.length}</span>
+        <span class="mv-count">已选 <b data-mv-selcount>0</b></span>
+      </div>
+      ${pc ? `<div class="mv-budget${pc.p0Over ? " over" : ""}">${esc(budget)}</div>` : ""}
     </div>
-    <div style="margin:6px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:11px">
-      <button class="btn" type="button" data-mv-all="expand">全部展开</button>
-      <button class="btn" type="button" data-mv-all="collapse">全部折叠</button>
-      <span class="pill muted">共 ${total} 行（一张表；类别列区分）</span>
-      <span class="mv-cli" style="flex:1;min-width:300px;line-height:1.5;color:#475569"><b>CLI 等价命令</b>（<code>memory help</code> 可查）：<code>memory list --scope global</code> · <code>memory priority &lt;id&gt; 0 --confirm</code> · <code>memory priority &lt;id&gt; 4|5|6 --allow-global-non-p0</code> · <code>memory disable &lt;id&gt;</code> / <code>memory enable &lt;id&gt;</code> · <code>memory forget &lt;id&gt; --confirm</code> · <code>memory p0-candidates</code> · <code>--confirm &lt;id|all&gt;</code> · <code>--reject/--undo-reject/--defer/--merge/--coexist</code> · <code>--quarantine-restore/--quarantine-reisolate &lt;id&gt;</code> · <code>--quarantine-promote &lt;id|all&gt; --confirm</code> · <code>memory conflicts</code> · <code>memory p0-candidates --resolve &lt;A&gt;,&lt;B&gt; --keep keep-a|keep-b|merge|defer|reject</code></span>
+    <div class="mv-bulk" data-mv-bulk style="display:none">
+      <span class="mv-bulk-label">批量操作</span>
+      <span class="mv-bulk-btns" data-mv-bulk-btns></span>
+      <button class="mv-linkbtn" type="button" data-mv-clear-sel>取消选择</button>
     </div>
-    <div style="overflow:auto;max-height:calc(92vh - 150px)">
-      <table class="mv-table" style="width:100%;border-collapse:collapse;font-size:12px">
+    <div class="mv-scroll">
+      <table class="mv-table mv-grid">
+        <colgroup>
+          <col class="mv-c-chk" /><col class="mv-c-exp" /><col class="mv-c-cat" /><col class="mv-c-prio" /><col class="mv-c-content" /><col class="mv-c-st" /><col class="mv-c-ops" />
+        </colgroup>
         <thead><tr>
-          <th style="width:32px">展</th><th style="width:128px">ID（独立列）</th><th style="width:88px">类别</th><th style="width:58px">优先级</th><th style="min-width:110px">主题 / 标题</th><th style="width:70px">来源</th><th style="width:150px">前 → 后</th><th style="width:110px">冲突分析</th><th style="width:88px">状态</th><th style="width:220px">操作</th>
+          <th class="mv-th-chk"><label class="mv-chk-hit"><input type="checkbox" class="mv-chk" data-mv-check-all aria-label="全选" title="全选 / 取消全选" /></label></th>
+          <th class="mv-th-exp" title="展开详情">展</th>
+          <th class="mv-th-cat">类别</th>
+          <th class="mv-th-prio">优先级</th>
+          <th class="mv-th-content">内容 / 标题 / ID</th>
+          <th class="mv-th-st">状态</th>
+          <th class="mv-th-ops">操作</th>
         </tr></thead>
-        <tbody>${rowsHtml || '<tr><td colspan="10" style="padding:16px;text-align:center;color:#64748b">没有全局条目、候选或待裁决冲突</td></tr>'}</tbody>
+        <tbody>${rowsHtml || '<tr><td colspan="7" style="padding:18px;text-align:center;color:#6e6e73">没有全局条目、候选或待裁决冲突</td></tr>'}</tbody>
       </table>
-    </div>`;
-  modal("全局清单与 P0 候选", headHtml, { wide: true });
+    </div>${capNotice ? `<div class="mv-cap-note">上次为全部展开（${total} 行超过 30），本次已自动折叠；点击「全部展开」可显式展开。</div>` : ""}`;
+  modal("全局清单与 P0 候选", headHtml, { wide: true, xwide: true });
+
+  const scrollEl = document.querySelector(".mv-scroll");
+  if (scrollEl && carry && Number(carry.scrollTop) > 0) scrollEl.scrollTop = Number(carry.scrollTop);
+  mvBindStorage();
 
   const findDetail = (rk) => Array.from(document.querySelectorAll("tr[data-mv-detail]")).find((tr) => tr.dataset.mvDetail === rk);
+  const applyExpand = () => {
+    document.querySelectorAll("tr[data-mv-detail]").forEach((tr) => {
+      const open = expandedOf(tr.dataset.mvDetail);
+      tr.style.display = open ? "table-row" : "none";
+    });
+    document.querySelectorAll("[data-mv-toggle]").forEach((b) => {
+      const open = expandedOf(b.dataset.mvToggle);
+      b.textContent = open ? "▾" : "▸";
+      b.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+  };
+  MV_ACTIVE = { ui, rows, applyExpand };
   document.querySelectorAll("[data-mv-toggle]").forEach((btn) => {
     btn.onclick = () => {
       const rk = btn.dataset.mvToggle;
-      const tr = findDetail(rk);
-      if (!tr) return;
-      const open = tr.style.display === "none";
-      tr.style.display = open ? "table-row" : "none";
-      btn.textContent = open ? "▾" : "▸";
-      btn.setAttribute("aria-expanded", open ? "true" : "false");
+      const cur = expandedOf(rk);
+      if (ui.mode === "all") {
+        ui.mode = "custom"; ui.open = {};
+        for (const r of rows) if (r.rk !== rk) ui.open[r.rk] = true;
+      } else if (ui.mode === "none") {
+        ui.mode = "custom"; ui.open = {};
+        if (!cur) ui.open[rk] = true;
+      } else {
+        if (cur) delete ui.open[rk]; else ui.open[rk] = true;
+      }
+      mvSaveUi(ui);
+      applyExpand();
     };
   });
   document.querySelectorAll("[data-mv-all]").forEach((btn) => {
     btn.onclick = () => {
       const expand = btn.dataset.mvAll === "expand";
-      document.querySelectorAll("tr[data-mv-detail]").forEach((tr) => { tr.style.display = expand ? "table-row" : "none"; });
-      document.querySelectorAll("[data-mv-toggle]").forEach((b) => { b.textContent = expand ? "▾" : "▸"; b.setAttribute("aria-expanded", expand ? "true" : "false"); });
+      ui.mode = expand ? "all" : "none"; ui.open = {};
+      mvSaveUi(ui);
+      applyExpand();
     };
   });
-  const askInView = async (...args) => { const okay = await warnConfirm(...args); if (!okay) setTimeout(runMergedP0View, 40); return okay; };
-  const reload = async () => { try { await loadStats(); await refreshP0Badge(); } catch {} setTimeout(runMergedP0View, 150); };
+  let lastScrollTop = 0;
+  const askInView = async (...args) => {
+    const sc = document.querySelector(".mv-scroll");
+    const keepScroll = sc ? sc.scrollTop : 0;
+    lastScrollTop = keepScroll;
+    const okay = await warnConfirm(...args);
+    if (!okay) setTimeout(() => runMergedP0View({ selected: new Set(selected), scrollTop: keepScroll }), 40);
+    return okay;
+  };
+  const reload = async (opts = {}) => {
+    const sc = document.querySelector(".mv-scroll");
+    const scrollTop = sc ? sc.scrollTop : 0;
+    try { await loadStats(); await refreshP0Badge(); } catch {}
+    const nextSel = opts.clearSel === true ? new Set() : new Set(selected);
+    setTimeout(() => runMergedP0View({ selected: nextSel, scrollTop }), 150);
+  };
+
+  // ── 勾选与批量操作 ──
+  const bulkBar = document.querySelector("[data-mv-bulk]");
+  const bulkBtns = document.querySelector("[data-mv-bulk-btns]");
+  const selCountEl = document.querySelector("[data-mv-selcount]");
+  const checkAll = document.querySelector("[data-mv-check-all]");
+  const rowByRk = new Map(rows.map((r) => [r.rk, r]));
+  const pickedRows = () => rows.filter((r) => selected.has(r.rk));
+  const bulkBtnHtml = (act, label, kind) => `<button class="mv-opbtn${kind === "primary" ? " primary" : ""}${kind === "danger" ? " danger" : ""}" type="button" data-mv-bulk-act="${esc(act)}">${esc(label)}</button>`;
+  const renderBulk = () => {
+    const picked = pickedRows();
+    const defs = [];
+    const addDef = (group, act, label, kind) => defs.push({ group, act, label, kind });
+    const g = picked.filter((r) => r.kind === "global");
+    const cp = picked.filter((r) => r.kind === "cand");
+    const ip = picked.filter((r) => r.kind === "iso");
+    const xp = picked.filter((r) => r.kind === "conflict");
+    const gElig = g.filter((r) => !views.get(r.rk).lowValue && statusOfGlobal(r.item).label === "待处理");
+    const cElig = cp.filter((r) => !views.get(r.rk).lowValue && String(r.item.text || r.item.excerpt || "").trim());
+    const iElig = ip.filter((r) => !views.get(r.rk).lowValue);
+    if (gElig.length) addDef("全局", "bulk-promote", "设为 P0", "primary");
+    if (g.some((r) => Number(r.item.priority) !== 6)) addDef("全局", "bulk-demote", "降为 P6", "");
+    if (g.some((r) => r.item.disabled !== true)) addDef("全局", "bulk-ignore", "忽略", "");
+    if (g.some((r) => r.item.disabled === true)) addDef("全局", "bulk-restore", "恢复启用", "");
+    if (g.length) addDef("全局", "bulk-delete", "删除", "danger");
+    if (cElig.length) addDef("候选", "bulk-confirm", "确认晋升", "primary");
+    if (cp.length) { addDef("候选", "bulk-reject", "否决", "danger"); addDef("候选", "bulk-defer", "暂缓 7 天", ""); }
+    if (ip.length) addDef("隔离", "bulk-q-restore", "恢复候选", "");
+    if (iElig.length) addDef("隔离", "bulk-q-promote", "直接晋升", "danger");
+    if (xp.length) addDef("冲突", "bulk-conflict-defer", "暂缓", "");
+    if (selCountEl) selCountEl.textContent = String(picked.length);
+    if (bulkBar) bulkBar.style.display = picked.length ? "flex" : "none";
+    if (bulkBtns) {
+      let html = "";
+      let lastGroup = "";
+      for (const d of defs) {
+        if (d.group !== lastGroup) { html += `<span class="mv-bulk-grp">${esc(d.group)}</span>`; lastGroup = d.group; }
+        html += bulkBtnHtml(d.act, d.label, d.kind);
+      }
+      bulkBtns.innerHTML = html;
+    }
+    if (checkAll) {
+      checkAll.checked = rows.length > 0 && picked.length === rows.length;
+      checkAll.indeterminate = picked.length > 0 && picked.length < rows.length;
+    }
+  };
+  document.querySelectorAll("[data-mv-check]").forEach((cb) => {
+    cb.onchange = () => {
+      const rk = cb.dataset.mvCheck;
+      if (cb.checked) selected.add(rk); else selected.delete(rk);
+      const tr = cb.closest("tr");
+      if (tr) tr.classList.toggle("is-sel", cb.checked);
+      renderBulk();
+    };
+  });
+  if (checkAll) {
+    checkAll.onchange = () => {
+      selected.clear();
+      document.querySelectorAll("[data-mv-check]").forEach((cb) => {
+        cb.checked = checkAll.checked;
+        if (checkAll.checked) selected.add(cb.dataset.mvCheck);
+        const tr = cb.closest("tr");
+        if (tr) tr.classList.toggle("is-sel", checkAll.checked);
+      });
+      renderBulk();
+    };
+  }
+  const clearSel = document.querySelector("[data-mv-clear-sel]");
+  if (clearSel) clearSel.onclick = () => {
+    selected.clear();
+    document.querySelectorAll("[data-mv-check]").forEach((cb) => { cb.checked = false; const tr = cb.closest("tr"); if (tr) tr.classList.remove("is-sel"); });
+    renderBulk();
+  };
+  renderBulk();
+  if (bulkBtns) bulkBtns.onclick = async (ev) => {
+    const b = ev.target.closest("[data-mv-bulk-act]");
+    if (!b) return;
+    const act = b.dataset.mvBulkAct || "";
+    const picked = pickedRows();
+    const g = picked.filter((r) => r.kind === "global");
+    const cp = picked.filter((r) => r.kind === "cand");
+    const ip = picked.filter((r) => r.kind === "iso");
+    const xp = picked.filter((r) => r.kind === "conflict");
+    const lowG = g.filter((r) => views.get(r.rk).lowValue);
+    const lowC = cp.filter((r) => views.get(r.rk).lowValue || !String(r.item.text || r.item.excerpt || "").trim());
+    const lowI = ip.filter((r) => views.get(r.rk).lowValue);
+    const errText = (e) => String((e && e.message) || e || "未知错误");
+    const failKeep = (msg) => {
+      toast(msg, true);
+      if (!document.querySelector(".alm-modal .mv-grid")) setTimeout(() => runMergedP0View({ selected: new Set(selected), scrollTop: lastScrollTop }), 50);
+    };
+    const loopPatch = async (list, patchBody, okMsg) => {
+      let okN = 0, failN = 0;
+      for (const r of list) { try { await api("/api/memories/" + encodeURIComponent(String(r.item.id)), { method: "PATCH", body: JSON.stringify(patchBody) }); okN++; } catch { failN++; } }
+      if (okN > 0) { toast(failN ? `${okMsg} ${okN} 条，失败 ${failN} 条` : `${okMsg} ${okN} 条`, failN > 0); reload({ clearSel: true }); }
+      else failKeep(`${okMsg}失败：0/${list.length} 条`);
+    };
+    if (act === "bulk-promote") {
+      const elig = g.filter((r) => !views.get(r.rk).lowValue && statusOfGlobal(r.item).label === "待处理");
+      if (!elig.length) return failKeep("所选全局条目无可设为 P0 的条目（已是 P0、已忽略或低价值）");
+      const ids = elig.map((r) => String(r.item.id));
+      const excludeNote = lowG.length ? `已自动排除 ${lowG.length} 条低价值条目（不可升 P0）。` : "";
+      const curTok = pc ? Number(pc.p0Tokens || 0) : 0;
+      const budgetTok = pc ? Number(pc.p0Budget || 2400) : 2400;
+      const addTok = elig.reduce((s, r) => s + (Number(r.item.planTokens) || 0), 0);
+      const over = curTok + addTok > budgetTok;
+      const budgetNote = pc ? `当前 P0 ${Number(pc.count || 0)} 条 · ${curTok}/${budgetTok} tokens；本次新增 ${ids.length} 条预计 +${Math.round(addTok)} → 约 ${Math.round(curTok + addTok)}/${budgetTok}${over ? "（预计超出预算：仍可写入但将标红 p0Over 告警，不静默截断）" : ""}。` : "";
+      const ok = await askInView(over ? "批量设为铁律 P0（预计超出预算）" : "批量设为铁律 P0", `将把所选 ${ids.length} 条全局条目设为 P0 铁律（每轮 system 注入本机所有会话）。${excludeNote}${budgetNote}确认？`, over ? `仍设为 P0（${ids.length} 条）` : `设为 P0（${ids.length} 条）`);
+      if (!ok) return;
+      try {
+        const res = await api("/api/memory/priority", { method: "POST", body: JSON.stringify({ ids, level: 0, confirm: true }) });
+        toast(`已设为 P0：${Number((res && res.changed) || 0)}/${ids.length} 条`);
+        reload({ clearSel: true });
+      } catch (e) { failKeep("批量设为 P0 失败（整批不写，已保留勾选）：" + errText(e)); }
+      return;
+    }
+    if (act === "bulk-demote") {
+      const ids = g.filter((r) => Number(r.item.priority) !== 6).map((r) => String(r.item.id));
+      if (!ids.length) return failKeep("所选全局条目已是 P6 归档");
+      const ok = await askInView("批量降级全局条目为 P6", `将把所选 ${ids.length} 条全局条目降级为 P6 索引/归档（不再自动注入；原本是 P0 或旧铁律的将不再每轮 system 注入）。确认？`, `降为 P6（${ids.length} 条）`);
+      if (!ok) return;
+      try {
+        const res = await api("/api/memory/priority", { method: "POST", body: JSON.stringify({ ids, level: 6, allowGlobalNonP0: true }) });
+        toast(`已降级为 P6：${Number((res && res.changed) || 0)}/${ids.length} 条`);
+        reload({ clearSel: true });
+      } catch (e) { failKeep("批量降级失败（整批不写，已保留勾选）：" + errText(e)); }
+      return;
+    }
+    if (act === "bulk-ignore") {
+      const list = g.filter((r) => r.item.disabled !== true);
+      if (!list.length) return failKeep("所选全局条目均已是忽略（停用）状态");
+      const ok = await askInView("批量忽略（停用）全局条目", `将停用所选 ${list.length} 条全局记忆：不删除、不迁移，停用后不再注入/召回；可随时在清单中恢复启用。确认？`, `忽略（${list.length} 条）`);
+      if (!ok) return;
+      return loopPatch(list, { disabled: true }, "已忽略");
+    }
+    if (act === "bulk-restore") {
+      const list = g.filter((r) => r.item.disabled === true);
+      if (!list.length) return failKeep("所选全局条目没有处于忽略（停用）状态的");
+      const ok = await askInView("批量恢复启用全局条目", `将恢复启用所选 ${list.length} 条已忽略（停用）的全局记忆：恢复后按原优先级注入/召回。确认？`, `恢复启用（${list.length} 条）`);
+      if (!ok) return;
+      return loopPatch(list, { disabled: false }, "已恢复启用");
+    }
+    if (act === "bulk-delete") {
+      const ids = g.map((r) => String(r.item.id));
+      if (!ids.length) return;
+      const p0Ids = g.filter((r) => Number(r.item.priority) === 0).map((r) => String(r.item.id));
+      const idsText = ids.slice(0, 20).join("、") + (ids.length > 20 ? ` … 共 ${ids.length} 条` : "");
+      const ok = await askInView("批量删除全局条目", `将删除所选 ${ids.length} 条全局记忆：${idsText}。删除前会自动生成一份可恢复的部分备份。确认删除？`, `删除 ${ids.length} 条`);
+      if (!ok) return;
+      if (p0Ids.length > 0 || ids.length > 5) {
+        const need = `删除 ${ids.length} 条`;
+        const answer = window.prompt(`所选含 P0 ${p0Ids.length} 条 / 共 ${ids.length} 条（含 P0 或超过 5 条需二次确认）。请输入「${need}」确认：`);
+        if (answer !== need) return failKeep("已取消批量删除（确认文本不匹配）");
+      }
+      try {
+        const res = await api("/api/memories/delete", { method: "POST", body: JSON.stringify({ ids }) });
+        if ((state.items || []).some((x) => ids.includes(String(x.id)))) { try { await loadRows(); } catch {} }
+        toast("已删除 " + Number((res && res.removed) || 0) + " 条（已生成部分备份）");
+        reload({ clearSel: true });
+      } catch (e) { failKeep("批量删除失败：" + errText(e)); }
+      return;
+    }
+    if (act === "bulk-confirm") {
+      const elig = cp.filter((r) => !views.get(r.rk).lowValue && String(r.item.text || r.item.excerpt || "").trim());
+      if (!elig.length) return failKeep("所选候选均为低价值内容或无正文，不可晋升 P0");
+      const ids = elig.map((r) => String(r.item.id));
+      const excludeNote = lowC.length ? `已自动排除 ${lowC.length} 条低价值/无正文候选（不可升 P0）。` : "";
+      const hasConflict = elig.some((r) => r.item.relation === "conflict" || r.item.action === "conflict");
+      const ok = await askInView(hasConflict ? "批量确认候选（含替换现有 P0）" : "批量确认晋升 P0 候选", `将确认所选 ${ids.length} 条候选：普通候选新建全局 P0 铁律（原 P1 降为 P3）；重复候选并入现有 P0；冲突候选替换现有 P0（原 P0 降为 P3，保护条需显式替换）。${excludeNote}继续？`, `确认 ${ids.length} 条`);
+      if (!ok) return;
+      try {
+        const res = await api("/api/p0/candidates/confirm", { method: "POST", body: JSON.stringify({ ids, confirm: true, replace: hasConflict }) });
+        const rs = (res && res.results) || [];
+        const okN = rs.filter((x) => x && x.ok).length;
+        const bad = rs.find((x) => x && !x.ok);
+        if (okN > 0) {
+          toast(bad ? `已处理 ${okN}/${rs.length} 条；失败：${bad.error || "未知"}${bad.detail ? "（" + bad.detail + "）" : ""}` : `已处理 ${okN} 条候选`, !!bad);
+          reload({ clearSel: true });
+        } else failKeep("批量确认失败：0/" + ids.length + " 条" + (bad ? "（" + (bad.error || "未知") + (bad.detail ? "：" + bad.detail : "") + "）" : ""));
+      } catch (e) { failKeep("批量确认失败或部分失败：" + errText(e)); }
+      return;
+    }
+    if (act === "bulk-reject") {
+      const ids = cp.map((r) => String(r.item.id));
+      if (!ids.length) return;
+      const ok = await askInView("批量否决 P0 候选", `将否决所选 ${ids.length} 条候选（不再提示；可用 CLI --undo-reject 撤销）。确认？`, `否决（${ids.length} 条）`);
+      if (!ok) return;
+      try { await api("/api/p0/candidates/reject", { method: "POST", body: JSON.stringify({ ids }) }); toast(`已否决 ${ids.length} 条候选`); reload({ clearSel: true }); } catch (e) { failKeep("批量否决失败：" + errText(e)); }
+      return;
+    }
+    if (act === "bulk-defer") {
+      const ids = cp.map((r) => String(r.item.id));
+      if (!ids.length) return;
+      const ok = await askInView("批量暂缓 P0 候选 7 天", `将把所选 ${ids.length} 条候选暂缓 7 天（期间不再提示）。确认？`, `暂缓 7 天（${ids.length} 条）`);
+      if (!ok) return;
+      try { await api("/api/p0/candidates/defer", { method: "POST", body: JSON.stringify({ ids, days: 7 }) }); toast(`已暂缓 ${ids.length} 条候选 7 天`); reload({ clearSel: true }); } catch (e) { failKeep("批量暂缓失败：" + errText(e)); }
+      return;
+    }
+    if (act === "bulk-q-restore") {
+      const ids = ip.map((r) => String(r.item.id));
+      if (!ids.length) return;
+      const ok = await askInView("批量恢复隔离候选", `将把所选 ${ids.length} 条隔离候选移入待确认候选（仍需手动确认/否决/暂缓，不会自动写入 P0）。确认恢复？`, `恢复候选（${ids.length} 条）`);
+      if (!ok) return;
+      try { await api("/api/p0/candidates/quarantine/restore", { method: "POST", body: JSON.stringify({ ids }) }); toast(`已恢复 ${ids.length} 条隔离候选`); reload({ clearSel: true }); } catch (e) { failKeep("批量恢复隔离候选失败：" + errText(e)); }
+      return;
+    }
+    if (act === "bulk-q-promote") {
+      const elig = ip.filter((r) => !views.get(r.rk).lowValue);
+      if (!elig.length) return failKeep("所选隔离候选均为低价值内容，不可直接晋升 P0");
+      const ids = elig.map((r) => String(r.item.id));
+      const excludeNote = lowI.length ? `已自动排除 ${lowI.length} 条低价值条目（不可升 P0）。` : "";
+      const ok = await askInView("批量直接晋升隔离候选为 P0", `所选 ${ids.length} 条隔离候选命中测试/合成污染特征；直接晋升将按显式确认写入全局 P0 铁律（每轮注入本机所有会话）并记审计。${excludeNote}确认？`, `直接晋升 ${ids.length} 条`);
+      if (!ok) return;
+      try {
+        const res = await api("/api/p0/candidates/quarantine/promote", { method: "POST", body: JSON.stringify({ ids, confirm: true }) });
+        const rs = (res && res.results) || [];
+        const okN = rs.filter((x) => x && x.ok).length;
+        if (okN > 0) { toast(`已直接晋升 ${okN} 条隔离候选为 P0`); reload({ clearSel: true }); }
+        else failKeep("批量直接晋升失败：0/" + ids.length + " 条");
+      } catch (e) { failKeep("批量直接晋升失败：" + errText(e)); }
+      return;
+    }
+    if (act === "bulk-conflict-defer") {
+      if (!xp.length) return;
+      const ok = await askInView("批量暂缓待裁决冲突", `将对所选 ${xp.length} 个待裁决冲突执行「暂缓」（不裁决方向；保留 A/保留 B/合并/否决 B 仅单条逐条可用）。确认？`, `暂缓（${xp.length} 个）`);
+      if (!ok) return;
+      let okN = 0, failN = 0;
+      for (const r of xp) { try { await api("/api/p0/conflicts/resolve", { method: "POST", body: JSON.stringify({ a: r.item.a, b: r.item.b, mode: "defer" }) }); okN++; } catch { failN++; } }
+      if (okN > 0) { toast(failN ? `已暂缓 ${okN} 个冲突，失败 ${failN} 个` : `已暂缓 ${okN} 个冲突`, failN > 0); reload({ clearSel: true }); }
+      else failKeep("批量暂缓失败：0/" + xp.length + " 个");
+      return;
+    }
+  };
 
   document.querySelectorAll("[data-gt-promote]").forEach((btn) => {
     btn.onclick = async () => {
@@ -867,13 +1277,12 @@ async function runMergedP0View() {
       } catch (err) { toast("设为 P0 失败: " + ((err && err.message) || err), true); }
     };
   });
-  document.querySelectorAll("[data-gt-downgrade]").forEach((btn) => {
-    btn.onclick = async () => {
-      const id = btn.dataset.gtDowngrade;
-      const row = btn.closest("tr");
-      const sel = row && row.querySelector("[data-gt-level]") ? row.querySelector("[data-gt-level]") : Array.from(document.querySelectorAll("[data-gt-level]")).find((s) => s.dataset.gtLevel === id);
-      const level = Number(sel && sel.value);
-      if (![4, 5, 6].includes(level)) return toast("降级目标层级非法", true);
+  document.querySelectorAll("[data-gt-level-select]").forEach((sel) => {
+    sel.onchange = async () => {
+      const id = sel.dataset.gtLevelSelect;
+      const level = Number(sel.value);
+      sel.value = "";
+      if (![4, 5, 6].includes(level)) return;
       const item = items.find((v) => String(v.id) === id) || {};
       const lvTxt = level === 4 ? "P4 明细（每轮有资格按需召回，不跨项目自动注入）" : level === 5 ? "P5 摘要+证据（不自动注入）" : "P6 索引/归档（不自动注入）";
       const oldIron = item.status === "legacyIron" || item.iron === true;
@@ -884,7 +1293,7 @@ async function runMergedP0View() {
         if (!res || res.ok === false) throw new Error((res && res.error) || "降级失败");
         toast("已降级为 P" + level);
         reload();
-      } catch (err) { toast("降级失败：" + ((err && err.message) || err), true); }
+      } catch (err) { toast("降级失败：" + ((err && err.message) || err), true); reload(); }
     };
   });
   document.querySelectorAll("[data-gt-ignore]").forEach((btn) => {
@@ -983,7 +1392,6 @@ async function runMergedP0View() {
     };
   });
 }
-
 
 async function bulkAction() {
   const ids = [...state.selected];
@@ -2473,7 +2881,20 @@ function openGithubLatestPanel() {
 function mcpPreseedHtml(insp) {
   if (!insp) return "";
   const target = insp.target || "";
-  if (!insp.found) return `<div class="alm-item" style="background:#f8fafc"><b>预留目录检查</b> <span class="pill muted">未发现</span><div class="alm-hint">未发现 ${esc(target)}；可正常安装。</div></div>`;
+  const ext = insp.external || null;
+  if (!insp.found) {
+    if (ext && (ext.detected || ext.portBusy)) {
+      const matchTxt = ext.matchingReserved === true ? "是" : ext.matchingReserved === false ? "否" : "未知";
+      const head = ext.detected ? "发现未纳管运行实例" : "发现端口监听（健康探测超时，疑似未纳管实例）";
+      const pill = ext.detected ? `plugin-glm @${esc(String(ext.port || 9030))}${ext.pid ? " · pid " + esc(String(ext.pid)) : ""}${ext.version ? " · v" + esc(ext.version) : ""}` : `端口 ${esc(String(ext.port || 9030))} 监听中${ext.pid ? " · pid " + esc(String(ext.pid)) : ""}`;
+      const rootTxt = ext.detected ? `（root：${esc(ext.root || "未知")}；与预留目录匹配：${matchTxt}）` : "（健康接口在 1.2 秒内未返回：可能实例忙碌；ALM 不会自动结束外部进程）";
+      return `<div class="alm-item" id="mcpExternalCard" style="background:#fff7ed;border-color:#fed7aa"><b>${head}</b> <span class="pill warn">${pill}</span><div class="alm-hint" style="margin-top:4px">预留目录未发现 ${esc(target)}；但本机回环端口存在未登记监听${rootTxt}。请先停止该实例（如 plugin-glm 自带 scripts\\start.bat -stop），再安装/接管到受管目录。</div><div class="alm-hint">已登记 0 个；未纳管实例不计入 ALM 托管。</div></div>`;
+    }
+    return `<div class="alm-item" style="background:#f8fafc"><b>预留目录检查</b> <span class="pill muted">未发现</span><div class="alm-hint">未发现 ${esc(target)}；可正常安装。</div></div>`;
+  }
+  if (insp.registry && insp.registry.installed === true) {
+    return `<div class="alm-item" id="mcpInspectCard" style="background:#f0fdf4;border-color:#bbf7d0"><b>受管目录已登记</b> <span class="pill ok">${esc(String(insp.registry.version || insp.version || ""))}</span><div class="mono" style="margin:4px 0;word-break:break-all">${esc(target)}</div><div class="alm-hint">已在 ALM 注册表（sourceDir=受管目录，无需重复接管）；托管运行状态见下方服务卡片。</div></div>`;
+  }
   const blockers = Array.isArray(insp.blockers) ? insp.blockers : [];
   const bHtml = blockers.length ? `<div style="margin-top:6px">${blockers.map((b) => '<span class="pill warn" title="' + esc(b.message || "") + '">' + esc(b.code || "blocker") + '</span>').join(" ")}</div>` : "";
   const pr = insp.params || {};
@@ -2529,7 +2950,11 @@ async function renderMcpHome(body) {
       let insp = null;
       try { insp = await api("/api/mcp-plugins/inspect", { method: "POST", body: JSON.stringify({}) }); } catch (e) { insp = { ok: false, found: false, code: "inspect-failed", error: String(e.message || e), target: "mcp-plugins/plugin-glm" }; }
       const items = r.items || [];
-      body.innerHTML = `<div class="mcp-home-hd"><div><h1 style="margin:0;font-size:20px">MCP 服务管理</h1><p class="alm-hint" style="margin:6px 0 0">安装 MCP 服务，为 AI 扩展更多工具能力</p></div><div class="alm-actions"><button class="btn" id="mcpInspectBtn">检查预留目录</button><button class="btn" id="mcpGithubBtn">获取 GitHub 最新版</button><button class="btn primary" id="mcpConnectorBtn">MCP 连接器管理</button></div></div>
+      const ext = insp && insp.external;
+      const extSeen = !!(ext && (ext.detected || ext.portBusy));
+      const unmanagedExt = !!(extSeen && (items.length === 0 || ext.matchingReserved === false));
+      const extPill = unmanagedExt ? `<span class="pill warn" style="font-size:11px;vertical-align:middle" title="检测到未纳管的外部实例/端口监听；ALM 不会自动结束外部进程">${ext.detected ? "发现未纳管 plugin-glm" + (ext.pid ? " · pid " + esc(String(ext.pid)) : "") + (ext.version ? " · v" + esc(String(ext.version)) : "") : "端口监听（健康探测超时，未确认身份）"}</span>` : "";
+      body.innerHTML = `<div class="mcp-home-hd"><div>${extPill ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:2px">${extPill}</div>` : ""}<p class="alm-hint" style="margin:0">安装 MCP 服务，为 AI 扩展更多工具能力</p></div><div class="alm-actions"><button class="btn" id="mcpInspectBtn">检查预留目录</button><button class="btn" id="mcpGithubBtn">获取 GitHub 最新版</button><button class="btn primary" id="mcpConnectorBtn">MCP 连接器管理</button></div></div>
         <div class="alm-toolbar" style="margin-top:14px">
           <input id="mcpQ" placeholder="搜索 id / 名称 / 描述 / 版本 / 地址" value="${esc(state.mcpFilters.q)}" style="width:260px">
           <select id="mcpStatus"><option value="all">全部启用态</option><option value="on">已开启</option><option value="off">已关闭</option></select>
@@ -2537,7 +2962,7 @@ async function renderMcpHome(body) {
           <select id="mcpTransport"><option value="all">全部传输</option><option value="remote">remote</option><option value="stdio">stdio</option></select>
           <button class="btn primary" id="mcpQuery">查询</button>
           <button class="btn" id="mcpReset">重置</button>
-          <span class="pill muted" id="mcpCount">${items.length} / ${r.total || 0}</span>
+          <span class="pill muted" id="mcpCount">已登记 ${items.length} / ${r.total || 0}</span>
         </div>
         <div id="mcpInspectWrap" style="margin-top:10px">${mcpPreseedHtml(insp)}</div>
         <div id="mcpCards" class="mcp-grid"></div>`;
@@ -2545,6 +2970,7 @@ async function renderMcpHome(body) {
       $("#mcpRunning").value = state.mcpFilters.running;
       $("#mcpTransport").value = state.mcpFilters.transport;
       $("#mcpCards").innerHTML = items.map((p) => mcpCardHtml(p)).join("");
+      if (items.length === 0 && r.total === 0) $("#mcpCards").innerHTML = `<div class="alm-item" style="text-align:center;padding:20px;color:#6e6e73">已登记 0 个 MCP 服务${unmanagedExt ? "；检测到未纳管 plugin-glm 实例，见上方提示" : ""}</div>`;
       if (r.total !== 0 && items.length === 0) $("#mcpCards").innerHTML = '<div class="alm-item" style="text-align:center;padding:28px">没有匹配的 MCP 服务<button class="btn" id="mcpReset2" style="margin-left:10px">重置查询</button></div>';
       const reset2 = $("#mcpReset2");
       if (reset2) reset2.onclick = () => { state.mcpFilters = { q: "", status: "all", running: "all", transport: "all" }; paint(false); };

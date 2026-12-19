@@ -148,6 +148,27 @@ try {
   check("P0 新环境直接生效", appliedNew.written === 1 && rulesNew.length === 1 && Number(recNew.priority) === 0, JSON.stringify({ written: appliedNew.written, rules: rulesNew.length }));
   check("P0 新环境池为空", (await countPending(mem3)) === 0);
 
+  // 12.5 A11：P0 导入低价值记录降为 P6（不静默按 P0、不丢弃、逐条报告）
+  const memLow = openMemory({ projectDir: join(root, "projLow"), dataDir: join(root, "dataLow"), detectRoot: false });
+  const lowRecText = "COUNTVERIFY2 计数自愈回归，写入后即删除。";
+  const goodRecText = "决策：发布前必须双人复核并记录签名。";
+  const planLow = await planP0Import(memLow, [
+    { text: lowRecText, title: "测试残留", scope: "global", tags: ["iron", "keep-tag"] },
+    { text: goodRecText, title: "发布规范", scope: "global", tags: [] },
+  ]);
+  const appliedLow = await applyP0Plan(memLow, planLow);
+  const allLow = [...memLow.store.map.values()];
+  const lowRec = allLow.find((r) => String(r.text || "") === lowRecText) || null;
+  const goodRec = allLow.find((r) => String(r.text || "") === goodRecText) || null;
+  const lowRules = (await memLow.rules()) || [];
+  check(
+    "A11 applyP0Plan 低价值 P0 降为 P6（无 iron、原文保留、逐条报告）且正常规则仍 P0",
+    appliedLow.written === 2 && appliedLow.lowValueDowngraded === 1 && Array.isArray(appliedLow.lowValue) && appliedLow.lowValue.length === 1 && String(appliedLow.lowValue[0].reason || "").length > 0 && !!lowRec && Number(lowRec.priority) === 6 && !(Array.isArray(lowRec.tags) ? lowRec.tags : []).includes("iron") && lowRec.text === lowRecText && !!goodRec && Number(goodRec.priority) === 0 && lowRules.some((r) => String(r.text || "") === goodRecText) && !lowRules.some((r) => String(r.text || "") === lowRecText),
+    JSON.stringify({ stats: appliedLow, low: lowRec && { p: lowRec.priority, tags: lowRec.tags }, goodP: goodRec && goodRec.priority }).slice(0, 260),
+  );
+  const expLow = toJson(memLow.dumpAll ? await memLow.dumpAll() : allLow, { scope: "all", projectId: memLow.pid, projectName: "Low" });
+  check("A11 导出/往返不丢数据：导出 JSON 仍含被降级为 P6 的原文", String(expLow).includes(lowRecText) && String(expLow).includes(goodRecText), `len=${String(expLow).length}`);
+
   // 13 重复：进池 → 确认合并；否决移出
   const dupPlan = await planP0Import(mem3, [{ text: "必须使用中文回复", scope: "global" }]);
   check("同义 P0 归 duplicate", dupPlan.duplicate.length === 1, JSON.stringify({ d: dupPlan.duplicate.length, c: dupPlan.conflict.length }));

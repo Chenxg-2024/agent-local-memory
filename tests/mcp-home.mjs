@@ -5,7 +5,7 @@ import { join } from "node:path";
 import http from "node:http";
 import {
   writeRegistry, readRegistry, listPlugins, pluginState, filterPlugins, normalizePluginMeta,
-  updatePlugin, togglePlugin, refreshPlugins, uninstallPlugin, runtimeLockPath, registryLockPath,
+  updatePlugin, togglePlugin, refreshPlugins, uninstallPlugin, runtimeLockPath, registryLockPath, inspectReservedPlugin,
 } from "../engine/mcp-plugins.mjs";
 
 let fail = 0;
@@ -161,6 +161,24 @@ reset([mkEntry("lock")]);
 writeFileSync(registryLockPath(data), JSON.stringify({ pid: 999999, heartbeat: Date.now() - 10 * 60 * 1000 }), "utf8");
 const lk = await updatePlugin(data, "lock", { displayName: "接管" }, { home });
 check("registry 锁陈旧可接管", lk.ok === true && readRegistry(data).plugins.lock.displayName === "接管", JSON.stringify(lk));
+
+// 11) 联合终稿 v3：inspect 外部实例探测（预留目录不存在也探测、只读不写锁/注册表、缺 root→matchingReserved=null）
+let extBody = { ok: true, plugin: "plugin-glm", version: "0.10.0", pid: 43210, root: "D:\\dev\\plugin-glm" };
+const extSrv = http.createServer((req, res) => {
+  if (req.url === "/health") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(extBody)); }
+  else { res.writeHead(404); res.end("no"); }
+});
+await new Promise((r) => extSrv.listen(0, "127.0.0.1", r));
+const extPort = extSrv.address().port;
+const inspExt = await inspectReservedPlugin(data, { home, port: extPort, probeTimeoutMs: 300 });
+check("inspect 预留目录不存在仍探测外部实例（external.detected/pid/version/root/matchingReserved=false）", inspExt.ok === true && inspExt.found === false && inspExt.reservedExists === false && inspExt.external && inspExt.external.detected === true && inspExt.external.port === extPort && inspExt.external.pid === 43210 && inspExt.external.version === "0.10.0" && inspExt.external.root === "D:\\dev\\plugin-glm" && inspExt.external.matchingReserved === false, JSON.stringify(inspExt).slice(0, 260));
+check("inspect 外部探测只读：不写运行锁/注册表条目", !readRegistry(data).plugins["plugin-glm"] && !listPlugins(data, { home }).items.some((p) => p.id === "plugin-glm"), JSON.stringify(readRegistry(data).plugins));
+extBody = { ok: true, plugin: "plugin-glm", version: "0.10.1" };
+const inspNoRoot = await inspectReservedPlugin(data, { home, port: extPort, probeTimeoutMs: 300 });
+check("inspect 外部实例缺 root/pid 兜底：version 可读、matchingReserved=null、pid≥0", inspNoRoot.external && inspNoRoot.external.detected === true && inspNoRoot.external.version === "0.10.1" && inspNoRoot.external.root === "" && inspNoRoot.external.matchingReserved === null && Number.isInteger(inspNoRoot.external.pid) && inspNoRoot.external.pid >= 0, JSON.stringify(inspNoRoot.external));
+await new Promise((r) => extSrv.close(r));
+const inspDown = await inspectReservedPlugin(data, { home, port: extPort, probeTimeoutMs: 200 });
+check("inspect 端口无服务 → external.detected=false", inspDown.ok === true && inspDown.external && inspDown.external.detected === false, JSON.stringify(inspDown.external));
 
 server.close();
 try { rmSync(base, { recursive: true, force: true }); } catch {}

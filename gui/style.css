@@ -159,18 +159,18 @@ th .col-resize { position: absolute; right: 0; top: 0; width: 6px; height: 100%;
 /* 1.5.11：五导航 / 系统 Tab / MCP 卡片首页 */
 .alm-panel-tabs { margin-bottom: 12px; }
 .mcp-home-hd { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
-.mcp-grid { display: grid; grid-template-columns: repeat(auto-fill, 304px); gap: 14px; align-items: start; }
-.mcp-card { width: 304px; height: 196px; box-sizing: border-box; border: 1px solid #e2e8f0; border-radius: 13px; background: #fff; padding: 14px; display: flex; flex-direction: column; gap: 8px; box-shadow: 0 1px 2px rgba(15,23,42,.04); overflow: hidden; }
+.mcp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; align-items: start; }
+.mcp-card { width: auto; min-width: 0; min-height: 196px; height: auto; box-sizing: border-box; border: 1px solid #e2e8f0; border-radius: 13px; background: #fff; padding: 14px; display: flex; flex-direction: column; gap: 8px; box-shadow: 0 1px 2px rgba(15,23,42,.04); overflow: visible; }
 .mcp-card:hover { border-color: #bfdbfe; box-shadow: 0 4px 14px rgba(37,99,235,.08); }
 .mcp-card-hd { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .mcp-ico { width: 32px; height: 32px; border-radius: 9px; background: linear-gradient(135deg,#dbeafe,#eff6ff); color: #1d4ed8; display: grid; place-items: center; font-weight: 800; font-size: 14px; flex: 0 0 auto; }
 .mcp-name { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; }
 .mcp-name b { font-size: 13px; color: #0f172a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mcp-name .mono { font-size: 10px; color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mcp-card-hd .pill { max-width: 118px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; flex: 0 0 auto; }
-.mcp-line { font-size: 11px; color: #64748b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.4; }
-.mcp-card-ft { margin-top: auto; display: flex; align-items: center; justify-content: space-between; gap: 6px; border-top: 1px dashed #eef2f7; padding-top: 8px; }
+.mcp-card-hd .pill { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; flex: 0 1 auto; }
+.mcp-line { font-size: 11px; color: #64748b; overflow: visible; text-overflow: ellipsis; white-space: normal; word-break: break-word; line-height: 1.45; }
+.mcp-card-ft { margin-top: auto; display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; border-top: 1px dashed #eef2f7; padding-top: 8px; }
 .mcp-card-ft label { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: #475569; white-space: nowrap; }
-.mcp-acts { display: inline-flex; gap: 4px; }
+.mcp-acts { display: inline-flex; gap: 4px; flex-wrap: wrap; }
 .mcp-acts .btn { padding: 3px 7px; font-size: 10.5px; }
 @media (max-width: 760px) { .mcp-grid { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); } .mcp-card { width: 100%; } }

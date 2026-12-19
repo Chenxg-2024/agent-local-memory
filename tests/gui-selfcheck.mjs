@@ -3,6 +3,7 @@ if (!__pubExists(new URL("../models/bge-small-zh-v1.5/onnx/model_quantized.onnx"
   console.log("SKIP gui-selfcheck 需要可选向量模型 models/bge-small-zh-v1.5（公开源码仓不含模型）");
   process.exit(77);
 }
+
 // gui-selfcheck：GUI「自检 / 一键修复」端到端——标准检查项齐全、修复真实生效。
 // 覆盖：doctor 问题（计数漂移）+ P0 同题冲突 → 一键修复后问题清零、P0 只留最新、冲突记 resolved。
 import { mkdtempSync } from "node:fs";
@@ -11,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { request } from "node:http";
+import { createServer } from "node:net";
 import { openMemory } from "../engine/memory-engine.mjs";
 
 let fail = 0;
@@ -45,7 +47,12 @@ await mem.store.transaction((tx) => {
 });
 mem.flush();
 
-const port = 19500 + Math.floor(Math.random() * 300);
+// 1.5.13 提速/抗碰撞：由系统分配空闲端口（避免与并行测试固定端口段冲突），HTTP 调用加超时防挂死。
+const port = await new Promise((resolve, reject) => {
+  const s = createServer();
+  s.once("error", reject);
+  s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); });
+});
 const cwd = fileURLToPath(new URL("..", import.meta.url));
 const child = spawn(process.execPath, ["engine/gui-server.mjs", "--port", String(port), "--data-dir", dataDir, "--project", proj, "--no-auth", "--no-open"], { cwd, stdio: "ignore" });
 
@@ -64,6 +71,7 @@ function call(method, path, body) {
         });
       },
     );
+    req.setTimeout(30000, () => req.destroy(new Error("HTTP timeout " + path)));
     req.on("error", reject);
     if (data) req.write(data);
     req.end();

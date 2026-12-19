@@ -12,6 +12,8 @@ import { resolveDataDir } from "./paths.mjs";
 import { redactText, normalizeRedactMode } from "./redact.mjs";
 import { dedupeTextLinesDetailed } from "./text-dedupe.mjs";
 import { sanitizeVerificationMeta } from "./memory-consumption-policy.mjs";
+import { p0LowValueReason, lowValueOf } from "./priority-policy.mjs";
+import { hasCompleteSemantics, pollutionReason } from "./habits.mjs";
 import { VERSION } from "./version.mjs";
 
 // ── 常量（与 OpenCode 插件 1.1.0 语义对齐） ──
@@ -1100,6 +1102,11 @@ export function openMemory(options = {}) {
     const red = redactText(rawText, opts.redact);
     const text = red.text;
     if (!compactLength(text)) throw new Error("add 失败：text 为空");
+    // 1.5.13（联合终稿 v3）：单一引擎 P0 闸门——新增即 P0 的垃圾内容拒绝写入（夹具/内部可显式 allowLowValue）。
+    if (clampPriority(input.priority, 4) === 0 && input.allowLowValue !== true) {
+      const lowReason = p0LowValueReason(text, input.title || firstLine(text));
+      if (lowReason) return { ok: false, error: "low-value", detail: lowReason };
+    }
     const dedupe = input.dedupeKey || "u:" + pid + ":" + shortHash(text);
     const reuse = typeof input.reuseId === "string" && input.reuseId.startsWith(ENTRY_PREFIX)
       ? input.reuseId
@@ -1649,6 +1656,16 @@ export function openMemory(options = {}) {
     if (!idKey.startsWith(ENTRY_PREFIX)) return { ok: false, error: "id 必须以 mem: 开头" };
     const n = Math.round(Number(level));
     if (!(n >= 0 && n <= 6)) return { ok: false, error: "priority 必须在 0–6" };
+    if (n === 0) {
+      store.refresh(true);
+      const cur = store.map.get(idKey);
+      // 联合终稿 v3：已是 P0 时无状态变化即 no-op 成功（不触发闸门、不写审计、不自动降级）。
+      if (cur && Number(cur.priority) === 0) return { ok: true, id: idKey, record: cur, unchanged: true };
+      if (cur && Number(cur.priority) !== 0) {
+        const low = lowValueOf(cur);
+        if (low.lowValue && options.allowLowValue !== true) return { ok: false, error: "low-value", detail: low.lowValueReason };
+      }
+    }
     const confirmMeta = sanitizeVerificationMeta({
       confirmedBy: options && options.confirmedBy,
       confirmedAt: options && options.confirmedAt,
@@ -1699,6 +1716,13 @@ export function openMemory(options = {}) {
   async function promoteRule(id, options = {}) {
     const idKey = String(id || "");
     if (!idKey.startsWith(ENTRY_PREFIX)) return { ok: false, error: "id 必须以 mem: 开头" };
+    // 联合终稿 v3：内部 P0 提升单一入口同样过闸。
+    store.refresh(true);
+    const cur = store.map.get(idKey);
+    if (cur && Number(cur.priority) !== 0 && options.allowLowValue !== true) {
+      const low = lowValueOf(cur);
+      if (low.lowValue) return { ok: false, error: "low-value", detail: low.lowValueReason };
+    }
     const extra = (Array.isArray(options.tags) ? options.tags : []).filter((t) => typeof t === "string");
     const outcome = await store.transaction((tx) => {
       const rec = tx.get(idKey);
@@ -1871,6 +1895,11 @@ export function openMemory(options = {}) {
       refs: wanted.slice(0, 20),
       updatedAt: Date.now(),
     };
+    // 联合终稿 v3：合并结果为 P0 时合并正文过闸（任一来源人工标记也拦截），在事务前拒绝，避免部分改写。
+    if (priority === 0 && options.allowLowValue !== true) {
+      const low = lowValueOf({ text, title, lowValueManual: records.some((r) => r.lowValueManual === true) });
+      if (low.lowValue) return { ok: false, error: "low-value", detail: low.lowValueReason };
+    }
     // 评审 P0-1：被语义去重折叠的原始行留痕，可人工恢复；不进入注入正文。
     if (!useCustomText && autoMerge.dropped.length) {
       merged.mergeDropped = autoMerge.dropped.slice(0, 20).map((line) => line.slice(0, 500));
@@ -1919,9 +1948,18 @@ export function openMemory(options = {}) {
     };
   }
 
-  async function forgetMany(ids) {
+  /** 自动清理可跨项目删除的垃圾判定（与 habits.purgeLowValueGarbage 同口径；有效他项目记忆永不跨域删除）。 */
+  function isAutoPurgeGarbageRecord(rec) {
+    if (!rec || typeof rec !== "object" || typeof rec.text !== "string") return false;
+    if (p0LowValueReason(rec.text, rec.title)) return true;
+    const tags = Array.isArray(rec.tags) ? rec.tags.map((t) => String(t).toLowerCase()) : [];
+    return tags.includes("distilled") && !pollutionReason(rec.text) && !hasCompleteSemantics(rec.text, rec.title);
+  }
+
+  async function forgetMany(ids, options = {}) {
     const wanted = [...new Set((Array.isArray(ids) ? ids : []).filter((x) => typeof x === "string" && x.startsWith(ENTRY_PREFIX)))];
     if (!wanted.length) return { ok: false, error: "ids 为空", removed: 0, foreign: [] };
+    const allowForeignGarbage = !!(options && options.allowForeignGarbage === true);
     store.refresh(true);
     const removed = [];
     const foreign = [];
@@ -1932,21 +1970,28 @@ export function openMemory(options = {}) {
         const rec = tx.get(key);
         if (!rec) continue;
         const recScope = scopeOf(rec);
-        if (recScope === SCOPE_PROJECT && rec.projectID !== pid) {
-          foreign.push(key);
-          continue;
+        const foreignRec = recScope === SCOPE_PROJECT && rec.projectID !== pid;
+        if (foreignRec) {
+          // 用户 2026-12-20 追加：无完整语义/低价值蒸馏残留自动删除，不因属于其他项目分片而残留；有效他项目记忆仍拒绝。
+          if (!allowForeignGarbage || !isAutoPurgeGarbageRecord(rec)) {
+            foreign.push(key);
+            continue;
+          }
         }
         tx.remove(key);
         tx.remove(VEC_PREFIX + key);
         if (rules) rules = rules.filter((x) => x !== key);
-        for (const wk of [recentKeyOf(recScope), factsKeyOf(recScope)]) {
+        const domPid = foreignRec ? sanitizeKey(rec.projectID || "") : pid;
+        const recRecentKey = recScope === SCOPE_GLOBAL ? "meta:recent:g" : recScope === SCOPE_SESSION ? "meta:recent:s:" + sanitizeKey(sessionID || "none") : "meta:recent:p:" + domPid;
+        const recFactsKey = recScope === SCOPE_GLOBAL ? "meta:facts:g" : recScope === SCOPE_SESSION ? "meta:facts:s:" + sanitizeKey(sessionID || "none") : "meta:facts:p:" + domPid;
+        for (const wk of [recRecentKey, recFactsKey]) {
           const raw = tx.get(wk);
           const keys = Array.isArray(raw) ? raw : [];
           const next = keys.filter((k) => k !== key);
           if (next.length !== keys.length) tx.set(wk, next);
         }
-        const countKey = countKeyOf(recScope);
-        tx.set(countKey, Math.max(0, asNumber(tx.get(countKey)) - 1));
+        const recCountKey = recScope === SCOPE_GLOBAL ? "meta:count:g" : recScope === SCOPE_SESSION ? "meta:count:s:" + sanitizeKey(sessionID || "none") : "meta:count:p:" + domPid;
+        tx.set(recCountKey, Math.max(0, asNumber(tx.get(recCountKey)) - 1));
         removed.push(key);
       }
       if (rules) tx.set("meta:rules", rules);
@@ -3117,6 +3162,20 @@ export function openMemory(options = {}) {
       }
       if (patch.priority !== undefined) {
         next.priority = clampPriority(patch.priority, rec.priority === undefined ? 4 : rec.priority);
+      }
+      // 联合终稿 v3：人工低价值标记（只加严）——服务端持久化字段，true/false 增删；undefined/其他值不改。
+      if (patch.lowValueManual !== undefined) {
+        if (patch.lowValueManual === true) next.lowValueManual = true;
+        else if (patch.lowValueManual === false) delete next.lowValueManual;
+      }
+      // 联合终稿 v3：已有 P0 文本/标题编辑或写入 P0 → 新内容过闸（人工标记 ∪ 规则）；手动标记本身不拦。
+      if ((patch.text !== undefined || patch.title !== undefined || patch.priority !== undefined) && patch.allowLowValue !== true) {
+        const nextPrio = clampPriority(next.priority, rec.priority === undefined ? 4 : rec.priority);
+        const curPrio = clampPriority(rec.priority, 4);
+        if (nextPrio === 0 || curPrio === 0) {
+          const low = lowValueOf(next);
+          if (low.lowValue) return { error: "low-value", detail: low.lowValueReason };
+        }
       }
       if (patch.ephemeral !== undefined) next.ephemeral = patch.ephemeral === true;
       if (patch.expiresAt !== undefined) {

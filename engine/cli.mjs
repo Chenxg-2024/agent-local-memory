@@ -1279,7 +1279,10 @@ try {
       }
     } else if (sub === "inspect") {
       try {
-        r = await inspectReservedPlugin(dd, { home: homedir() });
+        let port;
+        if (flags.port !== undefined && flags.port !== true && flags.port !== "") port = Number(flags.port);
+        if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) r = { ok: false, code: "param", error: "port 必须为 1–65535 的整数" };
+        else r = await inspectReservedPlugin(dd, { home: homedir(), ...(port !== undefined ? { port } : {}) });
       } catch (e) { r = { ok: false, error: String((e && e.message) || e) }; }
     } else if (sub === "latest") {
       const repo = String(flags.repo || "Chenxg-2024/plugin-glm");
@@ -2301,10 +2304,12 @@ try {
       const r = await promoteQuarantinedCandidates(mem, ids, { confirmedBy: "user:cli", confirmedAt });
       const results = Array.isArray(r.results) ? r.results : [];
       const conflict = results.some((x) => x && x.error === P0_CONFLICT_PENDING);
-      cliAudit({ type: "p0.quarantine.promote", action: "confirm", count: results.filter((x) => x.ok).length, ids, ok: r.ok === true && !conflict, detail: "confirmedBy=user:cli" + (conflict ? "；P0_CONFLICT_PENDING（需先裁决）" : "") });
+      const lowHit = results.find((x) => x && x.error === "low-value");
+      cliAudit({ type: "p0.quarantine.promote", action: "confirm", count: results.filter((x) => x.ok).length, ids, ok: r.ok === true && !conflict, detail: "confirmedBy=user:cli" + (conflict ? "；P0_CONFLICT_PENDING（需先裁决）" : "") + (lowHit ? "；low-value：" + (lowHit.detail || "低价值") : "") });
       if (flags.json) out(JSON.stringify(r));
       else if (r.ok) out("已直接晋升为 P0：" + results.filter((x) => x.ok).map((x) => x.id + (x.promoted ? "→" + x.promoted : "")).join(", "));
       else if (conflict) out("拒绝：P0_CONFLICT_PENDING（与现有 L0/L1 存在未裁决互斥冲突，不写库；请先运行 memory p0-candidates 或 GUI 冲突裁决面板 /api/p0/conflicts/resolve）");
+      else if (lowHit) out("拒绝：low-value（低价值内容不可晋升为 P0：" + (lowHit.detail || "低价值") + "）");
       else out("直接晋升失败：" + JSON.stringify(results || r.error));
       process.exit(r.ok ? 0 : conflict ? 3 : 1);
     }
@@ -2318,17 +2323,19 @@ try {
       const r = await confirmP0Candidate(mem, flags.confirm, { replace: flags.replace === true, confirmedBy: "user:cli", confirmedAt });
       const results = Array.isArray(r.results) ? r.results : [];
       const conflict = results.some((x) => x && x.error === P0_CONFLICT_PENDING);
+      const lowHit = results.find((x) => x && x.error === "low-value");
       cliAudit({
         type: "p0.confirm",
         action: "confirm",
         count: results.filter((x) => x.ok).length,
         ids: results.map((x) => x.id).filter(Boolean),
         ok: r.ok === true && !conflict,
-        detail: "confirmedBy=user:cli" + (conflict ? "；P0_CONFLICT_PENDING（需先裁决）" : ""),
+        detail: "confirmedBy=user:cli" + (conflict ? "；P0_CONFLICT_PENDING（需先裁决）" : "") + (lowHit ? "；low-value:" + (lowHit.detail || lowHit.id || "低价值") : ""),
       });
       if (flags.json) out(JSON.stringify(r));
       else if (r.ok) out("已确认 P0 候选：" + r.results.map((x) => x.id + (x.promoted ? "→" + x.promoted : "")).join(", "));
       else if (conflict) out("拒绝：P0_CONFLICT_PENDING（与现有 L0/L1 存在未裁决互斥冲突，不写库；请先运行 memory p0-candidates 或 GUI 冲突裁决面板 /api/p0/conflicts/resolve）");
+      else if (lowHit) out("拒绝：low-value（低价值内容不可晋升为 P0：" + (lowHit.detail || "低价值") + "）");
       else out("确认失败：" + (r.error || JSON.stringify(r.results)));
       process.exit(r.ok ? 0 : conflict ? 3 : 1);
     }
@@ -2420,8 +2427,13 @@ try {
       const r = await mem.setPriority(id, level, needsConfirm ? { confirmedBy: "user:cli", confirmedAt } : {});
       if (r.ok) {
         if (needsConfirm) cliAudit({ type: "memory.priority", action: "P" + level, ok: true, ids: [id], detail: "confirmedBy=user:cli；id=" + id });
-        if (flags.json) out(JSON.stringify({ ok: true, id: r.id, priority: r.record.priority, ...(needsConfirm ? { confirmedBy: "user:cli", confirmedAt } : {}) }));
+        if (flags.json) out(JSON.stringify({ ok: true, id: r.id, priority: r.record.priority, ...(r.unchanged ? { unchanged: true } : {}), ...(needsConfirm ? { confirmedBy: "user:cli", confirmedAt } : {}) }));
         else out(`已设为 P${r.record.priority}：${r.record.title || r.record.text.slice(0, 60)}`);
+      } else if (r.error === "low-value") {
+        cliAudit({ type: "memory.gate", action: "low-value", ok: false, ids: [id], detail: "priority→P0 被拒绝：" + (r.detail || "低价值") });
+        if (flags.json) out(JSON.stringify({ ok: false, error: "low-value", detail: r.detail || "低价值" }));
+        else out("拒绝：低价值内容不可设为 P0（" + (r.detail || "低价值") + "）");
+        process.exit(4);
       } else {
         out("失败：" + (r.error || "未知"));
       }

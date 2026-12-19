@@ -18,7 +18,7 @@ import { createDispatcher, handleMessage } from "./mcp-core.mjs";
 import { listPlugins, installPlugin, adoptPlugin, rollbackPlugin, probePlugin, inspectReservedPlugin, readPluginLog, pluginCapabilities, detectPlugin, setAgents, setAutostart, setGlobalEnabled, startPlugin, stopPlugin, uninstallPlugin, togglePlugin, updatePlugin, refreshPlugins, filterPlugins, readRegistry } from "./mcp-plugins.mjs";
 import { HOSTS } from "./mcp-hosts.mjs";
 import { compareIronRules, isIronRule } from "./iron-rule.mjs";
-import { isGlobalNonP0, GLOBAL_NON_P0_ERROR } from "./priority-policy.mjs";
+import { isGlobalNonP0, GLOBAL_NON_P0_ERROR, p0LowValueReason, lowValueOf } from "./priority-policy.mjs";
 import { collectBody } from "./http-body.mjs";
 import { openMemory, DEFAULTS, OPTION_KEYS } from "./memory-engine.mjs";
 import { readBoundRoots, resolveProjectIdentity } from "./project-identity.mjs";
@@ -44,7 +44,7 @@ import { readPatrolConfig, savePatrolConfig, patrolConfigPath } from "./patrol-c
 import { prepareTask, listTasks, readTask, readResult, renderReport, stopTask, deleteTask } from "./patrol-agent.mjs";
 import { detectHosts } from "./host-model.mjs";
 import { skillUsageCounts } from "./skill-usage.mjs";
-import { distillLadder } from "./habits.mjs";
+import { distillLadder, purgeLowValueGarbage } from "./habits.mjs";
 import {
   listP0Candidates,
   listP0Conflicts,
@@ -1398,7 +1398,18 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
   if (p === "/api/mcp-plugins/inspect" && (method === "POST" || method === "GET")) {
     try {
       const dd = resolveDataDir(dataDir);
-      const r = await inspectReservedPlugin(dd, { home: homedir() });
+      let port;
+      if (method === "POST") {
+        const b = JSON.parse((await readBody(req)) || "{}");
+        if (b.port !== undefined && b.port !== null && b.port !== "") port = Number(b.port);
+      } else if (url.searchParams.get("port")) {
+        port = Number(url.searchParams.get("port"));
+      }
+      if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+        reply(res, 400, { ok: false, code: "param", error: "port 必须为 1–65535 的整数" }, origin);
+        return true;
+      }
+      const r = await inspectReservedPlugin(dd, { home: homedir(), ...(port !== undefined ? { port } : {}) });
       reply(res, 200, r, origin);
     } catch (e) {
       reply(res, 400, { ok: false, error: String((e && e.message) || e) }, origin);
@@ -1656,11 +1667,21 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
     if (needsConfirm) {
       guiMem.store.refresh(true);
       const conflictsAll = [];
+      const lowValueHits = [];
       for (const id of ids) {
         const rec = await guiMem.store.get(id);
         if (!rec) continue;
+        if (level === 0 && Number(rec.priority) !== 0) {
+          const low = lowValueOf(rec);
+          if (low.lowValue) lowValueHits.push({ id, reason: low.lowValueReason });
+        }
         const gate = await checkRuleConflictGate(guiMem, { id, text: String(rec.text || ""), targetPriority: level });
         if (!gate.ok) conflictsAll.push(...(gate.conflicts || []));
+      }
+      if (lowValueHits.length) {
+        auditLog(dataDir, { type: "memory.priority", action: "P" + level, agent: "gui", count: 0, ids, ok: false, detail: "low-value；" + lowValueHits.map((x) => x.id + ":" + x.reason).join("；") });
+        reply(res, 400, { ok: false, code: "low-value", error: "低价值/疑似测试残留内容不可设为 P0：" + lowValueHits.map((x) => x.id + "（" + x.reason + "）").join("；"), results: lowValueHits }, origin);
+        return true;
       }
       if (conflictsAll.length) {
         auditLog(dataDir, { type: "memory.priority", action: "P" + level, agent: "gui", count: 0, ids, ok: false, detail: P0_CONFLICT_PENDING + "；需先在冲突裁决面板 /api/p0/conflicts/resolve 裁决" });
@@ -1669,13 +1690,35 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       }
     }
     const confirmedAt = new Date().toISOString();
+    let p0Budget = null;
+    if (level === 0) {
+      try {
+        const pc = await guiMem.p0Check();
+        const before = Number(pc.p0Tokens) || 0;
+        const budget = Number(pc.p0Budget) || 2400;
+        let running = before;
+        let estimatedAdded = 0;
+        let overCount = 0;
+        for (const id of ids) {
+          const rec = await guiMem.store.get(id);
+          if (!rec || Number(rec.priority) === 0) continue;
+          const planLine = "- [铁律] " + String(rec.title || "") + (String(rec.text || "") ? " :: " + String(rec.text || "") : "");
+          const est = estimateTokens(planLine) + 8;
+          estimatedAdded += est;
+          running += est;
+          if (running > budget) overCount++;
+        }
+        const estimatedAfter = before + estimatedAdded;
+        p0Budget = { before, beforeCount: Number(pc.count) || 0, estimatedTokens: estimatedAdded, estimatedAfter, budget, over: estimatedAfter > budget, overCount };
+      } catch {}
+    }
     let ok = 0;
     for (const id of ids) {
       const r = await guiMem.setPriority(id, level, needsConfirm ? { confirmedBy: "user:gui", confirmedAt } : {});
       if (r.ok) ok++;
     }
-    auditLog(dataDir, { type: "memory.priority", action: "P" + level, agent: "gui", count: ok, ok: true, detail: "ids=" + ids.slice(0, 5).join(",") + (ids.length > 5 ? "+" : "") + (needsConfirm ? "；confirmedBy=user:gui" : "") });
-    reply(res, 200, { ok: true, level, changed: ok, total: ids.length }, origin);
+    auditLog(dataDir, { type: "memory.priority", action: "P" + level, agent: "gui", count: ok, ok: true, detail: "ids=" + ids.slice(0, 5).join(",") + (ids.length > 5 ? "+" : "") + (needsConfirm ? "；confirmedBy=user:gui" : "") + (p0Budget ? "；p0Budget=" + p0Budget.estimatedAfter + "/" + p0Budget.budget + (p0Budget.over ? " over" : "") : "") });
+    reply(res, 200, { ok: true, level, changed: ok, total: ids.length, ...(p0Budget ? { p0Budget } : {}) }, origin);
     return true;
   }
   if (p === "/api/export" && method === "POST") {
@@ -1974,9 +2017,14 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       const before = isImport
         ? "暂存候选（未生效）；替换/合并前不会改变现有 P0"
         : "当前 P1 · " + scope + "（P1 不进入每轮 system；仅动态召回）" + (sourceRefIds.length ? "；来源 " + sourceRefIds.length + " 条" : "；无引用来源");
+      const candTitle = String((rec && rec.title) || c.title || "");
+      const lowCand = lowValueOf({ text, title: candTitle, lowValueManual: rec && rec.lowValueManual === true });
       return Object.assign({}, c, {
         text: text.slice(0, 1600),
-        title: String((rec && rec.title) || c.title || ""),
+        title: candTitle,
+        lowValue: lowCand.lowValue,
+        lowValueReason: lowCand.lowValueReason,
+        lowValueManual: !!(rec && rec.lowValueManual === true),
         kind: String((rec && rec.kind) || "fact"),
         ts: Number((rec && rec.ts) || 0),
         tags: Array.isArray(rec && rec.tags) ? rec.tags.slice(0, 12) : c.tags || [],
@@ -1998,9 +2046,14 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
         return x ? { id: String(x.id), text: String(x.text || "").slice(0, 220) } : { id: String(rid), text: "" };
       });
       const reason = String(q.reason || "测试/合成特征");
+      const qTitle = String((rec && rec.title) || q.title || "");
+      const lowQ = lowValueOf({ text, title: qTitle, lowValueManual: rec && rec.lowValueManual === true });
       return Object.assign({}, q, {
         text,
-        title: String((rec && rec.title) || q.title || ""),
+        title: qTitle,
+        lowValue: lowQ.lowValue,
+        lowValueReason: lowQ.lowValueReason,
+        lowValueManual: !!(rec && rec.lowValueManual === true),
         kind: String((rec && rec.kind) || "fact"),
         ts: Number((rec && rec.ts) || 0),
         tags: Array.isArray(rec && rec.tags) ? rec.tags.slice(0, 12) : (Array.isArray(q.tags) ? q.tags : []),
@@ -2335,6 +2388,14 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
   // 1.5.12 B 方案：全局非 P0 清单（只读；升 P0 由用户在本页逐条点击确认后走 /api/memory/priority）。
   if (p === "/api/global-triage" && method === "GET") {
     guiMem.store.refresh(true);
+    // 用户 2026-12-20 追加：垃圾蒸馏/低价值残留自动删除，不进入全局清单、不占条数。
+    let purgedGarbage = null;
+    try {
+      purgedGarbage = await purgeLowValueGarbage(guiMem);
+      if (purgedGarbage && (purgedGarbage.removedCount || purgedGarbage.rejectedPending.length)) {
+        auditLog(dataDir, { type: "memory.hygiene", action: "auto-purge", agent: "gui", ok: true, count: purgedGarbage.removedCount, ids: purgedGarbage.removedRecords.map((x) => x.id).slice(0, 20), detail: "removed=" + purgedGarbage.removedCount + " rejectedPending=" + purgedGarbage.rejectedPending.length + " reasons=" + purgedGarbage.removedRecords.map((x) => x.reason).slice(0, 5).join("；") });
+      }
+    } catch {}
     const items = [];
     for (const [k, v] of guiMem.store.map) {
       if (!k.startsWith("mem:") || !v || typeof v !== "object") continue;
@@ -2352,11 +2413,15 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       else if (priority >= 1 && priority <= 4) status = "triage";
       else status = "p5";
       const planLine = "- [铁律] " + String(v.title || "") + (String(v.text || "") ? " :: " + String(v.text || "") : "");
+      const low = lowValueOf(v);
       items.push({
         id: String(v.id || k),
         planTokens: estimateTokens(planLine) + 8, // 与 p0-check 同口径：本条升 P0 后预计占用 tokens
         title: String(v.title || ""),
         text: String(v.text || ""),
+        lowValue: low.lowValue,
+        lowValueReason: low.lowValueReason,
+        lowValueManual: v.lowValueManual === true,
         kind: String(v.kind || "note"),
         scope: "global",
         priority,
@@ -2478,6 +2543,14 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       return true;
     }
     if (needsConfirm) {
+      const addTitle = typeof b.title === "string" ? b.title : "";
+      const addLow = lowValueOf({ text, title: addTitle, lowValueManual: false });
+      const lowReason = addPrio === 0 ? addLow.lowValueReason : "";
+      if (lowReason) {
+        auditLog(dataDir, { type: "memory.gate", action: "low-value", agent: "gui", ok: false, detail: "低价值/疑似测试残留内容不可设为 P0：" + lowReason });
+        reply(res, 400, { ok: false, code: "low-value", error: "低价值/疑似测试残留内容不可设为 P0：" + lowReason, detail: lowReason }, origin);
+        return true;
+      }
       guiMem.store.refresh(true);
       const gate = await checkRuleConflictGate(guiMem, { id: "", text, targetPriority: addPrio });
       if (!gate.ok) {
@@ -2502,6 +2575,11 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       source: "gui",
       ...(needsConfirm ? { confirmedBy: "user:gui", confirmedAt } : {}),
     });
+    if (r && r.ok === false) {
+      if (r.error === "low-value") auditLog(dataDir, { type: "memory.gate", action: "low-value", agent: "gui", ok: false, detail: "新增 P0 被引擎拒绝：" + (r.detail || "") });
+      reply(res, 400, { ok: false, ...r }, origin);
+      return true;
+    }
     reply(res, 200, { ok: true, ...r }, origin);
     return true;
   }
@@ -2542,9 +2620,10 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
         b.runtime !== undefined ||
         Array.isArray(b.agents) ||
         b.scope !== undefined ||
-        b.projectID !== undefined;
+        b.projectID !== undefined ||
+        b.lowValueManual !== undefined;
       if (!isContentEdit && typeof b.disabled !== "boolean") {
-        reply(res, 400, { ok: false, error: "PATCH 需要 text/title/kind/tags 或 disabled" }, origin);
+        reply(res, 400, { ok: false, error: "PATCH 需要 text/title/kind/tags/lowValueManual 或 disabled" }, origin);
         return true;
       }
       const target = await memForRecord(id, mem);
@@ -2566,6 +2645,10 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
         const recPrio = rec.priority === undefined ? 4 : Math.round(Number(rec.priority));
         const nextScope = b.scope !== undefined ? (b.scope === "global" ? "global" : "project") : recScope;
         const nextPrio = b.priority !== undefined ? Math.round(Number(b.priority)) : recPrio;
+        const nextText = b.text !== undefined ? String(b.text) : String(rec.text || "");
+        const nextTitle = b.title !== undefined ? String(b.title) : String(rec.title || "");
+        const manualNow = b.lowValueManual !== undefined ? b.lowValueManual === true : rec.lowValueManual === true;
+        const touchesText = b.text !== undefined || b.title !== undefined;
         const createsGlobalNonP0 =
           nextScope === "global" &&
           Number.isFinite(nextPrio) &&
@@ -2583,7 +2666,14 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
             return true;
           }
           if (typeof target.store.refresh === "function") target.store.refresh(true);
-          const nextText = b.text !== undefined ? String(b.text) : String(rec.text || "");
+          if ((nextPrio === 0 || recPrio === 0) && touchesText) {
+            const low = lowValueOf({ text: nextText, title: nextTitle, lowValueManual: manualNow });
+            if (low.lowValue) {
+              auditLog(dataDir, { type: "memory.gate", action: "low-value", agent: "gui", ok: false, detail: "低价值/疑似测试残留内容不可设为 P0：" + low.lowValueReason });
+              reply(res, 400, { ok: false, code: "low-value", error: "低价值/疑似测试残留内容不可设为 P0：" + low.lowValueReason, detail: low.lowValueReason }, origin);
+              return true;
+            }
+          }
           const gate = await checkRuleConflictGate(target, { id, text: nextText, targetPriority: nextPrio });
           if (!gate.ok) {
             auditLog(dataDir, { type: "memory.gate", action: "conflict", agent: "gui", ok: false, detail: P0_CONFLICT_PENDING + "；用户手动编辑 P0/P1 与现有 L0/L1 存在未裁决互斥冲突（不写库）" });
@@ -2591,6 +2681,14 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
             return true;
           }
           patchNeedsConfirm = true;
+        }
+        if (!editConfirm && recPrio === 0 && touchesText) {
+          const low = lowValueOf({ text: nextText, title: nextTitle, lowValueManual: manualNow });
+          if (low.lowValue) {
+            auditLog(dataDir, { type: "memory.gate", action: "low-value", agent: "gui", ok: false, detail: "已有 P0 条目编辑为低价值内容被拒绝：" + low.lowValueReason });
+            reply(res, 400, { ok: false, code: "low-value", error: "已有 P0 条目编辑为低价值内容被拒绝：" + low.lowValueReason, detail: low.lowValueReason }, origin);
+            return true;
+          }
         }
         // 1.5.8（用户裁定）：用户手动编辑属最高权限，不套用 AI 记忆闸门
         // （资产路径、三问、状态词等只约束自动写入通道）。
@@ -2631,6 +2729,12 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
         const d = await target.setDisabled(id, b.disabled);
         if (d.ok) r = { ...r, disabled: d.disabled };
       }
+      if (r && r.ok === false && r.error === "low-value") {
+        auditLog(dataDir, { type: "memory.gate", action: "low-value", agent: "gui", ok: false, ids: [id], detail: "PATCH 被引擎低价值闸门拒绝：" + (r.detail || "") });
+      }
+      if (r && r.ok && b.lowValueManual !== undefined) {
+        auditLog(dataDir, { type: "memory.gate", action: "low-value-manual", agent: "gui", ok: true, ids: [id], detail: "lowValueManual=" + (b.lowValueManual === true) });
+      }
       auditLog(dataDir, {
         type: "memory.update",
         action: "update",
@@ -2641,7 +2745,7 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
         ids: [id],
         ok: !!r.ok,
       });
-      reply(res, r.ok ? 200 : 400, { ok: !!r.ok, ...r }, origin);
+      reply(res, r.ok ? 200 : 400, { ok: !!r.ok, ...(r && r.error === "low-value" ? { code: "low-value" } : {}), ...r }, origin);
       return true;
     }
   }

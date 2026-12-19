@@ -2,6 +2,7 @@
 // 1.5.8 评审 P1：bigram/LCS 会把“每周 vs 每月”“5 vs 8”误判重复并删掉事实；
 // 1.5.9 改为保序 contentSignature：只差标点/停用词才合并，差实词/数字/日期/否定词一律保留。
 // 纯函数，不依赖存储。
+import { p0LowValueReason } from "./priority-policy.mjs";
 
 /** 归一化：只保留中日韩文字、字母、数字，忽略空白/标点/大小写。 */
 export function normalizeText(text) {
@@ -165,9 +166,21 @@ export function uniqueBullets(items, options = {}) {
   const list = Array.isArray(items) ? items : [];
   for (const item of list) {
     const text = typeof item === "string" ? item : String((item && (item.text || item.title)) || "");
+    let skipUntil = "";
     for (const rawLine of text.split(/\n+/)) {
       let line = rawLine.trim();
       if (!line) continue;
+      // 1.5.13 质量修复（联合终稿 v3）：原始会话 JSON / 系统提示残片按块跳过（未闭合块丢弃到该条末尾）
+      if (skipUntil) {
+        if (line.includes(skipUntil)) skipUntil = "";
+        continue;
+      }
+      if (/RAW_JSON_START/i.test(line) && !/RAW_JSON_END/i.test(line)) { skipUntil = "RAW_JSON_END"; continue; }
+      if (/^<!--\s*RAW_JSON/i.test(line) && !/-->/.test(line)) { skipUntil = "-->"; continue; }
+      const openTag = line.match(/<(conversation-checkpoint|system-reminder|available_skills)>/i);
+      if (openTag && !new RegExp("</" + openTag[1] + ">", "i").test(line)) { skipUntil = "</" + openTag[1] + ">"; continue; }
+      if (/RAW_JSON_START|RAW_JSON_END|"memoryBlock"\s*:|<\/?(?:conversation-checkpoint|system-reminder|available_skills)>|^<!--\s*RAW_JSON/i.test(line)) continue;
+      if (p0LowValueReason(line, "")) continue;
       if (/^【[^】]*】(?:要点|专题整合|规律)/.test(line)) continue;
       line = line.replace(/^[-*•\d.、)\s]+/, "").trim();
       if (!line) continue;

@@ -19,6 +19,7 @@
 - **MCP 插件协同协议 v0.4**：`memory mcp capabilities|detect|install [--dry-run]|adopt [--dry-run]|rollback [--dry-run]|probe [--deep]|log`；受管安装（`install.ps1 -Managed`）环境合并防递归、预置接管、`runtimePaths=["config.json","output"]` 跨升级/回滚保留、按 `opId` 保留一份回滚快照、`/health` 身份/ready 校验、`serviceEnabled`/`pausedByUser`/全局开关与 Guardian 探测；官方 zip 资产缺失时阻断，zipball 仅显式 `--allow-zipball` 并标注非官方 digest。
 - **统一消费策略与显式 handoff**：普通召回、蒸馏取材与自动结论共用统一资格判断（排除自动捕获过期项、未确认候选、superseded、P5/P6 等）；显式 handoff 记录 `sourceKind=explicit-handoff` 优先归类并受 1–4000 字符 / ≤3000 tokens 上限；P0 候选确认与隔离晋升写入 `confirmedBy`/`confirmedAt` 审计元数据。
 - **检索热路径优化**：单次快照刷新、只读 `getSync`、top-N 整体复制与余弦有限化，降低大库检索延迟。
+- **2026-12-20 界面与垃圾清理收口**：合并单表进一步精简为 7 个可见列（勾选/展/类别/优先级/内容·标题·ID/状态/操作）与单行摘要；展开详情压缩为 2 张字段表（基本信息/条款与依据；冲突为冲突对比/操作与 CLI 等价命令）；操作按钮统一 80×24（两列网格）、降级改单下拉、状态短标签不遮挡、MCP 卡片自适应不裁切。低价值/无完整语义的蒸馏残渣（`RAW_JSON`/`memoryBlock`/原始会话残留、无完整句蒸馏）在蒸馏/候选/清单路径自动删除或否决并移出计数（含跨项目分片垃圾，有效他项目记忆不跨域删除）；真实库历史垃圾清理前自动备份。`run-all` 并发回归提速（独立沙箱、可调并发、超时串行重试标注）；MCP 探测超时适配 plugin-glm 偶发慢 `/health`（0.9–6.3 秒），避免健康实例被误判。
 
 ### 精准记忆管理与召回
 

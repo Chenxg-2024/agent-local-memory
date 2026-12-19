@@ -418,6 +418,32 @@ try {
   const gt4 = await mcp.guardianTick(ddC, { home: homeC, probeTimeoutMs: 150 });
   const logG = existsSync(join(ddC, "logs", "mcp-plugins.log")) ? readFileSync(join(ddC, "logs", "mcp-plugins.log"), "utf8") : "";
   check("C5 Guardian 失败退避（3s/10s）→3 次后 failed 停止自动尝试 + 日志", gt1.ok === true && g1.state === "retrying" && g1.attempts === 1 && g1.delay > 1500 && g1.delay <= 3500 && g2.state === "retrying" && g2.attempts === 2 && g2.delay > 8000 && g2.delay <= 11000 && g3.state === "failed" && g3.attempts === 3 && gt4.ok === true && (gt4.checked || 0) === 0 && /guardian plugin-glm start-failed attempts=3/.test(logG), JSON.stringify({ g1, g2, g3, checked4: gt4.checked }));
+  const pG = await freePort();
+  const ddG = join(base, "ddG");
+  const homeG = join(base, "homeG");
+  const targetG = join(ddG, "mcp-plugins", "plugin-glm");
+  const srcG = makeFixture(join(base, "srcG"), "0.9.0", pG, targetG, { withInstaller: false });
+  const insG = await mcp.installPlugin(ddG, srcG, { home: homeG, agents: [], runInstaller: false, confirmed: true });
+  const regG2 = mcp.readRegistry(ddG);
+  regG2.plugins["plugin-glm"].serviceEnabled = true;
+  regG2.plugins["plugin-glm"].pausedByUser = false;
+  regG2.plugins["plugin-glm"].guard = { state: "active", attempts: 0, lastAttemptAt: 0, nextAttemptAt: 0, lastError: "", lastSuccessAt: 0 };
+  mcp.writeRegistry(ddG, regG2);
+  const slowSrv = http.createServer((req, res) => {
+    if (req.method === "GET" && req.url === "/health") {
+      setTimeout(() => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, plugin: "plugin-glm", version: "0.9.0", pid: process.pid, port: pG, root: targetG, ready: true, scheduler: { running: true, intervalMs: 5000, heartbeatAt: new Date().toISOString(), lastTickAt: new Date().toISOString(), queueDepth: 0, activeTasks: 0, lastError: "" }, logBytes: { agentAudit: 1, scheduler: 2, total: 3 } }));
+      }, 1400);
+      return;
+    }
+    res.writeHead(404); res.end("not found");
+  });
+  await new Promise((r) => slowSrv.listen(pG, "127.0.0.1", r));
+  const gtSlow = await mcp.guardianTick(ddG, { home: homeG });
+  const regSlow = mcp.readRegistry(ddG).plugins["plugin-glm"];
+  await new Promise((r) => slowSrv.close(r));
+  check("C5b Guardian 默认探测容忍慢 /health（1.4s > 旧 1.2s 上限）不误判重启", insG.ok === true && gtSlow.ok === true && gtSlow.checked === 1 && (gtSlow.restarted || []).length === 0 && regSlow.guard.state === "active" && regSlow.guard.attempts === 0 && regSlow.lastHealth === "healthy", JSON.stringify({ ins: insG.ok, checked: gtSlow.checked, restarted: gtSlow.restarted, guard: regSlow.guard, lastHealth: regSlow.lastHealth }));
   check("C6 toggle off 后清理运行（cOffFinal）", cOffFinal.ok === true, JSON.stringify({ ok: cOffFinal.ok }));
 
   // ================= D. 预置 inspect/adopt + legacy/foreign/other-root blocker =================
@@ -516,6 +542,8 @@ try {
   const serverJs = readFileSync(join(ROOT, "engine", "gui-server.mjs"), "utf8");
   check("E3 GUI 路由齐全（rollback/probe/inspect/adopt/capabilities/confirm）", ['"/api/mcp-plugins/rollback"', '"/api/mcp-plugins/probe"', '"/api/mcp-plugins/inspect"', '"/api/mcp-plugins/adopt"'].every((s) => serverJs.includes(s)) && serverJs.includes("readPluginLog") && appJs.includes("/api/mcp-plugins/rollback") && appJs.includes("/api/mcp-plugins/probe") && appJs.includes("/api/mcp-plugins/inspect") && appJs.includes("/api/mcp-plugins/adopt"));
   check("E4 GUI 卡片含健康详情/探测/回滚/托管开关/预置接管入口/dry-run 计划", ["健康：", "scheduler=", "guard=", "刷新健康", "回滚", "托管运行（保护）", "已暂停", "手动运行（不受保护）", "检查预留目录", "接管 dry-run", "接管并开启托管运行", "安装/接管 dry-run 计划", "data-adopt-run", "data-mcp-preseed"].every((s) => appJs.includes(s)), "markers");
+  check("E4b GUI 未纳管外部实例提示（发现未纳管/已登记 0 个/去纳管引导）+ /api/mcp-plugins/inspect 支持 port 参数 + external 字段", ["发现未纳管", "已登记 ${items.length}", "未纳管运行实例", "scripts\\\\start.bat -stop", "matchingReserved"].every((s) => appJs.includes(s)) && appJs.includes("insp.external") && serverJs.includes("port 必须为 1–65535 的整数") && serverJs.includes("inspectReservedPlugin(dd, { home: homedir(), ...(port !== undefined ? { port } : {}) })"));
+  check("E4c inspectReservedPlugin 去短路：found=false 也 probe 外部实例 + 缺 root matchingReserved=null + pid 兜底", serverJs.includes("inspectReservedPlugin") && readFileSync(join(ROOT, "engine", "mcp-plugins.mjs"), "utf8").includes("probeExternalGlm") && readFileSync(join(ROOT, "engine", "mcp-plugins.mjs"), "utf8").includes("matchingReserved"));
   const confirmCount = (serverJs.match(/code: "confirm"/g) || []).length;
   check("E5 GUI 写端点均带 confirm 校验", ["/api/mcp-plugins/toggle", "/api/mcp-plugins/agents", "/api/mcp-plugins/autostart", "/api/mcp-plugins/enabled", "/api/mcp-plugins/start", "/api/mcp-plugins/stop", "/api/mcp-plugins/rollback", "/api/mcp-plugins/adopt"].every((pth) => serverJs.includes(pth)) && confirmCount >= 6, String(confirmCount));
   check("E6 docs/help 暴露新 mcp 命令", ["mcp capabilities", "mcp rollback", "mcp adopt", "mcp probe", "mcp inspect", "mcp log"].every((s) => readFileSync(join(ROOT, "engine", "cli.mjs"), "utf8").includes(s)));

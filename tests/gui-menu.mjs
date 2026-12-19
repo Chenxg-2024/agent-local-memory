@@ -19,11 +19,11 @@ check("模板位于 content 外（持久）", html.indexOf('<template id="sweepT
 check("MCP 首页/卡片/连接器函数存在", app.includes("async function renderMcpHome") && app.includes("function mcpCardHtml") && app.includes("async function renderMcpConnectors") && app.includes("bindMcpCardActions"));
 check("系统 Tab 5 项 + 日志 Tab 2 项", app.includes('["垃圾清理", "垃圾清理"]') && app.includes('["参数配置", "参数配置"]') && app.includes('["巡检", "巡检任务"]') && app.includes('["自检 / 修复", "自检修复"]') && app.includes('["插件管理", "插件设置"]') && app.includes('["日志", "操作日志"]') && app.includes('["日志治理", "日志治理"]'));
 check("日志治理前端（textContent + 清理/轮转）", app.includes("async function renderLogGovernance") && app.includes("pre.textContent") && app.includes("/api/logs/rotate") && app.includes("/api/logs/clean"));
-check("卡片固定 304x196", /\.mcp-card\s*\{[^}]*width:\s*304px[^}]*height:\s*196px/s.test(css) && /grid-template-columns:\s*repeat\(auto-fill,\s*304px\)/.test(css));
+check("卡片自适应高度不裁切", /\.mcp-card\s*\{[^}]*min-height:\s*196px[^}]*height:\s*auto[^}]*overflow:\s*visible/s.test(css) && /grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(300px,\s*1fr\)\)/.test(css) && /\.mcp-card-ft\s*\{[^}]*flex-wrap:\s*wrap/.test(css));
 check("服务端 toggle/update/refresh 路由", server.includes('"/api/mcp-plugins/toggle"') && server.includes('"/api/mcp-plugins/update"') && server.includes('"/api/mcp-plugins/refresh"'));
 check("GitHub 最新版入口/单一函数/三条路由", app.includes("mcpGithubBtn") && app.includes("openGithubLatestPanel") && app.includes("mcpGhInstall") && server.includes('"/api/mcp-plugins/github/latest"') && server.includes('"/api/mcp-plugins/github/install"') && server.includes("github\\/jobs\\/"));
 check("GitHub 下载≠可运行/二次确认文案", app.includes("下载 ≠ 可运行") && app.includes("mcpGhAck"));
-check("P0 候选并入合并单表：待确认/隔离候选行与展开详情表含内容/隔离原因/冲突匹配/前后对比/冲突分析", app.includes("待确认候选") && app.includes("已隔离候选") && app.includes("条款清单表") && app.includes("评分与隔离表") && app.includes("隔离原因") && app.includes("冲突对象表") && app.includes("来源引用表") && app.includes("前 → 后表") && app.includes("冲突汇总表与判定口径") && app.includes("来源 / 引用") && app.includes("冲突分析") && app.includes("已隔离") && app.includes("data-mv-detail") && app.includes("data-mv-all"));
+check("P0 候选并入合并单表：四类条目与精简详情表（基本信息/条款与依据/冲突对比/操作与 CLI）", ["待确认候选", "已隔离候选", "基本信息", "条款与依据", "评分 / 门槛 / 引用数", "隔离原因", "冲突分析", "冲突对比", "操作与 CLI 等价命令", "前 → 后", "data-mv-detail", "data-mv-all"].every((s) => app.includes(s)));
 const aside = html.slice(html.indexOf('<aside class="right">'), html.indexOf("</aside>", html.indexOf('<aside class="right">')));
 check("垃圾清理模板不再位于记忆右栏", !aside.includes('id="sweepCard"'));
 check("无旧 MCP 插件管理分支残留", !app.includes('name === "MCP 插件管理"'));

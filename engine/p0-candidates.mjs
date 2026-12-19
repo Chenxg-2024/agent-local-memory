@@ -1,6 +1,7 @@
 // 1.5.1 P0 候选提示：只读候选、7 天去重、否决后不再提示；不自动晋升。
-import { distillLadder, pollutionReason } from "./habits.mjs";
+import { distillLadder, pollutionReason, hasCompleteSemantics } from "./habits.mjs";
 import { compareIronRules } from "./iron-rule.mjs";
+import { p0LowValueReason, lowValueOf } from "./priority-policy.mjs";
 
 export const P0_NUDGE_COOLDOWN_MS = 7 * 86400000;
 export const P0_PENDING_MAX = 200;
@@ -313,6 +314,8 @@ export async function listP0Candidates(mem, opts = {}) {
     if (!c || !c.id) return false;
     if (rejected.includes(String(c.id))) return false;
     if (Number(deferred[c.id]) > now) return false;
+    const body = String(c.text || c.excerpt || "").trim();
+    if (body && c.restoredFromQuarantine !== true && (p0LowValueReason(body, String(c.title || "")) || !hasCompleteSemantics(body, String(c.title || "")))) return false;
     return true;
   });
   return { ok: true, count: candidates.length, pending: pending.length, candidates, quarantined: quarantinedCandidates.length, quarantinedCandidates };
@@ -405,6 +408,8 @@ async function confirmPendingCandidate(mem, id, opts = {}) {
   const item = await getPendingCandidate(mem, direct);
   if (!item) return { ok: false, error: "pending-not-found" };
   if (item.relation === "duplicate" && item.matchId) return mergeImportedCandidate(mem, direct, item.matchId);
+  const pendingLow = item.lowValueManual === true ? "人工标记为低价值内容" : p0LowValueReason(item.text || "", item.title || "");
+  if (pendingLow) return { ok: false, error: "low-value", detail: pendingLow };
   if (item.relation === "conflict" && item.matchId) {
     // 导入冲突候选的“替换”本身就是用户显式确认路径（保护条需 replace:true 二次确认），保留既有 transfer 行为。
     if (item.protected && opts.replace !== true) return { ok: false, error: "protected-needs-replace", protected: true };
@@ -469,6 +474,11 @@ export async function confirmP0Candidate(mem, id, opts = {}) {
       results.push({ id: key, ok: false, error: "not-p1" });
       continue;
     }
+    const low = lowValueOf(rec);
+    if (low.lowValue) {
+      results.push({ id: key, ok: false, error: "low-value", detail: low.lowValueReason });
+      continue;
+    }
     // 1.5.13：晋升 P0 前冲突门——与现有 L0/L1 未裁决互斥冲突只入待裁决队列，不写 P0、不降原 P1。
     const gate = await checkRuleConflictGate(mem, { id: key, text: String(rec.text || ""), targetPriority: 0 });
     if (!gate.ok) {
@@ -515,6 +525,8 @@ export async function coexistP0Candidate(mem, id) {
   const item = await getPendingCandidate(mem, id);
   if (!item) return { ok: false, error: "pending-not-found" };
   if (item.relation !== "conflict") return { ok: false, error: "only-conflict" };
+  const low = lowValueOf({ text: item.text || "", title: item.title || "", lowValueManual: item.lowValueManual === true });
+  if (low.lowValue) return { ok: false, error: "low-value", detail: low.lowValueReason };
   const added = await mem.add({
     text: String(item.text || ""),
     title: String(item.title || item.text || "").slice(0, 200),
@@ -541,16 +553,28 @@ export async function resolveP0Conflict(mem, a, b, mode, text) {
   const idb = String(b || "").trim();
   if (!ida || !idb) return { ok: false, error: "需要 a/b 两个 id" };
   const winner = String(mode || "").toLowerCase();
+  if (winner === "keep-a" || winner === "keep-b") {
+    const winId = winner === "keep-a" ? ida : idb;
+    if (mem.store && typeof mem.store.refresh === "function") mem.store.refresh(true);
+    const winRec = mem.store && mem.store.map ? mem.store.map.get(winId) : null;
+    if (winRec && Number(winRec.priority) !== 0) {
+      const low = lowValueOf(winRec);
+      if (low.lowValue) return { ok: false, error: "low-value", detail: low.lowValueReason };
+    }
+  }
   if (winner === "keep-a") {
     await mem.setPriority(idb, 3);
-    await mem.setPriority(ida, 0);
+    const wr = await mem.setPriority(ida, 0);
+    if (wr.ok === false) return wr;
   } else if (winner === "keep-b") {
     await mem.setPriority(ida, 3);
-    await mem.setPriority(idb, 0);
+    const wr = await mem.setPriority(idb, 0);
+    if (wr.ok === false) return wr;
   } else if (winner === "merge") {
     const merged = await mergeP0Candidates(mem, [ida, idb], text);
     if (!merged.ok) return merged;
-    await mem.setPriority(merged.id, 0);
+    const wr = await mem.setPriority(merged.id, 0);
+    if (wr.ok === false) return wr;
   } else if (winner === "defer") {
     await deferP0Candidate(mem, ida, 7);
     await deferP0Candidate(mem, idb, 7);

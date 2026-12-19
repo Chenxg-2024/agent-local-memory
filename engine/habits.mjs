@@ -5,6 +5,65 @@ import { homedir } from "node:os";
 import { resolveDataDir } from "./paths.mjs";
 import { uniqueBullets } from "./text-dedupe.mjs";
 import { distillIntakeEligible } from "./memory-consumption-policy.mjs";
+import { p0LowValueReason } from "./priority-policy.mjs";
+
+/** 完整语义判定（联合终稿 v3.1，用户 2026-12-20 追加）：无完整句/规则谓词/语义长度的蒸馏残留不得进入候选与列表。 */
+export function hasCompleteSemantics(text, title = "") {
+  const t = String(text == null ? "" : text).trim();
+  if (!t) return false;
+  if (p0LowValueReason(t, title)) return false;
+  if (pollutionReason(t)) return false;
+  if (/RAW_JSON|memoryBlock|conversation-checkpoint|system-reminder|available_skills|<!--|-->/i.test(t)) return false;
+  const han = (t.match(/\p{Script=Han}/gu) || []).length;
+  const hasSentencePunct = /[。！？.!?；;]/.test(t);
+  const hasRuleVerb = /(必须|禁止|不得|不要|应当|应该|需要|要求|默认|统一|使用|采用|调用|返回|保存|删除|写入|验证|支持|避免|确保|保证|只允许|仅|优先|先|再|归档|隔离)/.test(t);
+  if (han >= 4 && (hasSentencePunct || hasRuleVerb)) return true;
+  const words = t.split(/\s+/).filter(Boolean).length;
+  return words >= 4 && /[.!?]/.test(t);
+}
+
+/** 自动清理垃圾记录与垃圾蒸馏候选：低价值/无完整语义的蒸馏残留直接删除；垃圾 pending 候选否决并移出（不占条数）。 */
+export async function purgeLowValueGarbage(mem) {
+  ensureLoaded(mem);
+  const removedHits = [];
+  for (const [k, v] of mem.store.map) {
+    if (!k.startsWith("mem:") || !v || typeof v !== "object" || typeof v.text !== "string") continue;
+    const tags = Array.isArray(v.tags) ? v.tags.map((t) => String(t).toLowerCase()) : [];
+    const low = p0LowValueReason(v.text, v.title);
+    const distilled = tags.includes("distilled");
+    if (low || (distilled && !pollutionReason(v.text) && !hasCompleteSemantics(v.text, v.title))) removedHits.push({ id: k, reason: low || "蒸馏产物无完整语义" });
+  }
+  let removedIds = [];
+  if (removedHits.length && typeof mem.forgetMany === "function") {
+    try {
+      const r = await mem.forgetMany(removedHits.map((x) => x.id), { allowForeignGarbage: true });
+      removedIds = Array.isArray(r.ids) ? r.ids : [];
+    } catch {}
+  }
+  const removedSet = new Set(removedIds);
+  const removedRecords = removedHits.filter((x) => removedSet.has(x.id));
+  const rejectedIds = [];
+  const pending = await mem.store.get("meta:p0:pending");
+  if (Array.isArray(pending) && pending.length) {
+    const keep = [];
+    for (const p of pending) {
+      if (!p || typeof p !== "object") continue;
+      const txt = String(p.text || p.excerpt || "");
+      const ttl = String(p.title || "");
+      if (p0LowValueReason(txt, ttl) || !hasCompleteSemantics(txt, ttl)) rejectedIds.push(String(p.id || ""));
+      else keep.push(p);
+    }
+    if (rejectedIds.length) {
+      await mem.store.transaction((tx) => {
+        tx.set("meta:p0:pending", keep);
+        const prev = tx.get("meta:p0:rejected");
+        const arr = Array.isArray(prev) ? prev : [];
+        tx.set("meta:p0:rejected", [...new Set([...arr, ...rejectedIds.filter(Boolean)])].slice(-200));
+      });
+    }
+  }
+  return { removedRecords, removedCount: removedIds.length, rejectedPending: rejectedIds.filter(Boolean) };
+}
 
 const ACTION_RE = /(必须|禁止|统一|总是|默认|只用|不要|规范|约定|流程|口径|规则)/;
 
@@ -342,6 +401,13 @@ function groupByTheme(list) {
 async function makeDistilled(mem, options) {
   const { level, theme, items, kind, apply, dedupe, renderText, report, globalMin } = options;
   const { score, owners } = valueScore(items);
+  const outText = renderText(items);
+  const bulletLines = String(outText || "").split(/\n+/).map((x) => x.trim()).filter((x) => /^[-*•]\s+/.test(x)).map((x) => x.replace(/^[-*•]\s+/, "")).filter((x) => !/^（(?:还有|另有)/.test(x));
+  if (!bulletLines.length || !bulletLines.every((b) => hasCompleteSemantics(b) && !p0LowValueReason(b, ""))) {
+    report.lowValue += items.length;
+    report.garbageSkipped = (report.garbageSkipped || 0) + 1;
+    return null;
+  }
   // 1.5.12 B 方案：全局只留 P0——蒸馏产物（P3/P2/P1）一律落项目域；
   // P1→P0 铁律候选/确认是独立路径（见 distillLadder 末尾），仍可写全局 P0。
   const allowGlobal = false;
@@ -354,24 +420,24 @@ async function makeDistilled(mem, options) {
     return null;
   }
   const res = await mem.add({
-    text: renderText(items),
+    text: outText,
     kind,
     scope,
     priority: level,
     tags: ["distilled", "p" + level, theme],
     dedupeKey: dedupe,
     // 1.4.8：标题取内容摘要，不再用标签主题词（避免「P3 · from:workbuddy」这类无意义标题）。
-    title: "P" + level + " · " + oneLine(renderText(items), 40),
+    title: "P" + level + " · " + oneLine(outText, 40),
     refs: items.slice(0, 20).map((r) => r.id),
   });
   if (res.skipped) {
     // 幂等升级：同层同主题已存在 → 刷新内容/来源，必要时按价值门槛升级到全局；
     // 不再新增第二条，避免蒸馏产物随明细增长而堆积。
     const up = await mem.updateRecord(res.id, {
-      text: renderText(items),
+      text: outText,
       // 1.4.7 三轮：升级路径与新增路径同一标题口径（内容摘要）。旧写法把标题改回
       // 「P3 · 继续」这类连接词主题，等于把坏标题重新写回去。
-      title: "P" + level + " · " + oneLine(renderText(items), 40),
+      title: "P" + level + " · " + oneLine(outText, 40),
       priority: level,
       tags: ["distilled", "p" + level, theme],
     });
@@ -399,6 +465,8 @@ async function makeDistilled(mem, options) {
  */
 export async function distillLadder(mem, options = {}) {
   ensureLoaded(mem);
+  // 用户 2026-12-20 追加：进入蒸馏/候选前自动清理低价值与无完整语义的蒸馏残留，不占条数。
+  const purged = options.purge === false ? { removedRecords: [], removedCount: 0, rejectedPending: [] } : await purgeLowValueGarbage(mem);
   let quarantineRestored = {};
   try {
     const raw = await mem.store.get("meta:p0:quarantineRestored");
@@ -422,6 +490,9 @@ export async function distillLadder(mem, options = {}) {
     p0: 0,
     keptProject: 0,
     lowValue: 0,
+    garbageSkipped: 0,
+    garbageRemoved: purged.removedCount,
+    garbagePendingRejected: purged.rejectedPending.length,
     quarantinedP0: 0,
     quarantinedP0Candidates: [],
     candidatesP0: [],
@@ -509,6 +580,11 @@ export async function distillLadder(mem, options = {}) {
   const isProbeText = (text) => /ZEBRA-\d{3,}|HOOK 验证码是|MCP 冒烟|PITEST|cache-probe|agent-local-memory-1\.\d+\.\d+|local-memory\s+v?1\.\d+\.\d+/i.test(String(text || ""));
   const p1s = visible.filter((r) => distillIntakeEligible(r, { level: 0 }));
   for (const p1 of p1s) {
+    if (!pollutionReason(p1.text) && (p0LowValueReason(p1.text, p1.title) || !hasCompleteSemantics(p1.text, p1.title))) {
+      report.lowValue++;
+      report.garbageSkipped = (report.garbageSkipped || 0) + 1;
+      continue;
+    }
     const refs = Array.isArray(p1.refs) ? p1.refs.map((id) => mem.store.map.get(id)).filter(Boolean) : [];
     const { score } = valueScore([p1, ...refs]);
     const ok = score >= globalMin;

@@ -28,8 +28,8 @@ const MAX_EXTRACT_BYTES = 200 * 1024 * 1024;
 const MAX_ZIP_ENTRIES = 10000;
 const REGISTRY_LOCK_STALE_MS = 120000;
 const REGISTRY_LOCK_WAIT_MS = 15000;
-const PROBE_TIMEOUT_MS = 800;
-const REFRESH_PROBE_BUDGET_MS = 4000;
+const PROBE_TIMEOUT_MS = 12000;
+const REFRESH_PROBE_BUDGET_MS = 15000;
 const REFRESH_LOCK_WAIT_MS = 2000;
 const REFRESH_MAX_PROBES = 20;
 const REFRESH_CONCURRENCY = 4;
@@ -818,7 +818,7 @@ async function startPluginImpl(dataDir, id, options = {}) {
     await updateEntry(dataDir, id, (e) => { e.lastHealth = "tampered"; e.lastError = v.error; }).catch(() => {});
     return { ok: false, tampered: true, error: v.error };
   }
-  const probeMs = Math.max(100, Math.min(5000, Number(options.probeTimeoutMs) || PROBE_TIMEOUT_MS));
+  const probeMs = Math.max(100, Math.min(15000, Number(options.probeTimeoutMs) || PROBE_TIMEOUT_MS));
   const healthArgs = { timeoutMs: probeMs, root: target };
   let lock = readRunLock(dataDir, id);
   if (lock && isRunning(entry, lock)) {
@@ -898,7 +898,7 @@ async function startPluginImpl(dataDir, id, options = {}) {
     while (Date.now() < deadline) {
       if (launcherExit !== null && launcherExit !== 0) break;
       await delay(400);
-      const hh = await healthOk(entry.manifest, { ...healthArgs, timeoutMs: Math.min(probeMs, 1200) });
+      const hh = await healthOk(entry.manifest, { ...healthArgs, timeoutMs: probeMs });
       if (hh.ok) {
         const b = hh.body || {};
         const backendPid = Number(b.pid) > 0 ? Number(b.pid) : 0;
@@ -1059,7 +1059,7 @@ function summarizeProbe(manifest, r) {
 }
 
 export async function refreshPlugins(dataDir, options = {}) {
-  const probeMs = Math.max(50, Math.min(5000, Number(options.probeTimeoutMs) || PROBE_TIMEOUT_MS));
+  const probeMs = Math.max(50, Math.min(15000, Number(options.probeTimeoutMs) || PROBE_TIMEOUT_MS));
   const budgetMs = Math.max(100, Math.min(60000, Number(options.budgetMs) || REFRESH_PROBE_BUDGET_MS));
   const maxProbes = Math.max(1, Math.min(200, Number(options.maxProbes) || REFRESH_MAX_PROBES));
   const concurrency = Math.max(1, Math.min(16, Number(options.concurrency) || REFRESH_CONCURRENCY));
@@ -1640,15 +1640,15 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
     let runningExisting = !!(prev && isRunning(prev, runLock));
     const healthManifest = prev && prev.manifest ? prev.manifest : manifest;
     if (healthManifest && healthManifest.health && healthManifest.health.url) {
-      const probeTimeout = Math.max(100, Math.min(1200, Number(options.probeTimeoutMs) || 800));
+      const probeTimeout = Math.max(100, Math.min(15000, Number(options.probeTimeoutMs) || PROBE_TIMEOUT_MS));
       const hr = await healthOk(healthManifest, { timeoutMs: probeTimeout, root: targetPath });
       healthClass = classifyHealthResult(hr);
       if (healthClass.kind === "legacy") {
-        blockers.push(healthBlocker("legacy-plugin-running", "端口存在旧版 plugin-glm 实例（缺少 plugin 身份字段），请先用旧目录 scripts\\start.bat -stop 停止后再安装", {
+        blockers.push(healthBlocker("legacy-plugin-running", "端口存在旧版 plugin-glm 实例（缺少 plugin 身份字段）：请先停止未纳管实例后重试；ALM 不会自动结束外部进程", {
           pid: healthClass.body && healthClass.body.pid, version: healthClass.body && healthClass.body.version, root: healthClass.body && healthClass.body.root,
         }));
       } else if (healthClass.kind === "other-root") {
-        blockers.push(healthBlocker("health-other-root", "端口已有另一 plugin-glm 实例（root/身份不匹配）", {
+        blockers.push(healthBlocker("health-other-root", "端口已有另一 plugin-glm 实例（root/身份不匹配；pid=" + ((healthClass.body && healthClass.body.pid) || "-") + "，root=" + ((healthClass.body && healthClass.body.root) || "未知") + "）：请先停止未纳管实例（scripts\\start.bat -stop）释放 9030 后重试；ALM 不自动结束外部进程", {
           pid: healthClass.body && healthClass.body.pid, version: healthClass.body && healthClass.body.version, root: healthClass.body && healthClass.body.root,
         }));
       } else if (healthClass.kind === "foreign") {
@@ -2032,11 +2032,11 @@ export async function adoptPlugin(dataDir, dir, options = {}) {
   const warnings = [];
   let healthClass = { kind: "none" };
   if (manifest.health && manifest.health.url) {
-    const hr = await healthOk(manifest, { timeoutMs: Math.min(1000, Number(options.probeTimeoutMs) || 800), root });
+    const hr = await healthOk(manifest, { timeoutMs: Math.min(15000, Number(options.timeoutMs) || Number(options.probeTimeoutMs) || PROBE_TIMEOUT_MS), root });
     healthClass = classifyHealthResult(hr);
-    if (healthClass.kind === "legacy") blockers.push(healthBlocker("legacy-plugin-running", "端口存在旧版 plugin-glm 实例，请先停止再接管", { pid: healthClass.body && healthClass.body.pid, version: healthClass.body && healthClass.body.version, root: healthClass.body && healthClass.body.root }));
-    else if (healthClass.kind === "other-root") blockers.push(healthBlocker("health-other-root", "端口存在另一 plugin-glm 实例（root 不匹配）"));
-    else if (healthClass.kind === "foreign") blockers.push(healthBlocker("health-foreign", "端口被非 plugin-glm 服务占用"));
+    if (healthClass.kind === "legacy") blockers.push(healthBlocker("legacy-plugin-running", "端口存在旧版 plugin-glm 实例，请先停止未纳管实例（如 scripts\\start.bat -stop）后重试；ALM 不会自动结束外部进程", { pid: healthClass.body && healthClass.body.pid, version: healthClass.body && healthClass.body.version, root: healthClass.body && healthClass.body.root }));
+    else if (healthClass.kind === "other-root") blockers.push(healthBlocker("health-other-root", "端口存在另一 plugin-glm 实例（pid=" + ((healthClass.body && healthClass.body.pid) || "-") + "，version=" + ((healthClass.body && healthClass.body.version) || "-") + "，root=" + ((healthClass.body && healthClass.body.root) || "未知") + "，非本受管目录）：请先停止未纳管实例（如 scripts\\start.bat -stop）释放 9030 后重试；ALM 不自动结束外部进程", { pid: healthClass.body && healthClass.body.pid, root: healthClass.body && healthClass.body.root }));
+    else if (healthClass.kind === "foreign") blockers.push(healthBlocker("health-foreign", "端口被非 plugin-glm 服务占用，请释放端口后重试"));
   }
   const serviceEnabled = options.serviceEnabled !== undefined ? options.serviceEnabled === true : (options.autostart === true || (prev ? prev.serviceEnabled === true : false));
   const hostAgents = Array.isArray(options.agents) && options.agents.length ? options.agents : (manifest.agents || []);
@@ -2193,7 +2193,7 @@ export async function rollbackPlugin(dataDir, id, options = {}) {
   const curManifest = entry.manifest || detectPlugin(target).manifest;
   let healthClass = { kind: "none" };
   if (curManifest && curManifest.health && curManifest.health.url) {
-    const hr = await healthOk(curManifest, { timeoutMs: Math.min(1000, Number(options.probeTimeoutMs) || 800), root: target });
+    const hr = await healthOk(curManifest, { timeoutMs: Math.min(15000, Number(options.timeoutMs) || Number(options.probeTimeoutMs) || PROBE_TIMEOUT_MS), root: target });
     healthClass = classifyHealthResult(hr);
     if (healthClass.kind === "legacy") blockers.push(healthBlocker("legacy-plugin-running", "运行中的旧版 plugin-glm 无身份字段，拒绝回滚"));
     else if (healthClass.kind === "other-root") blockers.push(healthBlocker("health-other-root", "端口存在另一 plugin-glm 实例，拒绝回滚"));
@@ -2335,7 +2335,7 @@ export async function probePlugin(dataDir, id, options = {}) {
   let healthClass = { kind: "none" };
   let body = null;
   if (entry.manifest && entry.manifest.health && entry.manifest.health.url) {
-    const hr = await healthOk(entry.manifest, { timeoutMs: Math.min(2000, Number(options.timeoutMs) || 1200), root: target });
+    const hr = await healthOk(entry.manifest, { timeoutMs: Math.min(15000, Number(options.timeoutMs) || 12000), root: target });
     healthClass = classifyHealthResult(hr);
     body = hr && hr.body && typeof hr.body === "object" ? hr.body : null;
     pushCheck("health", healthClass.kind === "matching", healthClass.kind === "matching" ? "HTTP 200 identity ok" : healthClass.error || healthClass.kind);
@@ -2407,12 +2407,89 @@ export async function probePlugin(dataDir, id, options = {}) {
   };
 }
 
+function lookupTcpListenerPid(port) {
+  const p = Number(port);
+  if (!Number.isInteger(p) || p < 1 || p > 65535) return 0;
+  try {
+    const r = spawnSync("netstat", ["-ano", "-p", "tcp"], { encoding: "utf8", windowsHide: true, timeout: 1500 });
+    const out = String((r && r.stdout) || "");
+    for (const raw of out.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!/LISTENING/i.test(line)) continue;
+      const cols = line.split(/\s+/);
+      if (cols.length < 5) continue;
+      const local = cols[1] || "";
+      if (!local.endsWith(":" + p)) continue;
+      const pid = Number(cols[cols.length - 1]);
+      if (Number.isInteger(pid) && pid > 0) return pid;
+    }
+  } catch {}
+  return 0;
+}
+
+/** 1.5.13（联合终稿 v3）：只读探测本机回环端口上的 plugin-glm 外部实例；不写锁/不写注册表/不杀进程。 */
+async function probeExternalGlm(port, reservedRoot, reservedExists, timeoutMs) {
+  const p = Number(port);
+  const base = { detected: false, port: p, plugin: "", version: "", pid: 0, root: "", matchingReserved: null, legacy: false, foreign: false, portBusy: false };
+  if (!Number.isInteger(p) || p < 1 || p > 65535) return base;
+  const getOnce = (ms) => new Promise((resolve) => {
+    const req = http.get(
+      { hostname: "127.0.0.1", port: p, path: "/health", timeout: Math.max(100, Math.min(600, Number(ms) || 600)), headers: { "user-agent": "agent-memory-inspect" } },
+      (res) => {
+        let text = "";
+        res.on("data", (c) => { if (text.length < 32768) text += String(c); });
+        res.on("end", () => {
+          let body = null;
+          try { body = text ? JSON.parse(text) : null; } catch { body = null; }
+          resolve({ status: res.statusCode, body });
+        });
+      },
+    );
+    req.on("timeout", () => { try { req.destroy(); } catch {} resolve({ status: 0, body: null }); });
+    req.on("error", () => resolve({ status: 0, body: null }));
+  });
+  const t = Math.max(100, Math.min(1200, Number(timeoutMs) || 1200));
+  let r = await getOnce(t);
+  // 冷启动/忙时兜底：首次探测超时（plugin-glm /health 偶发阻塞数秒）时，仅当端口确有监听者才再试一次（每次 ≤1.2s）。
+  if (!r.body) {
+    const probePid = lookupTcpListenerPid(p);
+    if (probePid > 0) r = await getOnce(t);
+  }
+  const body = r.body && typeof r.body === "object" ? r.body : null;
+  if (body && String(body.plugin || "") === "plugin-glm") {
+    const root = String(body.root || "");
+    const lookupPid = Number(body.pid) > 0 ? 0 : lookupTcpListenerPid(p);
+    const pid = Number(body.pid) > 0 ? Number(body.pid) : lookupPid;
+    let matchingReserved = null;
+    if (root) matchingReserved = reservedExists ? normComparePath(root) === normComparePath(reservedRoot) : false;
+    return {
+      detected: r.status === 200 && body.ok === true,
+      port: p,
+      plugin: "plugin-glm",
+      version: String(body.version || ""),
+      pid,
+      root,
+      matchingReserved,
+      legacy: body.ok !== true,
+      foreign: false,
+    };
+  }
+  const fallbackPid = lookupTcpListenerPid(p);
+  if (body && body.ok === true && !body.plugin && (body.version || body.root || body.port || body.ready !== undefined)) {
+    return { ...base, pid: Number(body.pid) > 0 ? Number(body.pid) : fallbackPid, version: String(body.version || ""), root: String(body.root || ""), legacy: true };
+  }
+  return { ...base, pid: body && Number(body.pid) > 0 ? Number(body.pid) : fallbackPid, foreign: !!body || fallbackPid > 0, portBusy: !body && fallbackPid > 0 };
+}
+
 export async function inspectReservedPlugin(dataDir, options = {}) {
   const home = options.home || homedir();
   const dd = resolveDataDir(dataDir);
   const root = join(pluginsRoot(dd), "plugin-glm");
-  const base = { ok: true, found: existsSync(root), target: root, dataDir: dd, id: "plugin-glm", at: now() };
-  if (!existsSync(root)) return base;
+  const reservedExists = existsSync(root);
+  const base = { ok: true, found: reservedExists, target: root, dataDir: dd, id: "plugin-glm", at: now() };
+  const extPort = Number.isInteger(Number(options.port)) && Number(options.port) >= 1 && Number(options.port) <= 65535 ? Number(options.port) : 9030;
+  const external = await probeExternalGlm(extPort, root, reservedExists, options.probeTimeoutMs);
+  if (!reservedExists) return { ...base, reservedExists: false, external };
   try {
     const st = lstatSync(root);
     if (st.isSymbolicLink()) return { ...base, ok: false, code: "symlink-rejected", error: "预留目录是符号链接/junction，拒绝检查/接管", blockers: [{ code: "symlink-rejected", message: "symlink/junction" }] };
@@ -2431,11 +2508,11 @@ export async function inspectReservedPlugin(dataDir, options = {}) {
     const warnings = [];
     let healthClass = { kind: "none" };
     if (manifest.health && manifest.health.url) {
-      const hr = await healthOk(manifest, { timeoutMs: Math.min(1000, Number(options.timeoutMs) || 800), root });
+      const hr = await healthOk(manifest, { timeoutMs: Math.min(15000, Number(options.timeoutMs) || Number(options.probeTimeoutMs) || PROBE_TIMEOUT_MS), root });
       healthClass = classifyHealthResult(hr);
-      if (healthClass.kind === "legacy") blockers.push(healthBlocker("legacy-plugin-running", "端口存在旧版 plugin-glm（无 plugin 身份字段），需先停旧实例", { pid: healthClass.body && healthClass.body.pid, version: healthClass.body && healthClass.body.version, root: healthClass.body && healthClass.body.root }));
-      else if (healthClass.kind === "other-root") blockers.push(healthBlocker("health-other-root", "端口存在另一 plugin-glm（root 不匹配）"));
-      else if (healthClass.kind === "foreign") blockers.push(healthBlocker("health-foreign", "端口被非 plugin-glm 服务占用"));
+      if (healthClass.kind === "legacy") blockers.push(healthBlocker("legacy-plugin-running", "端口存在旧版 plugin-glm 实例（version=" + (external.version || "-") + "）：请先停止未纳管实例后重试；ALM 不会自动结束外部进程", { pid: healthClass.body && healthClass.body.pid, version: external.version || (healthClass.body && healthClass.body.version), root: external.root || "" }));
+      else if (healthClass.kind === "other-root") blockers.push(healthBlocker("health-other-root", "端口存在另一 plugin-glm 实例（pid=" + (external.pid || "-") + "，version=" + (external.version || "-") + "，root=" + (external.root || "未知") + "）：请先停止未纳管实例（如 scripts\\start.bat -stop）释放 9030 后重试；ALM 不自动结束外部进程", { pid: external.pid || 0, root: external.root || "" }));
+      else if (healthClass.kind === "foreign") blockers.push(healthBlocker("health-foreign", "端口被非 plugin-glm 服务占用：请释放端口后重试"));
     }
     const hostSpecOc = hostSpec(home, "opencode");
     let hostConfig = { agent: "opencode", installed: false, matches: false, file: hostSpecOc && hostSpecOc.file || "" };
@@ -2475,6 +2552,8 @@ export async function inspectReservedPlugin(dataDir, options = {}) {
     return {
       ...base,
       ok: blockers.length === 0,
+      reservedExists: true,
+      external,
       id: "plugin-glm",
       name: manifest.name,
       version: manifest.version,
@@ -2508,7 +2587,8 @@ export async function guardianTick(dataDir, options = {}) {
     if (Number(guard.nextAttemptAt) > Date.now()) continue;
     checked++;
     const target = p.sourceDir || join(pluginsRoot(dataDir), p.id);
-    const hr = await healthOk(p.manifest, { timeoutMs: Math.min(1200, Number(options.timeoutMs) || 1200), root: target });
+    const guardProbeMs = Math.max(100, Math.min(15000, Number(options.timeoutMs) || Number(options.probeTimeoutMs) || PROBE_TIMEOUT_MS));
+    const hr = await healthOk(p.manifest, { timeoutMs: guardProbeMs, root: target });
     const cls = classifyHealthResult(hr);
     if (cls.kind === "matching") {
       // 身份/liveness 通过：degraded 只展示告警，不自动重启（§4A.2 状态映射）。
@@ -2537,7 +2617,7 @@ export async function guardianTick(dataDir, options = {}) {
       log(dataDir, "guardian " + p.id + " failed attempts=" + attempts);
       continue;
     }
-    const st = await startPlugin(dataDir, p.id, { home, probeTimeoutMs: Number(options.probeTimeoutMs) || 800, restart: true });
+    const st = await startPlugin(dataDir, p.id, { home, probeTimeoutMs: Math.max(100, Math.min(15000, Number(options.probeTimeoutMs) || guardProbeMs)), restart: true });
     if (st && st.ok) {
       restarted.push(p.id);
       log(dataDir, "guardian " + p.id + " restarted pid=" + String(st.pid || 0));
@@ -2567,7 +2647,7 @@ export function startGuardian(dataDir, options = {}) {
   const timer = setInterval(async () => {
     if (stopped || busy) return;
     busy = true;
-    try { await guardianTick(dataDir, { ...options, timeoutMs: 1200 }); } catch {}
+    try { await guardianTick(dataDir, { ...options, timeoutMs: Math.max(100, Math.min(15000, Number(options.timeoutMs) || PROBE_TIMEOUT_MS)) }); } catch {}
     finally { busy = false; }
   }, intervalMs);
   if (timer && typeof timer.unref === "function") timer.unref();

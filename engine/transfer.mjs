@@ -8,6 +8,7 @@ import { compareIronRules, isIronRule } from "./iron-rule.mjs";
 import { addPendingCandidate, countPending, P0_PENDING_MAX } from "./p0-candidates.mjs";
 import { estimateTokens, lineTokens, P0_BUDGET_TOKENS } from "./p0-budget.mjs";
 import { renderP0Lines } from "./p0-render.mjs";
+import { p0LowValueReason } from "./priority-policy.mjs";
 
 export const IMPORT_FORMAT = "agent-local-memory";
 export const IMPORT_VERSION = 1;
@@ -418,7 +419,8 @@ export async function planP0Import(mem, p0Records, opts = {}) {
 
 /** P0 导入执行：direct/similar 直接生效；duplicate/conflict 进暂存或按池满降级。 */
 export async function applyP0Plan(mem, plan, onProgress) {
-  const stats = { written: 0, skipped: 0, pending: 0, pendingDuplicates: 0, pendingConflicts: 0, merged: 0, poolFullSkipped: 0 };
+  const stats = { written: 0, skipped: 0, pending: 0, pendingDuplicates: 0, pendingConflicts: 0, merged: 0, poolFullSkipped: 0, lowValueDowngraded: 0 };
+  const lowValue = [];
   const total =
     (plan.direct ? plan.direct.length : 0) +
     (plan.similar ? plan.similar.length : 0) +
@@ -426,9 +428,31 @@ export async function applyP0Plan(mem, plan, onProgress) {
     (plan.conflict ? plan.conflict.length : 0);
   let done = 0;
   const addP0 = async (rec) => {
+    const title = String(rec.title || rec.text || "").slice(0, MAX_IMPORT_TITLE);
+    const lowReason = rec && rec.lowValueManual === true ? "人工标记为低价值内容" : p0LowValueReason(rec && rec.text, title);
+    if (lowReason) {
+      // 联合终稿 v3：低价值 P0 导入不静默按 P0 写入、不丢弃——仍写入但降为 P6 并移除铁律/治理标签，结果逐条列明。
+      const rawTags = Array.isArray(rec.tags) ? rec.tags : [];
+      const tags = rawTags.filter((t) => !GOVERNANCE_TAGS.has(String(t).toLowerCase())).slice(0, 12);
+      const out = await mem.add({
+        text: String(rec.text || ""),
+        title,
+        kind: "fact",
+        scope: rec.scope === "global" ? "global" : "project",
+        priority: 6,
+        tags,
+        skipRuleScan: true,
+        deferEmbed: true,
+      });
+      stats.lowValueDowngraded++;
+      lowValue.push({ id: (out && out.id) || "", title, reason: lowReason, priority: 6, skipped: !!(out && out.skipped) });
+      if (out && out.skipped) stats.skipped++;
+      else stats.written++;
+      return out;
+    }
     const out = await mem.add({
       text: String(rec.text || ""),
-      title: String(rec.title || rec.text || "").slice(0, MAX_IMPORT_TITLE),
+      title,
       kind: "fact",
       scope: rec.scope === "global" ? "global" : "project",
       priority: 0,
@@ -436,7 +460,7 @@ export async function applyP0Plan(mem, plan, onProgress) {
       skipRuleScan: true,
       deferEmbed: true,
     });
-    if (out.skipped) stats.skipped++;
+    if (out && out.skipped) stats.skipped++;
     else stats.written++;
     return out;
   };
@@ -504,7 +528,7 @@ export async function applyP0Plan(mem, plan, onProgress) {
     done++;
     onProgress && onProgress("pending", done, total);
   }
-  return stats;
+  return { ...stats, lowValue };
 }
 
 /** 预算估算：调用注入侧唯一实现 renderP0Lines，不复制逻辑。 */
