@@ -71,7 +71,7 @@ function call(method, path, body) {
         });
       },
     );
-    req.setTimeout(30000, () => req.destroy(new Error("HTTP timeout " + path)));
+    req.setTimeout(90000, () => req.destroy(new Error("HTTP timeout " + path)));
     req.on("error", reject);
     if (data) req.write(data);
     req.end();

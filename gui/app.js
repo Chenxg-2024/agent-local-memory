@@ -259,9 +259,9 @@ document.addEventListener("keydown", (e) => {
 });
 
 // 统一危险确认：删除类操作必须显式警告，默认「取消」。
-function warnConfirm(title, message, confirmText) {
+function warnConfirm(title, message, confirmText, warningText) {
   return new Promise((resolve) => {
-    modal(title, `<div class="alm-item" style="background:#fff7ed;border-color:#fed7aa"><b style="color:#9a3412">⚠ 此操作不可撤销</b><p style="color:#9a3412;margin-bottom:0">${esc(message)}</p></div>
+    modal(title, `<div class="alm-item" style="background:#fff7ed;border-color:#fed7aa"><b style="color:#9a3412">${esc(warningText || "⚠ 此操作不可撤销")}</b><p style="color:#9a3412;margin-bottom:0">${esc(message)}</p></div>
       <div class="alm-modal-ft" style="padding:12px 0 0"><button class="btn" id="wcCancel">取消</button><button class="btn primary" id="wcOk" style="background:#dc2626;border-color:#dc2626">${esc(confirmText || "确认删除")}</button></div>`);
     const done = (v) => { MODAL_ON_ESC = null; closeModal(); resolve(v); };
     $("#wcCancel").onclick = () => done(false);
@@ -1156,7 +1156,7 @@ async function runMergedP0View(carry = {}) {
     if (act === "bulk-ignore") {
       const list = g.filter((r) => r.item.disabled !== true);
       if (!list.length) return failKeep("所选全局条目均已是忽略（停用）状态");
-      const ok = await askInView("批量忽略（停用）全局条目", `将停用所选 ${list.length} 条全局记忆：不删除、不迁移，停用后不再注入/召回；可随时在清单中恢复启用。确认？`, `忽略（${list.length} 条）`);
+      const ok = await askInView("批量忽略（停用）全局条目", `将停用所选 ${list.length} 条全局记忆：不删除、不迁移，停用后不再注入/召回；可随时在清单中恢复启用。确认？`, `忽略（${list.length} 条）`, "⚠ 无法通过「撤销」回退；停用不删除、不迁移，可在清单中「恢复启用」");
       if (!ok) return;
       return loopPatch(list, { disabled: true }, "已忽略");
     }
@@ -1299,7 +1299,7 @@ async function runMergedP0View(carry = {}) {
   document.querySelectorAll("[data-gt-ignore]").forEach((btn) => {
     btn.onclick = async () => {
       const id = btn.dataset.gtIgnore;
-      if (!(await askInView("忽略（停用）全局条目", "将停用该记忆：不删除、不迁移，停用后不再注入/召回；可随时在清单中恢复启用。确认忽略？", "忽略"))) return;
+      if (!(await askInView("忽略（停用）全局条目", "将停用该记忆：不删除、不迁移，停用后不再注入/召回；可随时在清单中恢复启用。确认忽略？", "忽略", "⚠ 无法通过「撤销」回退；停用不删除、不迁移，可在清单中「恢复启用」"))) return;
       try {
         const res = await api("/api/memories/" + encodeURIComponent(id), { method: "PATCH", body: JSON.stringify({ disabled: true }) });
         if (!res || res.ok === false) throw new Error((res && res.error) || "忽略失败");
