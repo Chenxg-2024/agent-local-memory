@@ -1,0 +1,595 @@
+// 1.5.13 R2 Node 根因治理测试（A23–A28b）：快照 worker / 网关组合轮询 / nodeGuard / event loop / 预算与宽限期 /
+// 排水与 503 / 同端口安全换代与取消 / 插件对账 / 重启风暴保护 / memCache LRU（全部临时沙箱，不碰真实数据）。
+import { mkdtempSync, mkdirSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawn } from "node:child_process";
+import net from "node:net";
+import http from "node:http";
+import { openMemory } from "../engine/memory-engine.mjs";
+import * as mcp from "../engine/mcp-plugins.mjs";
+
+if (!existsSync(fileURLToPath(new URL("../tools/alm-gateway/alm-gateway.exe", import.meta.url)))) {
+  console.log("SKIP node-governance 依赖 Rust 网关二进制 tools/alm-gateway/alm-gateway.exe（公开源码仓不含二进制，需安装包或自行构建）");
+  process.exit(77);
+}
+
+let fail = 0;
+const check = (name, ok, detail = "") => { console.log((ok ? "PASS" : "FAIL") + "  " + name + (detail ? "  :: " + detail : "")); if (!ok) fail++; };
+const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.once("error", rej); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => res(p)); }); });
+function req(port, path, method = "GET", body = "", extra = {}) {
+  return new Promise((resolve) => {
+    const data = body ? Buffer.from(body, "utf8") : null;
+    const r = http.request({ host: "127.0.0.1", port, path, method, headers: Object.assign({ host: "127.0.0.1:" + port }, data ? { "content-type": "application/json", "content-length": data.length } : {}, extra || {}), timeout: 15000 }, (res) => {
+      let t = ""; res.on("data", (c) => t += c); res.on("end", () => { let j = null; try { j = JSON.parse(t); } catch {} resolve({ status: res.statusCode, headers: res.headers, text: t, json: j }); });
+    });
+    r.on("error", () => resolve({ status: 0, headers: {}, text: "", json: null }));
+    r.on("timeout", () => { try { r.destroy(); } catch {} resolve({ status: 0, headers: {}, text: "", json: null }); });
+    if (data) r.write(data); r.end();
+  });
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const write = (p, s) => { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, s, "utf8"); };
+function isAlive(pid) { try { process.kill(Number(pid), 0); return true; } catch { return false; } }
+function httpHealth(port) {
+  return new Promise((resolve) => {
+    const r = http.get({ host: "127.0.0.1", port, path: "/health", timeout: 900 }, (res) => { let t = ""; res.on("data", (c) => t += c); res.on("end", () => resolve({ status: res.statusCode, body: t })); });
+    r.on("error", () => resolve({ status: 0, body: "" }));
+    r.on("timeout", () => { try { r.destroy(); } catch {} resolve({ status: 0, body: "" }); });
+  });
+}
+const gui = fileURLToPath(new URL("../engine/gui-server.mjs", import.meta.url));
+const base = mkdtempSync(join(tmpdir(), "am-nodegov-"));
+const children = [];
+const testPorts = [];
+const trackedPids = new Set();
+async function presetOpts(dataDir, proj, apply) {
+  mkdirSync(join(dataDir, "logs"), { recursive: true });
+  mkdirSync(proj, { recursive: true });
+  const m = openMemory({ projectDir: proj, dataDir });
+  const r = await m.config({ apply });
+  try { if (typeof m.flush === "function") m.flush(); } catch {}
+  return r;
+}
+async function startBackend(args, opts = {}) {
+  const port = opts.port || await freePort();
+  const dataDir = opts.dataDir || join(base, "d-" + port);
+  const proj = opts.proj || join(base, "p-" + port);
+  mkdirSync(join(dataDir, "logs"), { recursive: true });
+  mkdirSync(proj, { recursive: true });
+  const child = spawn(process.execPath, [gui, "--backend-only", "--port", String(port), "--data-dir", dataDir, "--project", proj, "--no-auth", ...args], { stdio: "ignore", windowsHide: true });
+  children.push(child);
+  testPorts.push(port);
+  let ready = false;
+  for (let i = 0; i < 80; i++) { const h = await req(port, "/health"); if (h.status === 200 && h.json && h.json.ok) { ready = true; break; } await sleep(150); }
+  return { port, dataDir, proj, child, ready };
+}
+async function waitPidChange(port, oldPid, timeoutMs = 12000) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    const h = await req(port, "/health");
+    if (h.status === 200 && h.json && Number(h.json.pid) > 0 && Number(h.json.pid) !== oldPid) return { pid: Number(h.json.pid), at: Date.now() };
+    await sleep(120);
+  }
+  return { pid: 0, at: 0 };
+}
+async function waitAudit(dataDir, needle, timeoutMs = 12000) {
+  const file = join(dataDir, "logs", "audit.log");
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    const text = existsSync(file) ? readFileSync(file, "utf8") : "";
+    if (text.includes(needle)) return text;
+    await sleep(80);
+  }
+  return existsSync(file) ? readFileSync(file, "utf8") : "";
+}
+async function waitDraining(port, timeoutMs = 9000) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    const rt = await req(port, "/api/runtime");
+    if (rt.status === 200 && rt.json && rt.json.nodeGuard && rt.json.nodeGuard.memoryState === "draining-restart") return { ok: true, rt };
+    await sleep(50);
+  }
+  return { ok: false, rt: null };
+}
+// 合法预算范围（128–8192）内的低线 128/129 + 真实 Buffer 抬升 RSS；随后把磁盘预算改高，供换代新进程读取后稳定运行。
+async function allocAndRaiseConfig(port, mb = 120) {
+  const alloc = await req(port, "/api/__bench/alloc", "POST", JSON.stringify({ mb }), { origin: "http://127.0.0.1:" + port });
+  const high = await req(port, "/api/config", "POST", JSON.stringify({ apply: { nodeMemorySoftMB: 4096, nodeMemoryHardMB: 8192 } }), { origin: "http://127.0.0.1:" + port });
+  return { alloc, high };
+}
+try {
+  // ── 1) 主后端：snapshot / nodeGuard / 既有路由 / 事件循环阻塞捕获 ──
+  const b = await startBackend(["--node-soft-mb", "4096", "--node-hard-mb", "8192", "--event-loop-window-ms", "100", "--bench-allow-block"]);
+  check("临时后端启动（backend-only，临时 dataDir）", b.ready === true, "port=" + b.port);
+  if (b.ready) {
+    const h = await req(b.port, "/health");
+    check("/health 暴露 pid/nodeGuard/backend/eventLoopLagMs", h.status === 200 && h.json && h.json.pid === b.child.pid && h.json.nodeGuard && typeof h.json.nodeGuard.rssMB === "number" && typeof h.json.nodeGuard.heapUsedMB === "number" && h.json.backend && typeof h.json.backend.reachable === "boolean" && h.json.eventLoopLagMs && Array.isArray(h.json.eventLoopLagMs.windows));
+    const rt = await req(b.port, "/api/runtime");
+    check("/api/runtime 暴露 nodeGuard 与生效配置（软/硬/缓存上限）+ 默认宽限期 30000ms + 默认重启模式 warn-only", rt.status === 200 && rt.json && rt.json.nodeGuard && rt.json.nodeGuard.softMB === 4096 && rt.json.nodeGuard.hardMB === 8192 && rt.json.nodeGuardConfig && rt.json.nodeGuardConfig.nodeMemCacheMax >= 1 && rt.json.nodeGuardConfig.nodeMemCacheMax <= 8 && rt.json.nodeGuardConfig.graceMs === 30000 && rt.json.nodeGuard.restartMode === "warn-only" && rt.json.nodeGuardConfig.nodeMemoryRestartMode === "warn-only" && rt.json.memCache && rt.json.memCache.max >= 1 && rt.json.memCache.size <= rt.json.memCache.max, JSON.stringify({ soft: rt.json && rt.json.nodeGuard && rt.json.nodeGuard.softMB, cache: rt.json && rt.json.nodeGuardConfig && rt.json.nodeGuardConfig.nodeMemCacheMax, grace: rt.json && rt.json.nodeGuardConfig && rt.json.nodeGuardConfig.graceMs, mode: rt.json && rt.json.nodeGuardConfig && rt.json.nodeGuardConfig.nodeMemoryRestartMode }));
+    const s1 = await req(b.port, "/api/gateway/snapshot");
+    check("/api/gateway/snapshot 返回 mcp/runtime/config/summary/computedAt", s1.status === 200 && s1.json && s1.json.ok && s1.json.mcp && Array.isArray(s1.json.mcp.items) && s1.json.runtime && s1.json.config && s1.json.summary && Array.isArray(s1.json.summary.items) && typeof s1.json.computedAt === "number" && Date.now() - s1.json.computedAt <= 2000, JSON.stringify({ age: s1.json ? Date.now() - s1.json.computedAt : -1 }));
+    await sleep(260);
+    const s2 = await req(b.port, "/api/gateway/snapshot");
+    check("快照 worker 固定周期主动刷新（computedAt 前进且新鲜）", s2.status === 200 && s2.json && s2.json.computedAt > s1.json.computedAt && Date.now() - s2.json.computedAt <= 2000, "c1=" + (s1.json && s1.json.computedAt) + " c2=" + (s2.json && s2.json.computedAt));
+    const legacy = await req(b.port, "/api/mcp-plugins");
+    const sum = await req(b.port, "/api/mcp-plugins/summary");
+    const cfg = await req(b.port, "/api/gui/config");
+    check("既有 4 路由行为保留（/api/mcp-plugins、/summary、/api/gui/config）", legacy.status === 200 && legacy.json && Array.isArray(legacy.json.items) && sum.status === 200 && sum.json && sum.json.summary === true && cfg.status === 200 && cfg.json && cfg.json.ok === true);
+    const blk = await req(b.port, "/api/__bench/block", "POST", JSON.stringify({ ms: 120 }), { origin: "http://127.0.0.1:" + b.port });
+    let e = null;
+    const blkEnd = Date.now() + 2500;
+    while (Date.now() < blkEnd) {
+      const rt2 = await req(b.port, "/api/runtime");
+      e = rt2.json && rt2.json.eventLoopLagMs;
+      if (e && e.maxObservedMs >= 50) break;
+      await sleep(80);
+    }
+    check("事件循环监测捕获单次 120ms 阻塞（maxObservedMs）", blk.status === 200 && e && e.maxObservedMs >= 50, JSON.stringify({ status: blk.status, max: e && e.maxObservedMs, peakP95: e && e.peakP95Ms, windows: e && e.windows && e.windows.length }));
+    check("事件循环窗口保留最近 12 个且含 p50/p95/p99/max", e && Array.isArray(e.windows) && e.windows.length >= 1 && e.windows.length <= 12 && typeof e.windows[0].p95Ms === "number" && typeof e.windows[0].p99Ms === "number");
+    // 持续阻塞断言 P95 升高（连续 3 次 120ms 阻塞，窗口 100ms）
+    for (let i = 0; i < 3; i++) { await req(b.port, "/api/__bench/block", "POST", JSON.stringify({ ms: 120 }), { origin: "http://127.0.0.1:" + b.port }); await sleep(30); }
+    await sleep(260);
+    const rt3 = await req(b.port, "/api/runtime");
+    const e3 = rt3.json && rt3.json.eventLoopLagMs;
+    check("持续阻塞时窗口 P95 升高（peakP95Ms ≥ 80ms）", e3 && e3.peakP95Ms >= 80, JSON.stringify({ peakP95: e3 && e3.peakP95Ms, max: e3 && e3.maxObservedMs }));
+    // 正常负载 P95：短时负载后看最近窗口（无阻塞操作的新窗口）应 ≤50ms
+    await sleep(450);
+    const rtIdle = await req(b.port, "/api/runtime");
+    const eIdle = rtIdle.json && rtIdle.json.eventLoopLagMs;
+    const lastWin = eIdle && Array.isArray(eIdle.windows) && eIdle.windows.length ? eIdle.windows[eIdle.windows.length - 1] : null;
+    check("空闲窗口事件循环 P95 ≤50ms", lastWin && lastWin.p95Ms <= 50, JSON.stringify(lastWin && { p50: lastWin.p50Ms, p95: lastWin.p95Ms, p99: lastWin.p99Ms, max: lastWin.maxMs }));
+    const w = await req(b.port, "/api/config", "POST", JSON.stringify({ confirm: true, set: { nodeMemorySoftMB: 128 } }), { origin: "http://127.0.0.1:" + b.port });
+    check("配置写请求可被跟踪并完成（/api/config 写路径兼容）", w.status !== 0);
+
+    // ── 1b) Rust 网关组合轮询：/api/gateway/* 404、热路由 age 从 computedAt 起算、写后加速、后端停止后按 computedAt 标龄 ──
+    const gwPort = await freePort();
+    const guiDir = fileURLToPath(new URL("../gui", import.meta.url));
+    const gwExe = fileURLToPath(new URL("../tools/alm-gateway/alm-gateway.exe", import.meta.url));
+    const gw = spawn(gwExe, ["--host", "127.0.0.1", "--port", String(gwPort), "--gui-dir", guiDir, "--backend-port", String(b.port), "--data-dir", b.dataDir, "--project", b.proj, "--no-auth"], { stdio: "ignore", windowsHide: true });
+    children.push(gw);
+    let gwReady = false;
+    for (let i = 0; i < 80; i++) { const h = await req(gwPort, "/health"); if (h.status === 200 && h.json && h.json.server === "rust") { gwReady = true; break; } await sleep(150); }
+    check("Rust 网关启动（指向临时后端）", gwReady === true, "gwPort=" + gwPort);
+    if (gwReady) {
+      let snapSeen = false;
+      let lastSnap = null;
+      for (let i = 0; i < 60; i++) {
+        const m = await req(gwPort, "/api/mcp-plugins");
+        if (m.status === 200 && m.headers && m.headers["x-state-computed-at"]) { snapSeen = true; lastSnap = m; break; }
+        await sleep(80);
+      }
+      check("网关组合快照就绪（热路由带 x-state-computed-at）", snapSeen === true, lastSnap ? "age=" + lastSnap.headers["x-state-age-ms"] + " cta=" + lastSnap.headers["x-state-computed-at"] : "");
+      const blocked = await req(gwPort, "/api/gateway/snapshot");
+      check("经网关访问 /api/gateway/snapshot 返回 404（不代理给浏览器）", blocked.status === 404);
+      const paths = ["/api/mcp-plugins", "/api/runtime", "/api/gui/config", "/api/mcp-plugins/summary"];
+      let freshOk = true, maxAge = 0, maxSkew = 0;
+      for (const p of paths) {
+        for (let i = 0; i < 8; i++) {
+          const r = await req(gwPort, p);
+          const age = Number(r.headers && r.headers["x-state-age-ms"]);
+          const cta = Number(r.headers && r.headers["x-state-computed-at"]);
+          if (r.status !== 200 || !Number.isFinite(age) || !Number.isFinite(cta)) { freshOk = false; continue; }
+          const skew = Math.abs(age - (Date.now() - cta));
+          maxAge = Math.max(maxAge, age); maxSkew = Math.max(maxSkew, skew);
+          if (age > 200 || skew > 150) freshOk = false;
+          await sleep(15);
+        }
+      }
+      check("网关热路由最坏 age ≤200ms 且 age 从 computedAt 起算", freshOk === true, JSON.stringify({ maxAge, maxSkew }));
+      const wres = await req(gwPort, "/api/mcp-plugins/pause", "POST", JSON.stringify({ id: "bench-no-such-plugin", confirm: true }), { origin: "http://127.0.0.1:" + gwPort });
+      await sleep(80);
+      let boostMax = 0, samples = 0;
+      const tEnd = Date.now() + 850;
+      while (Date.now() < tEnd) {
+        const r = await req(gwPort, "/api/mcp-plugins");
+        const age = Number(r.headers && r.headers["x-state-age-ms"]);
+        if (Number.isFinite(age)) { boostMax = Math.max(boostMax, age); samples++; }
+        await sleep(15);
+      }
+      check("写请求代理成功后 1s 加速轮询期 age 仍保持 ≤200ms", (wres.status === 200 || wres.status === 202) && samples > 10 && boostMax <= 200, JSON.stringify({ status: wres.status, samples, boostMax }));
+      const h1 = await req(gwPort, "/health");
+      check("网关 /health 含 server=rust 与 backend.stateAgeMs/reachable", h1.status === 200 && h1.json && h1.json.server === "rust" && h1.json.backend && h1.json.backend.reachable === true && Number(h1.json.backend.stateAgeMs) <= 200, JSON.stringify(h1.json && h1.json.backend));
+      // 停止后端：热路由仍可读，age 从 computedAt 起算持续增长；<2000ms 可达、>2000ms 不可达
+      try { b.child.kill(); } catch {}
+      await sleep(700);
+      const stale = await req(gwPort, "/api/mcp-plugins");
+      const sAge = Number(stale.headers && stale.headers["x-state-age-ms"]);
+      const sCta = Number(stale.headers && stale.headers["x-state-computed-at"]);
+      const sSkew = Math.abs(sAge - (Date.now() - sCta));
+      const hStale = await req(gwPort, "/health");
+      check("后端停止后热路由按 computedAt 如实标龄（>200ms 陈旧）且 /health 仍可达（≤2000ms）", stale.status === 200 && sAge >= 600 && sSkew <= 200 && hStale.json && hStale.json.backend && hStale.json.backend.reachable === true && Number(hStale.json.backend.stateAgeMs) >= 600 && Number(hStale.json.backend.stateAgeMs) <= 2000, JSON.stringify({ age: sAge, cta: sCta, skew: sSkew, health: hStale.json && hStale.json.backend }));
+      await sleep(1500);
+      const hDead = await req(gwPort, "/health");
+      const stale2 = await req(gwPort, "/api/mcp-plugins");
+      check("超过 2000ms 可达上限后 /health.backend.reachable=false 且快照仍如实标龄", hDead.json && hDead.json.backend && hDead.json.backend.reachable === false && Number(hDead.json.backend.stateAgeMs) > 2000 && Number(stale2.headers && stale2.headers["x-state-age-ms"]) > 2000, JSON.stringify(hDead.json && hDead.json.backend));
+      try { gw.kill(); } catch {}
+    }
+  }
+  // ── 2) 软内存告警（低软线 + 长宽限：只告警不硬重启） ──
+  const b2 = await startBackend(["--node-soft-mb", "16", "--node-hard-mb", "8192", "--node-memory-grace-ms", "60000", "--event-loop-window-ms", "100"]);
+  check("软告警临时后端启动", b2.ready === true, "port=" + b2.port);
+  if (b2.ready) {
+    await sleep(1400);
+    const rt = await req(b2.port, "/api/runtime");
+    const h = await req(b2.port, "/health");
+    const auditFile = join(b2.dataDir, "logs", "audit.log");
+    const audit = existsSync(auditFile) ? readFileSync(auditFile, "utf8") : "";
+    check("超软线只告警 memoryState=soft、不硬重启（pid 不变）", rt.status === 200 && rt.json && rt.json.nodeGuard && rt.json.nodeGuard.memoryState === "soft" && h.json && h.json.pid === b2.child.pid && audit.includes("node.memory.soft"), JSON.stringify({ state: rt.json && rt.json.nodeGuard && rt.json.nodeGuard.memoryState, hasAudit: audit.includes("node.memory.soft") }));
+  }
+  // ── 2b) warn-only 模式（默认）：越过硬线只写告警审计、不进入 draining、不重启、写请求仍可用 ──
+  const b2b = await startBackend(["--node-soft-mb", "16", "--node-hard-mb", "32", "--node-memory-grace-ms", "200", "--event-loop-window-ms", "100"]);
+  check("warn-only 夹具后端启动（默认模式）", b2b.ready === true, "port=" + b2b.port);
+  if (b2b.ready) {
+    let warnRt = null;
+    const end2b = Date.now() + 5000;
+    while (Date.now() < end2b) {
+      const x = await req(b2b.port, "/api/runtime");
+      if (x.status === 200 && x.json && x.json.nodeGuard && x.json.nodeGuard.memoryState === "hard-warn") { warnRt = x.json; break; }
+      await sleep(150);
+    }
+    const h2b = await req(b2b.port, "/health");
+    const w2b = await req(b2b.port, "/api/config", "POST", JSON.stringify({ apply: {} }), { origin: "http://127.0.0.1:" + b2b.port });
+    const audit2bFile = join(b2b.dataDir, "logs", "audit.log");
+    const audit2b = existsSync(audit2bFile) ? readFileSync(audit2bFile, "utf8") : "";
+    check("warn-only 越硬线：memoryState=hard-warn、审计 node.memory.hard(mode=warn-only)、不自动重启（pid 不变、写 200）", !!warnRt && warnRt.nodeGuard.restartMode === "warn-only" && h2b.status === 200 && h2b.json && h2b.json.pid === b2b.child.pid && w2b.status === 200 && audit2b.includes("node.memory.hard") && audit2b.includes("mode=warn-only") && !audit2b.includes("node.restart.draining") && !audit2b.includes("node.restart.recovered"), JSON.stringify({ state: warnRt && warnRt.nodeGuard.memoryState, mode: warnRt && warnRt.nodeGuard.restartMode, pid: h2b.json && h2b.json.pid, write: w2b.status, hasAudit: audit2b.includes("node.memory.hard"), hasDraining: audit2b.includes("node.restart.draining") }));
+  }
+  // ── 3) 静态：GUI restart-blocked/hard-warn 横幅与配置提示 ──
+  const appSrc = readFileSync(fileURLToPath(new URL("../gui/app.js", import.meta.url)), "utf8");
+  check("GUI restart-blocked/hard-warn 横幅 + 可调配置提示存在", appSrc.includes("Node 后端内存重启风暴保护") && appSrc.includes("nodeMemorySoftMB") && appSrc.includes("nodeMemoryHardMB") && appSrc.includes("hard-warn") && appSrc.includes("warn-only 仅告警模式") && appSrc.includes("nodeMemoryRestartMode"));
+
+  // ── 4) 预算配置解析/夹取/优先级 ──
+  const dCfg = join(base, "cfgdata"), pCfg = join(base, "cfgproj");
+  mkdirSync(join(dCfg, "logs"), { recursive: true }); mkdirSync(pCfg, { recursive: true });
+  const cfgMem = openMemory({ projectDir: pCfg, dataDir: dCfg });
+  const d0 = await cfgMem.config({});
+  check("预算默认值 512/1024 与 nodeMemCacheMax=4 + 重启模式默认 warn-only", d0.params.nodeMemorySoftMB === 512 && d0.params.nodeMemoryHardMB === 1024 && d0.params.nodeMemCacheMax === 4 && d0.params.nodeMemoryRestartMode === "warn-only", JSON.stringify({ soft: d0.params.nodeMemorySoftMB, hard: d0.params.nodeMemoryHardMB, cache: d0.params.nodeMemCacheMax, mode: d0.params.nodeMemoryRestartMode }));
+  await cfgMem.config({ apply: { nodeMemoryRestartMode: "bogus" } });
+  const dm1 = await cfgMem.config({});
+  await cfgMem.config({ apply: { nodeMemoryRestartMode: "restart" } });
+  const dm2 = await cfgMem.config({});
+  check("重启模式非法值夹取为 warn-only、restart 可配置", dm1.params.nodeMemoryRestartMode === "warn-only" && dm2.params.nodeMemoryRestartMode === "restart", JSON.stringify({ bogus: dm1.params.nodeMemoryRestartMode, restart: dm2.params.nodeMemoryRestartMode }));
+  await cfgMem.config({ apply: { nodeMemorySoftMB: 64, nodeMemoryHardMB: 64, nodeMemCacheMax: 99 } });
+  const d1 = await cfgMem.config({});
+  check("预算非法/越界夹取：64/64→128/129（soft<hard），缓存上限 99→8", d1.params.nodeMemorySoftMB === 128 && d1.params.nodeMemoryHardMB === 129 && d1.params.nodeMemCacheMax === 8, JSON.stringify({ soft: d1.params.nodeMemorySoftMB, hard: d1.params.nodeMemoryHardMB, cache: d1.params.nodeMemCacheMax }));
+  await cfgMem.config({ apply: { nodeMemorySoftMB: 8000, nodeMemoryHardMB: 9000, nodeMemCacheMax: 0 } });
+  const d2 = await cfgMem.config({});
+  check("预算上限夹取：8000/9000→8000/8192，缓存下限 0→1", d2.params.nodeMemorySoftMB === 8000 && d2.params.nodeMemoryHardMB === 8192 && d2.params.nodeMemCacheMax === 1, JSON.stringify({ soft: d2.params.nodeMemorySoftMB, hard: d2.params.nodeMemoryHardMB, cache: d2.params.nodeMemCacheMax }));
+
+  // ── 5) 宽限期 + 硬线触发同端口安全换代（新后端读更新后配置）+ 插件 pid 不变（重启对账） ──
+  const port5 = await freePort();
+  const d5 = join(base, "d5"), p5 = join(base, "p5"), home5 = join(base, "home5");
+  mkdirSync(join(d5, "logs"), { recursive: true }); mkdirSync(p5, { recursive: true }); mkdirSync(home5, { recursive: true });
+  await presetOpts(d5, p5, { nodeMemorySoftMB: 128, nodeMemoryHardMB: 129 });
+  const fxPort = await freePort();
+  const fxId = "nodegov-fixture";
+  const fxSrc = join(base, "fx-src");
+  write(join(fxSrc, "package.json"), JSON.stringify({ name: fxId, version: "1.0.0" }, null, 2));
+  write(join(fxSrc, "config.json"), JSON.stringify({ mcpHost: "127.0.0.1", mcpPort: fxPort }), "utf8");
+  write(join(fxSrc, "scripts", "server.mjs"), 'import http from "node:http"; import { appendFileSync, mkdirSync } from "node:fs"; import { fileURLToPath } from "node:url"; import { dirname, join } from "node:path"; const root=dirname(dirname(fileURLToPath(import.meta.url))); try{mkdirSync(join(root,"output"),{recursive:true});appendFileSync(join(root,"output","starts.log"),String(process.pid)+"\\n");}catch{} const port=' + fxPort + '; const id="' + fxId + '"; http.createServer((q,s)=>{ if(q.url==="/health"){ s.writeHead(200,{"content-type":"application/json"}); s.end(JSON.stringify({ok:true,plugin:id,pid:process.pid,port,ready:true,scheduler:{running:true,heartbeatAt:Date.now()}})); return;} s.writeHead(404); s.end("no"); }).listen(port,"127.0.0.1"); setInterval(()=>{},1000);\n');
+  write(join(fxSrc, "scripts", "stop.mjs"), "process.exit(0);\n");
+  write(join(fxSrc, "mcp-plugin.json"), JSON.stringify({
+    schema: 1, id: fxId, name: fxId, version: "1.0.0", transport: "remote",
+    url: "http://127.0.0.1:" + fxPort + "/mcp",
+    health: { type: "http", url: "http://127.0.0.1:" + fxPort + "/health", expect: 200, sameOrigin: true, expectBody: { plugin: fxId } },
+    lifecycle: { start: { command: process.execPath, args: ["scripts/server.mjs"], cwd: ".", timeoutMs: 7000 }, stop: { command: process.execPath, args: ["scripts/stop.mjs"], cwd: ".", timeoutMs: 5000 } },
+    agents: [], autostartDefault: false, runtimePaths: ["config.json", "output"],
+  }, null, 2));
+  let fxPid0 = 0, fxStarts0 = 0;
+  const fxStartsFile = join(d5, "mcp-plugins", fxId, "output", "starts.log");
+  const ins5 = await mcp.installPlugin(d5, fxSrc, { home: home5, agents: [], confirmed: true, runInstaller: false, autostart: false });
+  check("换代夹具：fixture 插件安装成功", ins5.ok === true, String(ins5.error || ""));
+  if (ins5.ok) {
+    await mcp.setAutostart(d5, fxId, true);
+    const st5 = await mcp.startPlugin(d5, fxId, { home: home5 });
+    await sleep(700);
+    const fh = await httpHealth(fxPort);
+    try { fxPid0 = Number(JSON.parse(fh.body).pid) || 0; } catch {}
+    try { fxStarts0 = readFileSync(fxStartsFile, "utf8").trim().split(/\r?\n/).filter(Boolean).length; } catch {}
+    check("换代夹具：沙箱插件运行中（Rust 执行器拉起）", st5.ok === true && fxPid0 > 0, JSON.stringify({ ok: st5.ok, pid: fxPid0, starts: fxStarts0, err: st5.error || "" }));
+  }
+  const b5 = await startBackend(["--event-loop-window-ms", "100", "--node-memory-grace-ms", "3000", "--bench-allow-block", "--node-restart-ready-ms", "10000", "--node-restart-mode", "restart"], { port: port5, dataDir: d5, proj: p5 });
+  check("换代夹具：低预算后端启动", b5.ready === true, "port=" + port5);
+  if (b5.ready) {
+    const oldPid = b5.child.pid;
+    trackedPids.add(oldPid);
+    const rt0 = await req(port5, "/api/runtime");
+    check("配置预算生效（soft=128/hard=129 来自 meta:opts）且宽限期可配（3000ms）", rt0.status === 200 && rt0.json && rt0.json.nodeGuard && rt0.json.nodeGuard.softMB === 128 && rt0.json.nodeGuard.hardMB === 129 && rt0.json.nodeGuardConfig.graceMs === 3000, JSON.stringify(rt0.json && { ng: rt0.json.nodeGuard && { soft: rt0.json.nodeGuard.softMB, hard: rt0.json.nodeGuard.hardMB }, grace: rt0.json.nodeGuardConfig && rt0.json.nodeGuardConfig.graceMs }));
+    const hBefore = await req(port5, "/health");
+    const rtBefore = await req(port5, "/api/runtime");
+    const graceLeft = rtBefore.json ? Number(rtBefore.json.nodeGuard.graceMs) - (Date.now() - Number(rtBefore.json.nodeGuard.startedAt)) : -1;
+    check("宽限期内只软告警不硬重启（pid 不变、非 draining-restart）", graceLeft > 500 && hBefore.status === 200 && hBefore.json && hBefore.json.pid === oldPid && rtBefore.json && rtBefore.json.nodeGuard && rtBefore.json.nodeGuard.memoryState !== "draining-restart" && rtBefore.json.nodeGuard.memoryState !== "restart-blocked", JSON.stringify({ graceLeft: Math.round(graceLeft), state: rtBefore.json && rtBefore.json.nodeGuard && rtBefore.json.nodeGuard.memoryState }));
+    const raised = await allocAndRaiseConfig(port5, 120);
+    check("宽限期内抬升 RSS 越过硬线并写入更新后的预算配置（4096/8192）", raised.alloc.status === 200 && raised.alloc.json && raised.alloc.json.ok === true && raised.alloc.json.rssMB > 129 && raised.high.status === 200 && raised.high.json && raised.high.json.ok === true, JSON.stringify({ alloc: raised.alloc.json, high: raised.high.status }));
+    const chg = await waitPidChange(port5, oldPid, 15000);
+    const newPid = chg.pid;
+    if (newPid) trackedPids.add(newPid);
+    check("硬线触发后同端口安全换代：新后端就绪并接管", newPid > 0 && newPid !== oldPid, "old=" + oldPid + " new=" + newPid);
+    if (newPid) {
+      await sleep(1000);
+      const deadOld = !isAlive(oldPid);
+      let pidJson = null;
+      try { pidJson = JSON.parse(readFileSync(join(d5, "gui.pid"), "utf8")); } catch {}
+      const audit5 = existsSync(join(d5, "logs", "audit.log")) ? readFileSync(join(d5, "logs", "audit.log"), "utf8") : "";
+      const rtNew = await req(port5, "/api/runtime");
+      check("换代后旧进程退出、gui.pid.backendPid=新 pid、审计 node.restart.recovered（含旧/新 pid）", deadOld && pidJson && Number(pidJson.backendPid) === newPid && audit5.includes("node.restart.recovered") && audit5.includes("oldPid=" + oldPid) && audit5.includes("newPid=" + newPid), JSON.stringify({ deadOld, guiPid: pidJson, hasRecovered: audit5.includes("node.restart.recovered") }));
+      check("新后端读取更新后的预算配置（4096/8192）且稳定运行", rtNew.status === 200 && rtNew.json && rtNew.json.nodeGuard && rtNew.json.nodeGuard.softMB === 4096 && rtNew.json.nodeGuard.hardMB === 8192 && rtNew.json.nodeGuard.memoryState !== "draining-restart" && rtNew.json.nodeGuard.restarts === 0, JSON.stringify(rtNew.json && rtNew.json.nodeGuard && { soft: rtNew.json.nodeGuard.softMB, hard: rtNew.json.nodeGuard.hardMB, state: rtNew.json.nodeGuard.memoryState, restarts: rtNew.json.nodeGuard.restarts }));
+      const fh1 = await httpHealth(fxPort);
+      let fxPid1 = 0; try { fxPid1 = Number(JSON.parse(fh1.body).pid) || 0; } catch {}
+      let fxStarts1 = 0;
+      try { fxStarts1 = readFileSync(fxStartsFile, "utf8").trim().split(/\r?\n/).filter(Boolean).length; } catch {}
+      const list1 = await req(port5, "/api/mcp-plugins");
+      const item1 = list1.json && Array.isArray(list1.json.items) ? list1.json.items.find((x) => x.id === fxId) : null;
+      check("重启对账：插件进程 pid 不变、启动日志行数不变（未重新 spawn）", fxPid0 > 0 && fxPid1 === fxPid0 && fxStarts0 > 0 && fxStarts1 === fxStarts0, JSON.stringify({ pidBefore: fxPid0, pidAfter: fxPid1, startsBefore: fxStarts0, startsAfter: fxStarts1 }));
+      check("重启对账：新后端插件卡片 running=true 且状态正常", list1.status === 200 && item1 && item1.running === true, JSON.stringify(item1 && { id: item1.id, running: item1.running, state: item1.state, pill: item1.pill }));
+    }
+  }
+  try { await mcp.pausePlugin(d5, fxId, { home: home5 }); } catch {}
+  if (fxPid0 > 0) { try { process.kill(fxPid0); } catch {} }
+
+  // ── 6a) 取消换代：新后端 ready 超时未就绪 → 结束自拉新进程、重绑原端口恢复、无假 recovered ──
+  const port6a = await freePort();
+  const d6a = join(base, "d6a"), p6a = join(base, "p6a");
+  mkdirSync(join(d6a, "logs"), { recursive: true }); mkdirSync(p6a, { recursive: true });
+  await presetOpts(d6a, p6a, { nodeMemorySoftMB: 16, nodeMemoryHardMB: 32 });
+  const b6a = await startBackend(["--node-soft-mb", "16", "--node-hard-mb", "32", "--event-loop-window-ms", "100", "--node-memory-grace-ms", "200", "--node-drain-wait-ms", "300", "--node-restart-ready-ms", "400", "--node-rebind-wait-ms", "6000", "--node-test-health-delay-ms", "8000", "--node-restart-mode", "restart"], { port: port6a, dataDir: d6a, proj: p6a });
+  check("取消换代（ready 超时）夹具后端启动", b6a.ready === true, "port=" + port6a);
+  if (b6a.ready) {
+    const oldPid = b6a.child.pid;
+    trackedPids.add(oldPid);
+    const audit6a = await waitAudit(d6a, "node.restart.canceled", 14000);
+    const mChild = audit6a.match(/node\.restart\.canceled[^\n]*?childPid=(\d+)/);
+    const childPid = mChild ? Number(mChild[1]) : 0;
+    await sleep(400);
+    const h6a = await req(port6a, "/health");
+    let pidJson6a = null;
+    try { pidJson6a = JSON.parse(readFileSync(join(d6a, "gui.pid"), "utf8")); } catch {}
+    const w6a = await req(port6a, "/api/config", "POST", JSON.stringify({ apply: {} }), { origin: "http://127.0.0.1:" + port6a });
+    check("ready 超时取消换代：旧进程重绑原端口恢复服务（pid 不变、写恢复 200）", h6a.status === 200 && h6a.json && h6a.json.pid === oldPid && w6a.status === 200 && w6a.json && w6a.json.ok === true, JSON.stringify({ healthPid: h6a.json && h6a.json.pid, oldPid, write: w6a.status }));
+    check("取消审计：node.restart.canceled(new-backend-not-ready)+pid-restored、不出现 recovered、自拉新进程已退出", audit6a.includes("reason=new-backend-not-ready") && audit6a.includes("node.restart.pid-restored") && !audit6a.includes("node.restart.recovered") && childPid > 0 && childPid !== oldPid && !isAlive(childPid), JSON.stringify({ childPid, childAlive: childPid > 0 ? isAlive(childPid) : null, hasCanceled: audit6a.includes("node.restart.canceled"), hasRecovered: audit6a.includes("node.restart.recovered") }));
+    check("取消后 gui.pid.backendPid 恢复为旧进程", pidJson6a && Number(pidJson6a.backendPid) === oldPid, JSON.stringify(pidJson6a));
+  }
+
+  // ── 6b) 取消换代：模拟新后端启动失败（--node-test-spawn-fail） ──
+  const port6b = await freePort();
+  const d6b = join(base, "d6b"), p6b = join(base, "p6b");
+  mkdirSync(join(d6b, "logs"), { recursive: true }); mkdirSync(p6b, { recursive: true });
+  await presetOpts(d6b, p6b, { nodeMemorySoftMB: 16, nodeMemoryHardMB: 32 });
+  const b6b = await startBackend(["--node-soft-mb", "16", "--node-hard-mb", "32", "--event-loop-window-ms", "100", "--node-memory-grace-ms", "200", "--node-rebind-wait-ms", "6000", "--node-test-spawn-fail", "--node-restart-mode", "restart"], { port: port6b, dataDir: d6b, proj: p6b });
+  check("取消换代（spawn 失败）夹具后端启动", b6b.ready === true, "port=" + port6b);
+  if (b6b.ready) {
+    const oldPid = b6b.child.pid;
+    trackedPids.add(oldPid);
+    const audit6b = await waitAudit(d6b, "node.restart.canceled", 12000);
+    await sleep(400);
+    const h6b = await req(port6b, "/health");
+    const w6b = await req(port6b, "/api/mcp-plugins/pause", "POST", JSON.stringify({ id: "bench-no-such-plugin", confirm: true }), { origin: "http://127.0.0.1:" + port6b });
+    check("spawn 失败取消重启：旧进程恢复服务（pid 不变、写 202/200）、审计 spawn-failed+pid-restored、无 recovered", h6b.status === 200 && h6b.json && h6b.json.pid === oldPid && (w6b.status === 202 || w6b.status === 200) && audit6b.includes("reason=spawn-failed") && audit6b.includes("node.restart.pid-restored") && !audit6b.includes("node.restart.recovered"), JSON.stringify({ healthPid: h6b.json && h6b.json.pid, writeStatus: w6b.status, spawnFailed: audit6b.includes("reason=spawn-failed") }));
+  }
+
+  // ── 7a) 排水：在途写完成（200）、draining 期间新写 503 backend-restarting、读仍可用、settled 后换代 ──
+  const port7a = await freePort();
+  const d7a = join(base, "d7a"), p7a = join(base, "p7a");
+  mkdirSync(join(d7a, "logs"), { recursive: true }); mkdirSync(p7a, { recursive: true });
+  await presetOpts(d7a, p7a, { nodeMemorySoftMB: 128, nodeMemoryHardMB: 129 });
+  const b7a = await startBackend(["--event-loop-window-ms", "100", "--node-memory-grace-ms", "2500", "--node-drain-wait-ms", "3500", "--node-restart-ready-ms", "10000", "--bench-allow-block", "--node-restart-mode", "restart"], { port: port7a, dataDir: d7a, proj: p7a });
+  check("排水（在途写完成）夹具后端启动", b7a.ready === true, "port=" + port7a);
+  if (b7a.ready) {
+    const oldPid = b7a.child.pid;
+    trackedPids.add(oldPid);
+    const raised7a = await allocAndRaiseConfig(port7a, 120);
+    const applyHigh = raised7a.high;
+    check("排水夹具：抬升 RSS 越过硬线并写入更新后的预算配置", raised7a.alloc.status === 200 && raised7a.alloc.json && raised7a.alloc.json.rssMB > 129 && applyHigh.status === 200, JSON.stringify({ alloc: raised7a.alloc.json, high: applyHigh.status }));
+    const slowP = req(port7a, "/api/__bench/slow-write", "POST", JSON.stringify({ ms: 4200 }), { origin: "http://127.0.0.1:" + port7a });
+    const drain = await waitDraining(port7a, 9000);
+    let newWrite = null, readDuringDrain = null;
+    if (drain.ok) {
+      newWrite = await req(port7a, "/api/config", "POST", JSON.stringify({ apply: {} }), { origin: "http://127.0.0.1:" + port7a });
+      readDuringDrain = await req(port7a, "/api/runtime");
+      check("draining-restart 期间：新写直接 503 backend-restarting、读请求仍 200", newWrite.status === 503 && newWrite.json && newWrite.json.code === "backend-restarting" && readDuringDrain.status === 200, JSON.stringify({ write: newWrite.status, code: newWrite.json && newWrite.json.code, read: readDuringDrain.status }));
+    } else {
+      check("draining-restart 期间：新写直接 503 backend-restarting、读请求仍 200", false, "未捕获到 draining-restart 状态");
+    }
+    const slowRes = await slowP;
+    const chg = await waitPidChange(port7a, oldPid, 14000);
+    if (chg.pid) trackedPids.add(chg.pid);
+    await sleep(700);
+    const audit7a = existsSync(join(d7a, "logs", "audit.log")) ? readFileSync(join(d7a, "logs", "audit.log"), "utf8") : "";
+    check("在途写请求在排水上限内完成（200，不被 503）", slowRes.status === 200 && slowRes.json && slowRes.json.ok === true, JSON.stringify({ status: slowRes.status, body: slowRes.json }));
+    check("在途写 settled 后完成换代并写 node.restart.recovered", applyHigh.status === 200 && chg.pid > 0 && chg.pid !== oldPid && audit7a.includes("node.restart.recovered") && !audit7a.includes("node.op.aborted"), JSON.stringify({ newPid: chg.pid, recovered: audit7a.includes("node.restart.recovered"), aborted: audit7a.includes("node.op.aborted") }));
+  }
+
+  // ── 7b) 排水：在途写超时收到 503、插件操作取消并逐项审计、处理函数 settled 后才换代 ──
+  const port7b = await freePort();
+  const d7b = join(base, "d7b"), p7b = join(base, "p7b");
+  mkdirSync(join(d7b, "logs"), { recursive: true }); mkdirSync(p7b, { recursive: true });
+  await presetOpts(d7b, p7b, { nodeMemorySoftMB: 128, nodeMemoryHardMB: 129 });
+  const b7b = await startBackend(["--event-loop-window-ms", "100", "--node-memory-grace-ms", "2500", "--node-drain-wait-ms", "1200", "--node-settle-wait-ms", "9000", "--node-restart-ready-ms", "10000", "--bench-allow-block", "--node-restart-mode", "restart"], { port: port7b, dataDir: d7b, proj: p7b });
+  check("排水（超时 503/插件操作）夹具后端启动", b7b.ready === true, "port=" + port7b);
+  if (b7b.ready) {
+    const oldPid = b7b.child.pid;
+    trackedPids.add(oldPid);
+    const raised7b = await allocAndRaiseConfig(port7b, 120);
+    const applyHigh = raised7b.high;
+    check("超时/插件操作夹具：抬升 RSS 越过硬线并写入更新后的预算配置", raised7b.alloc.status === 200 && raised7b.alloc.json && raised7b.alloc.json.rssMB > 129 && applyHigh.status === 200, JSON.stringify({ alloc: raised7b.alloc.json, high: applyHigh.status }));
+    const slowWriteP = req(port7b, "/api/__bench/slow-write", "POST", JSON.stringify({ ms: 5200 }), { origin: "http://127.0.0.1:" + port7b });
+    const opStart = await req(port7b, "/api/__bench/slow-op", "POST", JSON.stringify({ ms: 5200 }), { origin: "http://127.0.0.1:" + port7b });
+    const opId = opStart.json && opStart.json.operationId ? String(opStart.json.operationId) : "";
+    const slowRes = await slowWriteP;
+    const t503 = Date.now();
+    const chg = await waitPidChange(port7b, oldPid, 16000);
+    if (chg.pid) trackedPids.add(chg.pid);
+    await sleep(700);
+    const audit7b = existsSync(join(d7b, "logs", "audit.log")) ? readFileSync(join(d7b, "logs", "audit.log"), "utf8") : "";
+    check("在途写超过排水上限收到 503 backend-restarting（不强制杀死处理函数）", slowRes.status === 503 && slowRes.json && slowRes.json.code === "backend-restarting" && slowRes.json.retryAfterMs === 1000, JSON.stringify({ status: slowRes.status, json: slowRes.json }));
+    check("在途插件操作纳入排水：逐个审计 node.op.aborted（operationId/pluginId）", opStart.status === 202 && opId && audit7b.includes("node.op.aborted") && audit7b.includes("operationId=" + opId) && audit7b.includes("id=bench-slow-plugin") && audit7b.includes("action=pause"), JSON.stringify({ opStatus: opStart.status, opId, hasAudit: audit7b.includes("node.op.aborted") }));
+    const newPid = chg.pid;
+    check("处理函数 settled 后才换代退出（新 pid 出现时间晚于 503）且写 node.restart.recovered", applyHigh.status === 200 && newPid > 0 && newPid !== oldPid && chg.at >= t503 && audit7b.includes("node.restart.recovered"), JSON.stringify({ newPid, t503, tNew: chg.at, deltaMs: chg.at - t503 }));
+    const rt7b = await req(port7b, "/api/runtime");
+    check("换代后新后端预算为更新后的 4096/8192 且可服务", rt7b.status === 200 && rt7b.json && rt7b.json.nodeGuard && rt7b.json.nodeGuard.softMB === 4096 && rt7b.json.nodeGuard.hardMB === 8192, JSON.stringify(rt7b.json && rt7b.json.nodeGuard && { soft: rt7b.json.nodeGuard.softMB, hard: rt7b.json.nodeGuard.hardMB }));
+  }
+
+  // ── 8) 重启风暴保护：10 分钟 3 次后第 4 次不再自动重启，进入只读降级 ──
+  const port8 = await freePort();
+  const d8 = join(base, "d8"), p8 = join(base, "p8");
+  mkdirSync(join(d8, "logs"), { recursive: true }); mkdirSync(p8, { recursive: true });
+  await presetOpts(d8, p8, { nodeMemorySoftMB: 16, nodeMemoryHardMB: 32 });
+  const b8 = await startBackend(["--node-soft-mb", "16", "--node-hard-mb", "32", "--event-loop-window-ms", "100", "--node-memory-grace-ms", "200", "--node-restart-ready-ms", "10000", "--node-rebind-wait-ms", "4000", "--node-restart-mode", "restart"], { port: port8, dataDir: d8, proj: p8 });
+  check("风暴保护夹具后端启动", b8.ready === true, "port=" + port8);
+  if (b8.ready) {
+    trackedPids.add(b8.child.pid);
+    let blockedPid = 0, blockedRt = null;
+    const end8 = Date.now() + 30000;
+    while (Date.now() < end8) {
+      const rt = await req(port8, "/api/runtime");
+      if (rt.status === 200 && rt.json && rt.json.nodeGuard && rt.json.nodeGuard.memoryState === "restart-blocked") { blockedRt = rt.json; break; }
+      const h = await req(port8, "/health");
+      if (h.status === 200 && h.json && Number(h.json.pid) > 0) blockedPid = Number(h.json.pid);
+      await sleep(200);
+    }
+    if (blockedRt) {
+      const h8 = await req(port8, "/health");
+      if (h8.status === 200 && h8.json && Number(h8.json.pid) > 0) { blockedPid = Number(h8.json.pid); trackedPids.add(blockedPid); }
+      const w8 = await req(port8, "/api/config", "POST", JSON.stringify({ apply: {} }), { origin: "http://127.0.0.1:" + port8 });
+      const r8 = await req(port8, "/api/mcp-plugins");
+      const audit8 = existsSync(join(d8, "logs", "audit.log")) ? readFileSync(join(d8, "logs", "audit.log"), "utf8") : "";
+      let hist = [];
+      try { hist = JSON.parse(readFileSync(join(d8, "logs", "node-restarts.json"), "utf8")); } catch {}
+      check("第 4 次硬触发被风暴保护拦截：memoryState=restart-blocked、审计 node.restart.blocked、触发历史≥4", blockedRt.nodeGuard.memoryState === "restart-blocked" && audit8.includes("node.restart.blocked") && Array.isArray(hist) && hist.length >= 4, JSON.stringify({ state: blockedRt.nodeGuard.memoryState, hist: hist.length, hasBlocked: audit8.includes("node.restart.blocked"), pid: blockedPid }));
+      check("restart-blocked 只读降级：写请求 503 backend-restarting、读请求 200", w8.status === 503 && w8.json && w8.json.code === "backend-restarting" && r8.status === 200 && r8.json && Array.isArray(r8.json.items), JSON.stringify({ write: w8.status, code: w8.json && w8.json.code, read: r8.status }));
+    } else {
+      check("第 4 次硬触发被风暴保护拦截：memoryState=restart-blocked、审计 node.restart.blocked、触发历史≥4", false, "30s 内未进入 restart-blocked");
+    }
+  }
+
+  // ── 9) memCache LRU 上限（nodeMemCacheMax=2）与淘汰前 flush 数据不丢 ──
+  const port9 = await freePort();
+  const d9 = join(base, "d9"), p9 = join(base, "p9"), p9b = join(base, "p9b"), p9c = join(base, "p9c");
+  for (const x of [d9, p9, p9b, p9c]) mkdirSync(join(x, "logs"), { recursive: true });
+  await presetOpts(d9, p9, { nodeMemCacheMax: 2, nodeMemorySoftMB: 4096, nodeMemoryHardMB: 8192 });
+  const b9 = await startBackend(["--event-loop-window-ms", "100"], { port: port9, dataDir: d9, proj: p9 });
+  check("memCache LRU 夹具后端启动", b9.ready === true, "port=" + port9);
+  if (b9.ready) {
+    trackedPids.add(b9.child.pid);
+    const marker = "nodegov-lru-" + Date.now().toString(36);
+    const add9 = await req(port9, "/api/memories?project=" + encodeURIComponent(p9), "POST", JSON.stringify({ text: marker + " 缓存淘汰前 flush 持久化验证条目", priority: 4, q1: true, q2: true, q3: true }), { origin: "http://127.0.0.1:" + port9 });
+    const r9 = await req(port9, "/api/runtime");
+    check("nodeMemCacheMax=2 生效（/api/runtime memCache.max=2）", r9.status === 200 && r9.json && r9.json.nodeGuardConfig && r9.json.nodeGuardConfig.nodeMemCacheMax === 2 && r9.json.memCache && r9.json.memCache.max === 2, JSON.stringify(r9.json && r9.json.memCache));
+    let over = false, lastSize = 0;
+    for (const p of [p9b, p9c, p9, p9b, p9c]) {
+      const x = await req(port9, "/api/runtime?project=" + encodeURIComponent(p));
+      if (x.status === 200 && x.json && x.json.memCache) { lastSize = x.json.memCache.size; if (x.json.memCache.size > x.json.memCache.max) over = true; }
+    }
+    check("多项目访问不超 memCache 上限（LRU 淘汰）", !over && lastSize <= 2, JSON.stringify({ lastSize, over }));
+    const list9 = await req(port9, "/api/memories?project=" + encodeURIComponent(p9) + "&limit=200");
+    const hit = list9.status === 200 && list9.json && Array.isArray(list9.json.items) && list9.json.items.some((x) => JSON.stringify(x).includes(marker));
+    check("memCache 淘汰前 flush：被淘汰项目重新载入后写入的数据仍在", add9.status === 200 && hit, JSON.stringify({ addStatus: add9.status, listStatus: list9.status, hit }));
+  }
+  // ── 10) --bench-sandbox 只读模式：禁业务写/跳过 reconcile，仅放行 --bench-allow-block 的负测控制，强制 warn-only ──
+  const b10 = await startBackend(["--bench-sandbox", "--bench-allow-block", "--event-loop-window-ms", "100", "--node-restart-mode", "restart"]);
+  check("bench-sandbox 只读模式后端启动", b10.ready === true, "port=" + b10.port);
+  if (b10.ready) {
+    trackedPids.add(b10.child.pid);
+    await sleep(600);
+    const w10 = await req(b10.port, "/api/config", "POST", JSON.stringify({ apply: {} }), { origin: "http://127.0.0.1:" + b10.port });
+    const blk10 = await req(b10.port, "/api/__bench/block", "POST", JSON.stringify({ ms: 60 }), { origin: "http://127.0.0.1:" + b10.port });
+    const r10 = await req(b10.port, "/api/mcp-plugins");
+    const rt10 = await req(b10.port, "/api/runtime");
+    const ops10 = existsSync(join(b10.dataDir, "logs", "mcp-ops.jsonl"));
+    check("bench-sandbox：业务写 403 bench-sandbox-readonly、GET 200、负测控制放行、跳过 reconcile、强制 warn-only", w10.status === 403 && w10.json && w10.json.code === "bench-sandbox-readonly" && blk10.status === 200 && r10.status === 200 && rt10.status === 200 && rt10.json && rt10.json.nodeGuard && rt10.json.nodeGuard.restartMode === "warn-only" && !ops10, JSON.stringify({ write: w10.status, block: blk10.status, read: r10.status, mode: rt10.json && rt10.json.nodeGuard && rt10.json.nodeGuard.restartMode, opsLog: ops10 }));
+  }
+  // ── 11) P2-2 migrate-worker 子进程：正常完成 / 失败审计与 /api/runtime 标记 / 重启时在途排水（等待完成与超时终止） ──
+  const b11a = await startBackend(["--event-loop-window-ms", "100", "--node-test-migrate-delay-ms", "150", "--node-test-migrate-hold-ms", "400"]);
+  check("migrate-worker 夹具 A（正常完成）启动", b11a.ready === true, "port=" + b11a.port);
+  if (b11a.ready) {
+    trackedPids.add(b11a.child.pid);
+    let sawRunning = false, finalMw = null;
+    const end11a = Date.now() + 5000;
+    while (Date.now() < end11a) {
+      const rt = await req(b11a.port, "/api/runtime");
+      const mw = rt.json && rt.json.nodeGuard && rt.json.nodeGuard.migrateWorker;
+      if (mw && mw.running === true) sawRunning = true;
+      if (mw && mw.running === false && Number(mw.lastExitAt) > 0) { finalMw = mw; break; }
+      await sleep(60);
+    }
+    const audit11a = existsSync(join(b11a.dataDir, "logs", "audit.log")) ? readFileSync(join(b11a.dataDir, "logs", "audit.log"), "utf8") : "";
+    check("migrate-worker 正常完成：/api/runtime nodeGuard.migrateWorker 登记 running/exit0/摘要，审计 start(hidden)+done，无 failed", finalMw && finalMw.lastExitCode === 0 && finalMw.lastError === "" && finalMw.lastSummary && Number(finalMw.lastSummary.testHoldMs) === 400 && sawRunning && audit11a.includes("node.migrate.worker-start") && audit11a.includes("windowsHide=true") && audit11a.includes("node.migrate.worker-done") && !audit11a.includes("node.migrate.worker-failed"), JSON.stringify({ sawRunning, finalMw }));
+  }
+  const b11b = await startBackend(["--event-loop-window-ms", "100", "--node-test-migrate-delay-ms", "150", "--node-test-migrate-fail"]);
+  check("migrate-worker 夹具 B（失败）启动", b11b.ready === true, "port=" + b11b.port);
+  if (b11b.ready) {
+    trackedPids.add(b11b.child.pid);
+    let finalMw = null;
+    const end11b = Date.now() + 5000;
+    while (Date.now() < end11b) {
+      const rt = await req(b11b.port, "/api/runtime");
+      const mw = rt.json && rt.json.nodeGuard && rt.json.nodeGuard.migrateWorker;
+      if (mw && mw.running === false && Number(mw.lastExitAt) > 0) { finalMw = mw; break; }
+      await sleep(60);
+    }
+    const audit11b = existsSync(join(b11b.dataDir, "logs", "audit.log")) ? readFileSync(join(b11b.dataDir, "logs", "audit.log"), "utf8") : "";
+    check("migrate-worker 启动/运行失败：/api/runtime 标出 lastExitCode=3/lastError，审计 node.migrate.worker-failed", finalMw && finalMw.lastExitCode === 3 && String(finalMw.lastError || "").includes("exit 3") && audit11b.includes("node.migrate.worker-failed"), JSON.stringify({ finalMw }));
+  }
+  const port11c = await freePort();
+  const d11c = join(base, "d11c"), p11c = join(base, "p11c");
+  mkdirSync(join(d11c, "logs"), { recursive: true }); mkdirSync(p11c, { recursive: true });
+  const b11c = await startBackend(["--node-soft-mb", "16", "--node-hard-mb", "32", "--event-loop-window-ms", "100", "--node-memory-grace-ms", "300", "--node-drain-wait-ms", "6000", "--node-restart-ready-ms", "10000", "--node-restart-mode", "restart", "--node-test-migrate-delay-ms", "100", "--node-test-migrate-hold-ms", "2200"], { port: port11c, dataDir: d11c, proj: p11c });
+  check("migrate-worker 夹具 C（重启时在途·等待完成）启动", b11c.ready === true, "port=" + port11c);
+  if (b11c.ready) {
+    const oldPid = b11c.child.pid;
+    trackedPids.add(oldPid);
+    let sawInFlight = false;
+    let newPid = 0;
+    const endC = Date.now() + 14000;
+    while (Date.now() < endC) {
+      const rt = await req(port11c, "/api/runtime");
+      const mw = rt.json && rt.json.nodeGuard && rt.json.nodeGuard.migrateWorker;
+      if (rt.status === 200 && mw && mw.running === true) sawInFlight = true;
+      const h = await req(port11c, "/health");
+      if (h.status === 200 && h.json && Number(h.json.pid) > 0 && Number(h.json.pid) !== oldPid) { newPid = Number(h.json.pid); break; }
+      await sleep(70);
+    }
+    if (newPid) trackedPids.add(newPid);
+    await sleep(700);
+    const audit11c = existsSync(join(d11c, "logs", "audit.log")) ? readFileSync(join(d11c, "logs", "audit.log"), "utf8") : "";
+    const lines11c = audit11c.split(/\r?\n/);
+    const iDone = lines11c.findIndex((l) => l.includes("node.migrate.worker-done"));
+    const iRec = lines11c.findIndex((l) => l.includes("node.restart.recovered"));
+    const hasKilled = lines11c.some((l) => l.includes("node.migrate.worker-killed"));
+    check("重启时在途：排水等待迁移子进程完成（done 审计早于 recovered、无超时 kill），随后换代成功", newPid > 0 && newPid !== oldPid && sawInFlight && iDone >= 0 && iRec > iDone && !hasKilled, JSON.stringify({ sawInFlight, newPid, iDone, iRec, hasKilled }));
+  }
+  const port11d = await freePort();
+  const d11d = join(base, "d11d"), p11d = join(base, "p11d");
+  mkdirSync(join(d11d, "logs"), { recursive: true }); mkdirSync(p11d, { recursive: true });
+  const b11d = await startBackend(["--node-soft-mb", "16", "--node-hard-mb", "32", "--event-loop-window-ms", "100", "--node-memory-grace-ms", "300", "--node-drain-wait-ms", "500", "--node-settle-wait-ms", "3000", "--node-restart-ready-ms", "10000", "--node-restart-mode", "restart", "--node-test-migrate-delay-ms", "100", "--node-test-migrate-hold-ms", "3200"], { port: port11d, dataDir: d11d, proj: p11d });
+  check("migrate-worker 夹具 D（在途超写/插件排水上限）启动", b11d.ready === true, "port=" + port11d);
+  if (b11d.ready) {
+    const oldPid = b11d.child.pid;
+    trackedPids.add(oldPid);
+    let newPid = 0;
+    const endD = Date.now() + 14000;
+    while (Date.now() < endD) {
+      const h = await req(port11d, "/health");
+      if (h.status === 200 && h.json && Number(h.json.pid) > 0 && Number(h.json.pid) !== oldPid) { newPid = Number(h.json.pid); break; }
+      await sleep(70);
+    }
+    if (newPid) trackedPids.add(newPid);
+    await sleep(700);
+    const audit11d = existsSync(join(d11d, "logs", "audit.log")) ? readFileSync(join(d11d, "logs", "audit.log"), "utf8") : "";
+    const lines11d = audit11d.split(/\r?\n/);
+    const iDoneD = lines11d.findIndex((l) => l.includes("node.migrate.worker-done"));
+    const iWaitD = lines11d.findIndex((l) => l.includes("node.restart.migrate-waited"));
+    const iRecD = lines11d.findIndex((l) => l.includes("node.restart.recovered"));
+    check("P2-4 方案甲：在途迁移超写/插件排水上限仍等待自然完成（done→migrate-waited→recovered，无 worker-killed/无 migrate op.aborted），随后换代成功", newPid > 0 && newPid !== oldPid && iDoneD >= 0 && iWaitD > iDoneD && iRecD > iWaitD && !audit11d.includes("node.migrate.worker-killed") && !audit11d.includes('"action":"migrate-worker"'), JSON.stringify({ newPid, iDoneD, iWaitD, iRecD, hasKilled: audit11d.includes("node.migrate.worker-killed"), hasAbortedMigrate: audit11d.includes('"action":"migrate-worker"') }));
+  }
+} finally {
+  try { await mcp.pausePlugin(join(base, "d5"), "nodegov-fixture", { home: join(base, "home5") }); } catch {}
+  for (const pid of trackedPids) { try { process.kill(Number(pid)); } catch {} }
+  for (const port of testPorts) { try { const h = await req(port, "/health"); if (h.status === 200 && h.json && Number(h.json.pid) > 0) process.kill(Number(h.json.pid)); } catch {} }
+  for (const c of children) { try { c.kill(); } catch {} }
+  await sleep(300);
+  try { rmSync(base, { recursive: true, force: true }); } catch {}
+}
+console.log(fail ? "NODE GOVERNANCE FAIL " + fail : "NODE GOVERNANCE OK");
+process.exit(fail === 0 ? 0 : 1);

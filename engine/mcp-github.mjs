@@ -323,6 +323,10 @@ export function cliExitCode(r) {
   if (["network", "timeout", "rate-limit", "http-status", "download-status"].includes(c)) return 3;
   if (["digest-mismatch", "hash-mismatch", "repo-invalid", "identity"].includes(c)) return 4;
   if (c === "installer" || r.installer || r.rolledBack) return 5;
-  if (c === "busy") return 6;
+  if (["busy", "port-busy", "external-instance", "state-conflict", "version-conflict", "global-disabled", "service-disabled", "paused-by-user"].includes(c)) return 6;
+  if (c === "confirm-required" || c === "confirm") return 7;
+  if (c === "test-token-required" || c === "test-token-invalid" || c === "test-token-expired" || c === "test-token-used" || c === "origin-invalid" || c === "loopback-only" || c === "test-token-scope" || c === "report-expired" || c === "unauthorized" || c === "forbidden" || c === "host-invalid" || c === "source-not-allowlisted" || c === "approval-required" || c === "admission-required" || c === "admission-failed" || c === "manifest-invalid" || c === "path-unsafe" || c === "permission-scope-invalid" || c === "secret-detected" || c === "transport-unsupported" || c === "endpoint-not-loopback" || c === "queue-persistence-missing" || c === "shell-wrapper-forbidden" || c === "lifecycle-missing" || c === "extract-limit-exceeded" || c === "ticket-invalid" || c === "ticket-expired" || c === "ticket-revoked" || c === "ticket-state-invalid" || c === "needs-revalidate" || c === "tampered" || c === "legacy_unverified" || c === "duplicate-id") return 8;
+  if (["health-failed", "health-timeout", "health-field-missing", "spawn-failed", "stop-unsupported", "stop-failed", "trial-failed", "trial_failed", "pause-failed", "resume-failed", "protocol-incompatible", "tools-invalid", "nonce-mismatch", "ready-false", "skill-sync-busy"].includes(c)) return 9;
+  if (c === "paused-by-user") return 6;
   return 2;
 }

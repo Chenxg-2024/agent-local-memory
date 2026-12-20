@@ -272,6 +272,10 @@ memory recover --yes          # 从最新备份恢复
 
 ## 10. 排障
 
+- alm-mcp-v1 v1.4 准入/票据/测试通道：`memory mcp validate/admit/tools/ticket/pause/resume/upgrade`、`test-token/test/reconcile/revalidate/ops`；`GET /api/mcp-plugins/capabilities` 握手（standardVersion 1.4/productVersion 1.5.13/features.pauseResume/apiTestChannel）；清单 `pauseMode`/`pauseLevel`；`legacy_degraded` 仅保证不再派发新任务、在途任务可能丢失；API 测试通道 `api-test-channel` 走一次性 HMAC testToken：`POST /api/mcp-admission/test`、`GET /api/mcp-admission/test/{testId}`（六套件、fail-closed）；票据存 `dataDir/mcp-admissions.json`，审计 `logs/mcp-audit.jsonl`，升级/回滚 journal `logs/mcp-ops.jsonl`；准入阻断退出码 8、确认缺失 7、运行期 9、策略/占用 6。
+- Rust 回归/自检/版本一致性：`tools/alm-fastcheck/alm-fastcheck.exe`（`selfcheck/consistency/regress/fix/clean/bench`）；自检不通过按实际退出码处理，不用 fix 改历史记录/测试期望。
+- Rust 网关/Node 根因治理排障：`/health` 与 `/api/runtime` 看 `nodeGuard{rssMB,heapUsedMB,softMB,hardMB,memoryState,restarts,restartMode,eventLoopLagMs}` 与 `backend.stateAgeMs`（从快照 `computedAt` 起算，>200ms 陈旧、>2000ms 不可达）；`nodeMemoryRestartMode` 默认 `warn-only`（`hard-warn` 只审计 `node.memory.hard`），切 `restart` 前须真机稳态 RSS<512MB 且沙箱硬重启用例通过；`restart-blocked` 为重启风暴只读降级（写 503 `backend-restarting`，读与热快照可用）；换代/取消审计 `node.restart.recovered`/`node.restart.canceled`/`node.restart.pid-restored`，插件跨重启用 `reconcilePlugins` 对账不重拉；`/api/gateway/snapshot` 仅本机直连，经网关访问 404。
+
 | 现象 | 处理 |
 |---|---|
 | `向量 = off/failed` | 检查共享运行时（`~/.config/agent-local-memory/runtime.json` 的 `path`）下 `models/bge-small-zh-v1.5/` 三件套与 `node_modules/onnxruntime-node`；失败自动退回纯关键词 |

@@ -5,6 +5,8 @@
 - Memory records, metadata, embeddings, backups, and logs are stored under `~/.agent-memory` (or `AGENT_MEMORY_DIR`).
 - Host configuration files are read/written only for the hosts you choose during installation (for example, adding MCP entries or hooks).
 - No data is uploaded to a hosted service by the core memory engine. Network access only occurs when you explicitly use an integration (for example, an MCP plugin, a remote host model, `memory import` with a URL you provide, or the GitHub latest-release check in the MCP plugin manager, which contacts `api.github.com` and download hosts for the allowlisted repository).
+- MCP standard v1.4 admission state is local: `~/.agent-memory/mcp-admissions.json` (tickets), `logs/mcp-audit.jsonl` (hash-chained audit entries), `logs/mcp-ops.jsonl` (upgrade/rollback ops journal) and persisted pause/resume queue entries. One-time `testToken` values are HMAC-bound to purpose/pluginId/path; API test reports stay local.
+- Node backend governance exposes `nodeGuard` memory/event-loop metrics and hot snapshots only on loopback (`/health`, `/api/runtime`, `/api/gateway/snapshot`; the snapshot route is reachable only by direct loopback, never through the gateway). No data is uploaded.
 
 ## Automatic capture
 

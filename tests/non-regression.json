@@ -12,6 +12,9 @@
     "poc.mjs": "验证性脚本：不进入回归",
     "probe-speed.mjs": "性能探测：依赖本机硬件，不设固定阈值",
     "loomy.mjs": "Loomy 不纳入 1.5.1 验收；保留历史适配器测试文件",
-    "reset-marker.mjs": "运维脚本：重置注入标记，手动执行"
+    "reset-marker.mjs": "运维脚本：重置注入标记，手动执行",
+    "bench-7nodes": "R2 7 关键节点基准与 SLO 实测脚本（手动慢基准，非每日回归）",
+    "bench-load-worker": "R2 基准压测 worker 线程（由 bench-7nodes 启动）",
+    "node-lag-acceptance": "R2 Node 事件循环 lag 主验收脚本（可写一次性沙箱直连 Node 并发8快照+写负载：10s 预热+60s，约 80s 手动慢验收）"
   }
 }

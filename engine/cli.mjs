@@ -1250,10 +1250,126 @@ try {
   } else if (cmd === "mcp") {
     // 1.5.9：MCP 插件管理
     const sub = positional.shift() || "list";
-    const { listPlugins, detectPlugin, installPlugin, adoptPlugin, rollbackPlugin, probePlugin, pluginCapabilities, readPluginLog, inspectReservedPlugin, setAgents, setAutostart, setGlobalEnabled, startPlugin, stopPlugin, uninstallPlugin, togglePlugin, updatePlugin, refreshPlugins, filterPlugins, readRegistry } = await import("./mcp-plugins.mjs");
+    const { listPlugins, detectPlugin, installPlugin, adoptPlugin, rollbackPlugin, probePlugin, pluginCapabilities, readPluginLog, inspectReservedPlugin, setAgents, setAutostart, setGlobalEnabled, startPlugin, stopPlugin, pausePlugin, resumePlugin, uninstallPlugin, togglePlugin, updatePlugin, refreshPlugins, filterPlugins, readRegistry } = await import("./mcp-plugins.mjs");
     const dd = resolveDataDir(flags["data-dir"]);
     let r;
-    if (sub === "capabilities") {
+    if (sub === "test") {
+      const target = typeof flags.id === "string" ? flags.id : (typeof flags.path === "string" ? flags.path : positional[0] || "");
+      const isPath = flags.path !== undefined || (!!target && existsSync(target));
+      const suites = typeof flags.suites === "string" ? flags.suites.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+      const mod = await import("./mcp-conformance.mjs");
+      try {
+        // R2：CLI 本地签发一次性票据并走同一提交闸门（验签/confirm/作用域/审计 fail-closed/一次性/报告落盘）。
+        const tok = mod.issueTestToken(dd, { pluginId: isPath ? "" : target, path: isPath ? target : "" });
+        if (!tok.ok) r = tok;
+        else {
+          const sub2 = await mod.submitMcpTestWithToken({
+            dataDir: dd,
+            token: tok.testToken,
+            local: true,
+            agent: "cli",
+            body: {
+              pluginId: isPath ? "" : target,
+              path: isPath ? target : "",
+              suites,
+              dryRun: flags["dry-run"] !== false,
+              confirm: flags.yes === true || flags.confirm === true,
+              legacy: flags.legacy === true ? true : undefined,
+            },
+          });
+          r = sub2 && sub2.body ? sub2.body : { ok: false, code: "test-submit-failed", error: "测试提交未返回报告" };
+        }
+      } catch (e) {
+        r = { ok: false, code: "internal-error", error: String((e && e.message) || e) };
+      }
+    } else if (sub === "test-token") {
+      const target = typeof flags.id === "string" ? flags.id : (typeof flags.path === "string" ? flags.path : positional[0] || "");
+      const isPath = flags.path !== undefined || (!!target && existsSync(target));
+      const mod = await import("./mcp-conformance.mjs");
+      try {
+        r = mod.issueTestToken(dd, { ttlSec: flags.ttl !== undefined ? Number(flags.ttl) : undefined, pluginId: isPath ? "" : target, path: isPath ? target : "" });
+      } catch (e) {
+        r = { ok: false, code: "test-token-issue-failed", error: String((e && e.message) || e) };
+      }
+    } else if (sub === "reconcile") {
+      try {
+        const mod = await import("./mcp-plugins.mjs");
+        r = await mod.reconcilePlugins(dd, { home: homedir() });
+      } catch (e) { r = { ok: false, code: "reconcile-failed", error: String((e && e.message) || e) }; }
+    } else if (sub === "revalidate") {
+      const id = flags.id || positional[0] || "";
+      if (!id) r = { ok: false, code: "param", error: "revalidate 需要插件 id" };
+      else if (flags.yes !== true && flags.confirm !== true) r = { ok: false, code: "param", error: "重新校验需要 --yes（确认重签准入票据）" };
+      else {
+        try {
+          const mod = await import("./mcp-plugins.mjs");
+          r = await mod.revalidateAdmission(dd, id);
+        } catch (e) { r = { ok: false, code: "revalidate-failed", error: String((e && e.message) || e) }; r.id = id; }
+      }
+    } else if (sub === "validate") {
+      try {
+        const adm = await import("./mcp-admission.mjs");
+        const target = typeof flags.dir === "string" ? flags.dir : (typeof flags.path === "string" ? flags.path : positional[0] || "");
+        const asPath = flags.dir !== undefined || flags.path !== undefined || (!!target && existsSync(target));
+        r = adm.validatePluginStatic(dd, { ...(asPath ? { path: target } : { id: target }), profile: flags.profile, tier: flags.tier, legacy: flags.legacy === true, legacyIdentity: flags["legacy-identity"] === true, sourceDigest: typeof flags["source-digest"] === "string" ? flags["source-digest"] : undefined });
+        if (!r.ok) r.code = (r.blockers[0] && r.blockers[0].code) || "admission-failed";
+      } catch (e) { r = { ok: false, code: "validate-failed", error: String((e && e.message) || e) }; }
+    } else if (sub === "admit") {
+      try {
+        const adm = await import("./mcp-admission.mjs");
+        const target = typeof flags.dir === "string" ? flags.dir : (typeof flags.path === "string" ? flags.path : (flags.id ? String(flags.id) : positional[0] || ""));
+        const asPath = flags.dir !== undefined || flags.path !== undefined || (!!target && existsSync(target));
+        if (!flags.profile) r = { ok: false, code: "param", error: "admit 需要 --profile official|local|dev" };
+        else {
+          r = adm.admitPlugin(dd, {
+            ...(asPath ? { path: target } : { id: target }),
+            profile: flags.profile, tier: flags.tier,
+            confirm: flags.yes === true || flags.confirm === true,
+            dryRun: flags["dry-run"] === true || flags.dryRun === true,
+            legacyIdentity: flags["legacy-identity"] === true,
+            legacy: flags.legacy === true,
+            ttlMs: flags.ttl !== undefined ? Number(flags.ttl) * 1000 : undefined,
+            sourceDigest: typeof flags["source-digest"] === "string" ? flags["source-digest"] : undefined,
+            actor: "cli-user",
+          });
+        }
+      } catch (e) { r = { ok: false, code: "admit-failed", error: String((e && e.message) || e) }; }
+    } else if (sub === "tools") {
+      try {
+        const adm = await import("./mcp-admission.mjs");
+        r = await adm.listToolsSummary(dd, flags.id || positional[0] || "");
+      } catch (e) { r = { ok: false, code: "tools-failed", error: String((e && e.message) || e) }; }
+    } else if (sub === "ticket") {
+      try {
+        const adm = await import("./mcp-admission.mjs");
+        const act = positional.shift() || "list";
+        const id = flags.id || positional[0] || "";
+        if (act === "revoke") {
+          if (flags.yes !== true) r = { ok: false, code: "confirm-required", error: "吊销票据需要 --yes" };
+          else r = adm.revokeTicket(dd, id, { confirm: true, actor: "cli-user" });
+        } else if (act === "show") r = { ok: true, id, ticket: adm.latestTicket(dd, id), tickets: adm.listTickets(dd, { id }) };
+        else r = { ok: true, id, tickets: adm.listTickets(dd, { id }) };
+      } catch (e) { r = { ok: false, code: "ticket-failed", error: String((e && e.message) || e) }; }
+    } else if (sub === "pause") {
+      const id = flags.id || positional[0] || "";
+      if (flags.yes !== true) r = { ok: false, code: "confirm-required", error: "暂停需要 --yes" };
+      else r = await pausePlugin(dd, id, { home: homedir() });
+    } else if (sub === "resume") {
+      const id = flags.id || positional[0] || "";
+      if (flags.yes !== true) r = { ok: false, code: "confirm-required", error: "恢复需要 --yes" };
+      else r = await resumePlugin(dd, id, { home: homedir() });
+    } else if (sub === "upgrade") {
+      const target = typeof flags.dir === "string" ? flags.dir : (typeof flags.path === "string" ? flags.path : positional[0] || "");
+      const dryRun = flags["dry-run"] === true;
+      if (!target) r = { ok: false, code: "param", error: "upgrade 需要目标目录或插件 id" };
+      else if (!dryRun && flags.yes !== true) r = { ok: false, code: "confirm-required", error: "升级需要 --yes" };
+      else r = await installPlugin(dd, target, { home: homedir(), dryRun, confirmed: flags.yes === true, force: flags.force === true });
+    } else if (sub === "ops") {
+      try {
+        const mod = await import("./mcp-plugins.mjs");
+        r = { ok: true, items: mod.readMcpOps(dd, flags.limit !== undefined ? Number(flags.limit) : 100) };
+      } catch (e) { r = { ok: false, code: "ops-failed", error: String((e && e.message) || e) }; }
+    } else if (sub === "capabilities") {
       r = pluginCapabilities(dd);
     } else if (sub === "log") {
       r = readPluginLog(dd, { lines: flags.lines !== undefined ? Number(flags.lines) : 120 });
@@ -2591,12 +2707,23 @@ try {
       Math.min(65535, Number(flags.port) || Number(cfg.params && cfg.params.guiPort) || 8784),
     );
     const guiScript = fileURLToPath(new URL("./gui-server.mjs", import.meta.url));
+    const gatewayBin = fileURLToPath(new URL("../tools/alm-gateway/alm-gateway.exe", import.meta.url));
+    const guiDir = fileURLToPath(new URL("../gui", import.meta.url));
+    const pickFreePort = () => new Promise((resolve, reject) => {
+      import("node:net").then((net) => {
+        const s = net.createServer();
+        s.once("error", reject);
+        s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); });
+      }).catch(reject);
+    });
     if (flags.restart) {
       // 1.4.7：旧 GUI 进程可能仍带旧鉴权；显式重启以加载免凭据版本。
       try {
         const raw = JSON.parse(readFileSync(join(dataRoot, "gui.pid"), "utf8"));
         const pid = Number(raw && raw.pid);
         if (pid > 0) process.kill(pid, "SIGTERM");
+        const bpid = Number(raw && raw.backendPid);
+        if (bpid > 0 && bpid !== pid) process.kill(bpid, "SIGTERM");
       } catch {}
       for (let i = 0; i < 20; i++) {
         await new Promise((r) => setTimeout(r, 200));
@@ -2617,15 +2744,33 @@ try {
       }
     };
     if (!(await healthy())) {
-      try {
-        const child = spawn(
-          process.execPath,
-          [guiScript, "--port", String(portNum), "--data-dir", dataRoot, "--project", flags.project || process.cwd(), ...(flags.auth === true ? [] : ["--no-auth"])],
-          { detached: true, stdio: "ignore", windowsHide: true },
-        );
-        child.unref();
-      } catch {}
-      for (let i = 0; i < 24 && !(await healthy()); i++) await new Promise((r) => setTimeout(r, 250));
+      const authArgs = flags.auth === true ? [] : ["--no-auth"];
+      const useRust = process.platform === "win32" && existsSync(gatewayBin);
+      if (useRust) {
+        try {
+          const backendPort = await pickFreePort();
+          const backend = spawn(process.execPath, [guiScript, "--backend-only", "--host", "127.0.0.1", "--port", String(backendPort), "--data-dir", dataRoot, "--project", flags.project || process.cwd(), ...authArgs], { detached: true, stdio: "ignore", windowsHide: true });
+          backend.unref();
+          const gw = spawn(gatewayBin, ["--host", "127.0.0.1", "--port", String(portNum), "--gui-dir", guiDir, "--backend-port", String(backendPort), "--data-dir", dataRoot, "--project", flags.project || process.cwd(), ...authArgs], { detached: true, stdio: "ignore", windowsHide: true });
+          gw.unref();
+          try { writeFileSync(join(dataRoot, "gui.pid"), JSON.stringify({ pid: gw.pid, backendPid: backend.pid, backendPort, version: VERSION, port: portNum, at: Date.now(), server: "rust" }), "utf8"); } catch {}
+          for (let i = 0; i < 24 && !(await healthy()); i++) await new Promise((r) => setTimeout(r, 200));
+          if (!(await healthy())) {
+            // 启动阶段失败允许回退 Node 入口（运行中不切换）
+            try { if (gw.pid) process.kill(gw.pid, "SIGTERM"); } catch {}
+            try { if (backend.pid) process.kill(backend.pid, "SIGTERM"); } catch {}
+            const child = spawn(process.execPath, [guiScript, "--port", String(portNum), "--data-dir", dataRoot, "--project", flags.project || process.cwd(), ...authArgs], { detached: true, stdio: "ignore", windowsHide: true });
+            child.unref();
+            for (let i = 0; i < 24 && !(await healthy()); i++) await new Promise((r) => setTimeout(r, 200));
+          }
+        } catch {}
+      } else {
+        try {
+          const child = spawn(process.execPath, [guiScript, "--port", String(portNum), "--data-dir", dataRoot, "--project", flags.project || process.cwd(), ...authArgs], { detached: true, stdio: "ignore", windowsHide: true });
+          child.unref();
+        } catch {}
+        for (let i = 0; i < 24 && !(await healthy()); i++) await new Promise((r) => setTimeout(r, 250));
+      }
     }
     let rotatedProof = "";
     if (flags.rotate) {
@@ -2732,6 +2877,13 @@ try {
       "  memory mcp adopt --dir <预留target> --agents opencode [--yes] [--autostart] [--dry-run] [--json]\n" +
       "  memory mcp rollback <id> --yes [--dry-run] [--restore-config] [--json]\n" +
       "  memory mcp delete|uninstall <id> --yes [--keep-skill] | refresh | start <id> | stop <id> | toggle <id> --on|--off | global --on|--off\n" +
+  "  memory mcp validate <dir|id> [--profile official|local|dev] [--tier L0-L3] [--json]\n" +
+  "  memory mcp admit <dir|id> --profile official|local|dev [--tier L0-L3] [--yes] [--dry-run] [--legacy-identity] [--json]\n" +
+  "  memory mcp tools <id> [--json]\n" +
+  "  memory mcp ticket list|show|revoke [<id>] [--yes] [--json]\n" +
+  "  memory mcp pause <id> --yes [--json] | resume <id> --yes [--json] | upgrade <dir|id> --yes [--dry-run] [--json]\n" +
+  "  memory mcp test-token [<id>|--path <dir>] [--ttl N] [--json] | test [<id>|<path>] [--suites manifest,error-envelope,...] [--yes] [--dry-run] [--json]\n" +
+  "  memory mcp reconcile | revalidate <id> --yes | ops [--limit N] | capabilities [--json]\n" +
       "  memory tune [--apply] [--if-empty] [--profile cache|balanced|quality|auto] [--agent codex|opencode|pi|workbuddy|loomy] [--json]\n" +
       "  memory cache-audit [--agent all|opencode|codex|workbuddy|pi|loomy] [--limit 300] [--since 24h|last-tune] [--db 路径] [--json]\n" +
       "  memory cache-standard [--agent all|...] [--limit 5000] [--json]（按 64k/128k/192k/262k/400k/1M 分档判定）\n" +

@@ -124,12 +124,26 @@ memory mcp capabilities [--json]
 memory mcp probe <id> [--deep] [--json]
 memory mcp log [--lines <n>] [--json]
 memory mcp rollback <id> --yes [--dry-run] [--restore-config] [--json]
+memory mcp validate <dir|id> --profile official|local|dev [--json]
+memory mcp admit <dir|id> --profile official|local|dev --yes [--dry-run] [--json]
+memory mcp tools <id> [--json]
+memory mcp ticket list|show|revoke <id> [--json]
+memory mcp pause|resume <id> --yes [--json]
+memory mcp upgrade <dir|id> --yes [--json]
+memory mcp test-token --path <dir> --id <id> [--json]
+memory mcp test <dir|id> --yes [--suites manifest,static,admission,protocol,lifecycle,sandbox] [--json]
+memory mcp reconcile [--json]
+memory mcp revalidate <id> --yes [--json]
+memory mcp ops [--json]
 ```
 
 - `--dry-run` on install / adopt / rollback prints a zero-write plan. Managed install (`install.ps1 -Managed`) merges host environment safely (no recursion), supports `.preseed.json` takeover, keeps `runtimePaths=["config.json","output"]` across upgrade/rollback, keeps one paired rollback snapshot per `opId`, verifies `/health` identity/ready, and implements `serviceEnabled` / `pausedByUser` / global switch plus Guardian probing.
 - The only repository allowed for `--github` is `Chenxg-2024/plugin-glm`. When the official ZIP asset is missing the install is blocked; the source zipball is only used with explicit `--allow-zipball` and is marked as a non-official digest.
 - `latest` checks the latest release. When a release has no ZIP asset, the command falls back to the source zipball and marks it as a non-reproducible source snapshot without an official digest. Downloaded files still need installation, host configuration and (for plugin-glm) log-in to chatglm.cn before use.
 - Installation verifies package name/version identity, preserves an existing plugin `config.json`, and rolls back directory, host configuration, skills and registry on failure.
+- MCP standard v1.4: `validate` checks the full manifest (profile×tier, H1–H12, shell/secret/path/queue rules, JCS `manifestHash`/`treeHash`). `admit` writes allowlist/HMAC tickets to `mcp-admissions.json`, hash-chained audit entries to `logs/mcp-audit.jsonl` and ops journal entries to `logs/mcp-ops.jsonl`; `--dry-run` returns a provisional plan without writing. `official` admission requires an authorized allowlist entry; `local`/`dev` can be confirmed with `--yes`.
+- Exit codes: 7 missing confirmation, 8 admission block, 9 runtime failure, 6 busy/conflict.
+- `memory mcp pause|resume <id> --yes` records Core `desired`/`pausedByUser` state. Native (`pauseLevel: B`) pause invokes `lifecycle.pause` and keeps the process and port alive (`state=paused`); `stop-only` (`pauseLevel: A`) operations are persisted in a queue with async status/SSE updates. `memory mcp test-token` issues a one-time HMAC testToken bound to purpose/pluginId/path; `memory mcp test` runs through the loopback-only, fail-closed API test channel (`POST /api/mcp-admission/test`, `GET /api/mcp-admission/test/{testId}`). The `GET /api/mcp-plugins/capabilities` handshake exposes `standard`, `standardVersion`, `productVersion`, `features.pauseResume` and `apiTestChannel`; a degraded legacy plugin is reported as `legacy_degraded` (no new dispatch only; in-flight tasks may be lost) and `integrationSuspended` is a separate suspended state. HTTP routes under `/api/mcp-admission/` cover `validate`, `admit`, `{id}/admission`, `tickets`, `tools`, `ticket`, `revoke`, `audit`, `test` and `test/{testId}`.
 
 ## Skills and distillation
 
@@ -175,9 +189,13 @@ memory config --apply '{"autoCapture":"off"}'
 memory config --apply '{"autoCaptureTtlDays":7}'
 memory config --apply '{"autoConclusion":"on"}'
 memory config --apply '{"autoConclusion":"off"}'
+memory config --apply '{"nodeMemorySoftMB":512,"nodeMemoryHardMB":1024,"nodeMemCacheMax":4}'
+memory config --apply '{"nodeMemoryRestartMode":"warn-only"}'
 ```
 
 Invalid values are rejected; out-of-range values are normalized (for `autoCaptureTtlDays`: non-numeric → 7, below 1 → 1, above 30 → 30, decimals rounded).
+
+Node backend tuning: `nodeMemorySoftMB` (default 512) and `nodeMemoryHardMB` (default 1024) accept 128–8192 with soft < hard; `nodeMemCacheMax` (default 4) accepts 1–8 with LRU eviction after flush; `nodeMemoryRestartMode` defaults to `warn-only` (audits `node.memory.hard` without restarting) and can be explicitly configured to `restart`. `/health` and `/api/runtime` expose `nodeGuard{rssMB,heapUsedMB,externalMB,arrayBuffersMB,softMB,hardMB,memoryState,restarts,restartMode,migrateWorker,eventLoopLagMs}`; `/api/gateway/snapshot` is loopback-only (returns 404 through the gateway).
 
 ## Maintenance and diagnostics
 
@@ -208,3 +226,5 @@ memory help
 ```
 
 `logs clean` is dry-run by default and requires `--yes` to delete. Protected files (audit log, cleanup ledgers, WAL snapshots) are not removed by log cleanup.
+
+`memory gui` starts the Rust gateway (`tools/alm-gateway/alm-gateway.exe`, `server=rust`/`executor=rust`, parametrized host/port, hot snapshots, SSE proxy) with a persistent Node `--backend-only` backend. The backend supports `--bench-sandbox` for read-only benchmark runs (no writes or reconcile); plugin lifecycle can be executed through `tools/alm-gateway/alm-lifecycle.exe` (named Job Object, no console window).

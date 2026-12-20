@@ -19,7 +19,7 @@ const mem = openMemory({ projectDir, dataDir, detectRoot: false });
 await mem.add({ text: "GUI 测试：发布代号 ZEBRA-7788", kind: "fact", title: "GUI 测试" });
 mem.flush();
 
-const port = 18766 + Math.floor(Math.random() * 200);
+const port = 11000 + Math.floor(Math.random() * 200);
 const child = spawn(process.execPath, ["engine/gui-server.mjs", "--port", String(port), "--data-dir", dataDir, "--project", projectDir, "--no-auth"], {
   cwd: fileURLToPath(new URL("..", import.meta.url)),
   stdio: "ignore",

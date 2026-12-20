@@ -168,7 +168,7 @@ const gProj = mkdtempSync(join(tmpdir(), "am-rv-guip-"));
 const gmem = openMemory({ projectDir: gProj, dataDir: gDir, detectRoot: false });
 await gmem.add({ text: "GUI 鉴权测试基线条目", kind: "note" });
 gmem.flush();
-const port = 19000 + Math.floor(Math.random() * 300);
+const port = 13500 + Math.floor(Math.random() * 300);
 const child = spawn(process.execPath, ["engine/gui-server.mjs", "--port", String(port), "--data-dir", gDir, "--project", gProj, "--no-auth"], {
   cwd: fileURLToPath(new URL("..", import.meta.url)),
   stdio: "ignore",

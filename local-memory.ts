@@ -5446,7 +5446,7 @@ async function ensureGuiHost(ctx) {
     const opts = await memoryOptions(ctx);
     if (opts.autoGui === false) return;
     const here = fileURLToPath(new URL(".", import.meta.url));
-    const script = join(here, "engine", "gui-server.mjs");
+    const script = join(here, "engine", "cli.mjs");
     if (!existsSync(script)) return;
     const raw = ctx && ctx.options && typeof ctx.options === "object" ? ctx.options : {};
     dataDir = resolveDataDir(raw.dataDir);
@@ -5466,7 +5466,7 @@ async function ensureGuiHost(ctx) {
     } catch {
       // where 不可用时继续用 PATH
     }
-    const child = spawn(nodeExe, [script, "--data-dir", dataDir, "--project", projectDir, "--no-auth"], {
+    const child = spawn(nodeExe, [script, "gui", "--no-open", "--data-dir", dataDir, "--project", projectDir], {
       detached: true,
       stdio: "ignore",
       windowsHide: true,

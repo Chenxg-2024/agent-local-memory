@@ -65,7 +65,7 @@ const dis = await seed.add({ text: "停用记录", title: "停用", kind: "note"
 await seed.setDisabled(dis.id, true);
 seed.flush();
 
-const port = 19200 + Math.floor(Math.random() * 400);
+const port = 11800 + Math.floor(Math.random() * 400);
 const child = spawn(process.execPath, [join(process.cwd(), "engine", "gui-server.mjs"), "--port", String(port), "--data-dir", dataDir, "--project", projectDir, "--no-auth"], { stdio: "ignore", windowsHide: true });
 
 try {

@@ -17,7 +17,7 @@ cpSync(fileURLToPath(new URL("../skills", import.meta.url)), builtinRoot, { recu
 registerBuiltins(data, builtinRoot);
 
 const server = fileURLToPath(new URL("../engine/gui-server.mjs", import.meta.url));
-const port = 19000 + Math.floor(Math.random() * 1000);
+const port = 13800 + Math.floor(Math.random() * 1000);
 const child = spawn(process.execPath, [server, "--port", String(port), "--data-dir", data, "--project", proj], {
   stdio: ["ignore", "pipe", "pipe"],
   windowsHide: true,

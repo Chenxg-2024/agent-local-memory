@@ -3,6 +3,8 @@
 // 用法：node mcp-server.mjs [--project <目录>] [--data-dir <目录>]
 import { createInterface } from "node:readline";
 import { createDispatcher, handleMessage } from "./mcp-core.mjs";
+import { isAlmPaused } from "./alm-task-queue.mjs";
+import { resolveDataDir } from "./paths.mjs";
 
 const argv = process.argv.slice(2);
 let projectDir = process.cwd();
@@ -42,7 +44,12 @@ rl.on("line", async (line) => {
       return;
     }
     const responses = [];
+    const almPaused = isAlmPaused(resolveDataDir(dataDir));
     for (const m of list) {
+      if (almPaused && m && m.method === "tools/call") {
+        responses.push({ jsonrpc: "2.0", id: m.id === undefined ? null : m.id, error: { code: -32000, message: "paused-by-user" } });
+        continue;
+      }
       const r = await handleMessage(m, dispatcher);
       if (r) responses.push(r);
     }

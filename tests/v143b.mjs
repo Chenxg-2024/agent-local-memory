@@ -167,7 +167,7 @@ try {
   const b3 = await memG.add({ text: "GUI 批量删除样本 BULK-3", source: "opencode" });
   memG.flush();
 
-  let port = 18800 + Math.floor(Math.random() * 400);
+  let port = 18200 + Math.floor(Math.random() * 400);
   // 提前占住回滚目标端口
   const blocker = netCreateServer(() => {});
   let blockPort = 0;

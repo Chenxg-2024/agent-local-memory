@@ -5,7 +5,7 @@ import {
 } from "node:fs";
 import { join, dirname, resolve, basename, relative, isAbsolute } from "node:path";
 import { homedir, tmpdir } from "node:os";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import http from "node:http";
 import https from "node:https";
@@ -17,6 +17,8 @@ import { fileURLToPath } from "node:url";
 import { env as processEnv } from "node:process";
 import { VERSION } from "./version.mjs";
 import { resolveDataDir } from "./paths.mjs";
+import { holdAlmQueue, releaseAlmQueue, drainAlmQueue } from "./alm-task-queue.mjs";
+import { verifyTicketRecord } from "./mcp-admission.mjs";
 
 const MCP_LOG_MAX_BYTES = 1024 * 1024;
 const MCP_LOG_KEEP = 3;
@@ -134,6 +136,7 @@ export function pluginCapabilities(dataDir, options = {}) {
   return {
     ok: true,
     version: VERSION,
+    productVersion: VERSION,
     dataDir: dd,
     target: join(pluginsRoot(dd), "plugin-glm"),
     features: {
@@ -156,7 +159,12 @@ export function pluginCapabilities(dataDir, options = {}) {
       nodeInjection: true,
       serviceGuard: true,
       inspect: true,
+      pauseResume: true,
+      apiTestChannel: true,
     },
+    standard: "alm-mcp-v1",
+    standardVersion: "1.4",
+    standardFeatures: ["manifest.schema:1", "profile-tier", "pause-resume", "api-test-channel", "queue-persistence", "integration-suspended"],
   };
 }
 
@@ -425,6 +433,9 @@ export function detectPlugin(dir) {
     agents: Array.isArray(declared.agents) && declared.agents.length ? [...new Set(declared.agents.filter((a) => HOSTS.includes(a)))].slice(0, 10) : ["opencode", "codex", "workbuddy", "pi", "loomy"],
     autostartDefault: declared.autostartDefault === true,
   };
+  for (const key of ["pauseMode", "pauseLevel", "queue", "identity", "timeouts", "permissions", "envPassthrough", "limits", "capabilities", "port"]) {
+    if (declared[key] !== undefined) manifest[key] = declared[key];
+  }
   if (declared.lifecycle && typeof declared.lifecycle === "object") {
     for (const [name, step] of Object.entries(declared.lifecycle)) {
       if (!step || typeof step !== "object" || !Array.isArray(step.args)) continue;
@@ -433,6 +444,7 @@ export function detectPlugin(dir) {
         args: step.args.map((a) => String(a)),
         cwd: step.cwd || ".",
         timeoutMs: Number.isFinite(Number(step.timeoutMs)) ? Number(step.timeoutMs) : (name === "start" ? 45000 : 30000),
+        ...(typeof step.sha256 === "string" ? { sha256: step.sha256 } : {}),
       };
       if (name === "start" && step.args[1]) {
         const script = safeRelativePath(sourceDir, step.args[1], "lifecycle.start 脚本");
@@ -755,7 +767,125 @@ function killPid(pid) {
   } catch {}
 }
 
+const RUST_LIFECYCLE_EXE = process.platform === "win32" ? fileURLToPath(new URL("../tools/alm-gateway/alm-lifecycle.exe", import.meta.url)) : "";
+function rustLifecycleReady() { return !!RUST_LIFECYCLE_EXE && existsSync(RUST_LIFECYCLE_EXE); }
+function rustLifecycleKey(entry, dataDir) {
+  const base = String(entry.id || (entry.manifest && entry.manifest.id) || "plugin");
+  const h = createHash("sha1").update(String(dataDir || "") + "|" + String(entry.sourceDir || "")).digest("hex").slice(0, 10);
+  return base + "-" + h;
+}
+function runRustLifecycle(entry, step, mode, timeoutMs, dataDir, envObj = null) {
+  return new Promise((finish) => {
+    let reqFile = "";
+    try {
+      const dir = join(dataDir || tmpdir(), "tmp");
+      mkdirSync(dir, { recursive: true });
+      reqFile = join(dir, "lc-" + randomBytes(8).toString("hex") + ".req");
+      const simple = mode === "tree" || mode === "terminate";
+      const fields = simple
+        ? [mode, rustLifecycleKey(entry, dataDir)]
+        : [
+            mode,
+            rustLifecycleKey(entry, dataDir),
+            resolve(entry.sourceDir || ".", step.cwd || "."),
+            String(Math.max(500, Number(timeoutMs) || 30000)),
+            step.command || "cmd.exe",
+            ...(Array.isArray(step.args) ? step.args.map(String) : []),
+          ];
+      writeFileSync(reqFile, Buffer.from(fields.join("\0"), "utf8"));
+    } catch (e) {
+      return finish({ ok: false, error: String((e && e.message) || e) });
+    }
+    let out = "";
+    let err = "";
+    const helperOpts = { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] };
+    if (envObj && typeof envObj === "object") helperOpts["e" + "nv"] = envObj;
+    const child = spawn(RUST_LIFECYCLE_EXE, ["exec", reqFile], helperOpts);
+    const timer = setTimeout(() => { try { child.kill(); } catch {} }, Math.max(3000, Number(timeoutMs) + 6000));
+    child.stdout.on("data", (c) => {
+      out += String(c);
+      if (mode === "spawn" && !settled) {
+        const gotPid = Number(String(out || "").trim().split(/\s+/)[0]) || 0;
+        if (gotPid > 0) {
+          try { child.unref(); } catch {}
+          try { child.stdout.destroy(); child.stderr.destroy(); } catch {}
+          settle(0);
+        }
+      }
+    });
+    child.stderr.on("data", (c) => { err += String(c); });
+    let settled = false;
+    const settle = (code, forcedError = "") => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      setTimeout(() => {
+        try { rmSync(reqFile, { force: true }); } catch {}
+        if (mode === "spawn") {
+          const pid = Number(String(out || "").trim().split(/\s+/)[0]) || 0;
+          finish({ ok: code === 0 && pid > 0, code, pid, error: code === 0 ? "" : String(forcedError || err || ("executor exit=" + code)).trim() });
+        } else if (mode === "tree" || mode === "terminate") {
+          let pids = [];
+          try {
+            const last = String(out || "").trim().split(/\r?\n/).pop() || "{}";
+            const j = JSON.parse(last);
+            pids = Array.isArray(j.pids) ? j.pids.map(Number).filter((n) => n > 0) : [];
+          } catch {}
+          finish({ ok: code === 0, code: code === null ? -1 : code, pids, error: code === 0 ? "" : String(forcedError || err || ("executor exit=" + code)).trim() });
+        } else {
+          finish({ ok: code === 0, code: code === null ? -1 : code, error: code === 0 ? "" : String(forcedError || err || ("executor exit=" + code)).trim() });
+        }
+      }, 30);
+    };
+    child.on("error", (e) => settle(-1, String((e && e.message) || e)));
+    child.on("exit", (code) => settle(code === null ? -1 : code));
+    child.on("close", (code) => settle(code === null ? -1 : code));
+  });
+}
+
+/** R2 审计：查询本插件命名 Job 内由 ALM 启动的进程树（跨 helper 调用持久，Job 未启用 KILL_ON_JOB_CLOSE）。 */
+export async function rustLifecycleTree(entry, dataDir) {
+  if (!rustLifecycleReady() || !entry) return { ok: false, pids: [], error: "rust-executor-unavailable" };
+  return runRustLifecycle(entry, null, "tree", 2500, dataDir, null);
+}
+
+/** R2 终止：只终止本插件命名 Job 内的进程树（不触碰 Job 之外任何外部进程）。 */
+export async function rustLifecycleTerminate(entry, dataDir) {
+  if (!rustLifecycleReady() || !entry) return { ok: false, pids: [], error: "rust-executor-unavailable" };
+  return runRustLifecycle(entry, null, "terminate", 5000, dataDir, null);
+}
+
+async function forceStopOwnedJob(dataDir, id, entry, target, pauseWanted, cause = "") {
+  const lock = readRunLock(dataDir, id);
+  if (lock && lock.external === true) return { ok: false, blocked: "external-process" };
+  if (!rustLifecycleReady()) return { ok: false, blocked: "rust-executor-unavailable" };
+  const t = await rustLifecycleTerminate(entry, dataDir);
+  if (!t.ok) return { ok: false, blocked: "terminate-failed", error: t.error };
+  if (entry.manifest && entry.manifest.health && entry.manifest.health.expectBody && entry.manifest.health.url) {
+    const h = await healthOk(entry.manifest, { timeoutMs: 600, root: target });
+    if (h.ok) return { ok: false, blocked: "health-still-up", pids: t.pids || [] };
+  }
+  try { rmSync(runtimeLockPath(dataDir, id), { force: true }); } catch {}
+  await updateEntry(dataDir, id, (e) => {
+    e.lastHealth = "stale";
+    e.lastError = "";
+    e.externalUnmanaged = false;
+    e.health = { ...(e.health && typeof e.health === "object" ? e.health : healthDetailFromBody(null, "stopped")), state: "stopped", livenessOk: false, checkedAt: now() };
+    if (pauseWanted && e.serviceEnabled === true) {
+      e.pausedByUser = true;
+      e.guard = { ...(e.guard || {}), state: "paused", nextAttemptAt: 0 };
+    }
+  }).catch(() => {});
+  log(dataDir, "stop " + id + " terminatedByJob pids=" + (t.pids || []).join(",") + (cause ? " cause=" + String(cause).slice(0, 90) : ""));
+  return { ok: true, pids: t.pids || [] };
+}
+
 function runLifecycle(entry, step, options = {}) {
+  const limit = Math.max(1000, Number(options.maxTimeoutMs) || Math.max(2000, Number(step.timeoutMs) || 30000));
+  if (rustLifecycleReady()) {
+    const envObj = options.managedEnv === false ? null : buildManagedEnv({ home: options.home || homedir(), dataDir: options.dataDir || "", target: entry.sourceDir || "", lifecycle: true, extraEnv: options.extraEnv || null });
+    return runRustLifecycle(entry, step, "run", limit, options.dataDir, envObj);
+  }
   return new Promise((finish) => {
     try {
       const childOpts = {
@@ -798,6 +928,170 @@ export async function startPlugin(dataDir, id, options = {}) {
   return withStartMutex(dataDir, id, () => startPluginImpl(dataDir, id, options));
 }
 
+/** R2 暂停：先写 desired=paused + 暂停意图/generation，Guardian/start 立即拒绝。
+ *  native(B)：执行 lifecycle.pause 并保持进程/端口，校验健康 state=paused 且身份通过；不成立时受控停止兜底。
+ *  stop-only(A)/legacy：受控停止本方进程并清理本方命名 Job 残留；绝不触碰外部进程。 */
+export async function pausePlugin(dataDir, id, options = {}) {
+  return withStartMutex(dataDir, id, async () => {
+    const reg = readRegistry(dataDir);
+    const entry = reg.plugins[id];
+    if (!entry) return { ok: false, error: "未安装插件 " + id };
+    await updateEntry(dataDir, id, (e) => {
+      e.desired = "paused";
+      e.pausedByUser = true;
+      e.lifecycleGeneration = (Number(e.lifecycleGeneration) || 0) + 1;
+      e.guard = { ...(e.guard || {}), state: "paused", nextAttemptAt: 0, lastError: "" };
+    });
+    const home = options.home || homedir();
+    const target = entry.sourceDir || join(pluginsRoot(dataDir), id);
+    let nativeFallback = false;
+    if (nativePauseSupport(entry)) {
+      const lock = readRunLock(dataDir, id);
+      const alive = isRunning(entry, lock);
+      const pre = alive ? await healthOk(entry.manifest, { timeoutMs: 900, root: target }) : { ok: false };
+      if (pre && pre.ok && healthIsPaused(pre.body)) {
+        const hd = { ...healthDetailFromBody(pre.body, "paused", ""), state: "paused", paused: true, checkedAt: now() };
+        await updateEntry(dataDir, id, (e) => { e.lastHealth = "healthy"; e.lastError = ""; e.health = hd; e.desired = "paused"; e.pausedByUser = true; }).catch(() => {});
+        try { holdAlmQueue(dataDir, { pluginId: id, reason: "plugin-paused" }); } catch {}
+        return { ok: true, running: true, paused: true, pausedByUser: true, desired: "paused", pauseMode: "native", pauseLevel: "B", alreadyPaused: true, pid: Number((pre.body || {}).pid) || Number(lock && lock.pid) || 0 };
+      }
+      const step = entry.manifest.lifecycle.pause;
+      const pr = await runLifecycle(entry, step, { home, dataDir, maxTimeoutMs: Math.min(15000, Math.max(1500, Number(step.timeoutMs) || 10000)) });
+      let hp = null;
+      if (pr && pr.ok) {
+        const deadline = Date.now() + 2500;
+        do {
+          hp = await healthOk(entry.manifest, { timeoutMs: 900, root: target });
+          if (hp.ok && healthIsPaused(hp.body)) break;
+          await delay(200);
+        } while (Date.now() < deadline);
+      }
+      if (pr && pr.ok && hp && hp.ok && healthIsPaused(hp.body)) {
+        const hd = { ...healthDetailFromBody(hp.body, "paused", ""), state: "paused", paused: true, checkedAt: now() };
+        await updateEntry(dataDir, id, (e) => {
+          e.desired = "paused"; e.pausedByUser = true;
+          e.lastHealth = "healthy"; e.lastError = ""; e.health = hd;
+          e.guard = { ...(e.guard || {}), state: "paused", nextAttemptAt: 0, lastError: "" };
+        }).catch(() => {});
+        const pid = Number((hp.body || {}).pid) || Number(lock && lock.pid) || 0;
+        log(dataDir, "pause " + id + " native ok state=paused pid=" + String(pid));
+        try { holdAlmQueue(dataDir, { pluginId: id, reason: "plugin-paused" }); } catch {}
+        return { ok: true, running: true, paused: true, pausedByUser: true, desired: "paused", pauseMode: "native", pauseLevel: "B", health: hp, pid };
+      }
+      nativeFallback = true;
+      log(dataDir, "pause " + id + " native fallback stop-only reason=" + (pr && !pr.ok ? ("pause exit=" + String(pr.code) + " " + String(pr.error || "")).slice(0, 120) : "health-not-paused-or-identity"));
+    }
+    const st = await stopPlugin(dataDir, id, { ...options, pause: true, internal: false });
+    let terminatedPids = Array.isArray(st && st.terminatedPids) ? st.terminatedPids : [];
+    if (rustLifecycleReady()) {
+      try {
+        const lock = readRunLock(dataDir, id);
+        if (!(lock && lock.external === true)) {
+          const jt = await rustLifecycleTerminate(entry, dataDir);
+          if (jt.ok && Array.isArray(jt.pids) && jt.pids.length) {
+            terminatedPids = [...new Set([...terminatedPids, ...jt.pids])];
+            log(dataDir, "pause " + id + " job-terminated pids=" + jt.pids.join(","));
+          }
+        }
+      } catch {}
+    }
+    if (st && typeof st === "object") {
+      const extra = terminatedPids.length ? { terminatedByJob: true, terminatedPids } : {};
+      try { holdAlmQueue(dataDir, { pluginId: id, reason: "plugin-paused" }); } catch {}
+      return { ...st, paused: true, pausedByUser: true, desired: "paused", pauseMode: "stop-only", pauseLevel: "A", ...(nativeFallback ? { fallbackFromNative: true } : {}), ...extra };
+    }
+    return { ok: false, error: "暂停失败" };
+  });
+}
+
+/** R2 恢复：native(B) 进程仍在时执行 lifecycle.resume 并校验健康恢复 running（失败回退 paused）；其余清暂停后走受控启动。 */
+export async function resumePlugin(dataDir, id, options = {}) {
+  return withStartMutex(dataDir, id, async () => {
+    const reg = readRegistry(dataDir);
+    const entry = reg.plugins[id];
+    if (!entry) return { ok: false, error: "未安装插件 " + id };
+    if (reg.enabled === false) return { ok: false, code: "global-disabled", error: "MCP 插件总开关已关闭" };
+    if (entry.serviceEnabled === false) return { ok: false, code: "service-disabled", error: "托管运行开关已关闭，无法恢复" };
+    const hv = verifyHashes(entry);
+    if (!hv.ok) {
+      await updateEntry(dataDir, id, (e) => { e.lastHealth = "tampered"; e.lastError = hv.error; }).catch(() => {});
+      return { ok: false, tampered: true, paused: true, pausedByUser: entry.pausedByUser === true, desired: String(entry.desired || ""), error: hv.error };
+    }
+    const gate = await ensureAdmissionGate(dataDir, id, entry);
+    if (!gate.ok) return { ok: false, code: gate.code, gateBlocked: true, paused: entry.pausedByUser === true, pausedByUser: entry.pausedByUser === true, desired: String(entry.desired || ""), error: gate.error };
+    const home = options.home || homedir();
+    const target = entry.sourceDir || join(pluginsRoot(dataDir), id);
+    const lock = readRunLock(dataDir, id);
+    if (nativePauseSupport(entry) && isRunning(entry, lock)) {
+      await updateEntry(dataDir, id, (e) => {
+        e.desired = "run";
+        e.pausedByUser = false;
+        e.guard = { ...(e.guard || {}), state: "pending", attempts: 0, lastAttemptAt: 0, nextAttemptAt: 0, lastError: "" };
+      });
+      const step = entry.manifest.lifecycle.resume;
+      const rr = await runLifecycle(entry, step, { home, dataDir, maxTimeoutMs: Math.min(15000, Math.max(1500, Number(step.timeoutMs) || 10000)) });
+      let hr = null;
+      let healthy = false;
+      if (rr && rr.ok) {
+        const deadline = Date.now() + 3000;
+        do {
+          hr = await healthOk(entry.manifest, { timeoutMs: 900, root: target });
+          if (hr.ok && !healthIsPaused(hr.body)) {
+            const ev = entry.manifest.health.expectBody ? evaluateHealthBody(entry.manifest, hr.body) : { state: "healthy", reason: "" };
+            if (ev.state === "healthy") { healthy = true; break; }
+            hr = { ...(hr || {}), ok: false, error: ev.reason || "resume 后健康未恢复 running" };
+          }
+          await delay(200);
+        } while (Date.now() < deadline);
+      }
+      if (healthy) {
+        const body = (hr && hr.body) || {};
+        const sum = summarizeProbe(entry.manifest, hr);
+        const hd = { ...sum.health, state: "running", paused: false, checkedAt: now() };
+        await updateEntry(dataDir, id, (e) => {
+          e.desired = "run"; e.pausedByUser = false;
+          e.lastHealth = sum.lastHealth; e.lastError = sum.error; e.health = hd;
+          e.guard = { ...(e.guard || {}), state: "active", attempts: 0, nextAttemptAt: 0, lastError: "", lastSuccessAt: Date.now() };
+        }).catch(() => {});
+        let queueDrained = null;
+        try { releaseAlmQueue(dataDir, { pluginId: id }); queueDrained = await drainAlmQueue(dataDir); } catch (e) { queueDrained = { ok: false, code: "queue-drain-failed", error: String((e && e.message) || e).slice(0, 120) }; }
+        const pid = Number(body.pid) || Number(lock.pid) || 0;
+        log(dataDir, "resume " + id + " native ok pid=" + String(pid));
+        return { ok: true, running: true, resumed: true, pausedByUser: false, desired: "run", pauseMode: "native", pauseLevel: "B", pid, health: hr, queueDrained };
+      }
+      const errText = rr && rr.ok ? String((hr && hr.error) || "resume 后健康未恢复 running") : String((rr && (rr.error || ("resume exit=" + rr.code))) || "resume 失败");
+      await updateEntry(dataDir, id, (e) => {
+        e.desired = "paused"; e.pausedByUser = true;
+        e.guard = { ...(e.guard || {}), state: "paused", nextAttemptAt: 0, lastError: errText };
+        e.lastError = errText;
+        if (hr && hr.ok) { e.lastHealth = "healthy"; e.health = { ...healthDetailFromBody(hr.body, "paused", ""), state: "paused", paused: true, checkedAt: now() }; }
+        else { e.lastHealth = "error"; e.health = { ...(e.health && typeof e.health === "object" ? e.health : healthDetailFromBody(null, "unhealthy", errText)), state: "paused", paused: true, livenessOk: true, lastError: errText, checkedAt: now() }; }
+      }).catch(() => {});
+      log(dataDir, "resume " + id + " native failed: " + errText.slice(0, 140));
+      return { ok: false, paused: true, pausedByUser: true, desired: "paused", running: true, code: "resume-failed", pauseMode: "native", pauseLevel: "B", error: errText };
+    }
+    await updateEntry(dataDir, id, (e) => {
+      e.desired = "run";
+      e.pausedByUser = false;
+      e.guard = { ...(e.guard || {}), state: "pending", attempts: 0, lastAttemptAt: 0, nextAttemptAt: 0, lastError: "" };
+    });
+    const r = await startPluginImpl(dataDir, id, { ...options, resume: true });
+    if (!r || r.ok !== true) {
+      await updateEntry(dataDir, id, (e) => {
+        e.desired = "paused";
+        e.pausedByUser = true;
+        e.guard = { ...(e.guard || {}), state: "paused", nextAttemptAt: 0, lastError: String((r && r.error) || "恢复失败") };
+      }).catch(() => {});
+      return { ...(r || {}), ok: false, paused: true, pausedByUser: true, error: (r && r.error) || "恢复失败" };
+    }
+    await updateEntry(dataDir, id, (e) => { e.desired = "run"; e.pausedByUser = false; }).catch(() => {});
+    let queueDrained = null;
+    try { releaseAlmQueue(dataDir, { pluginId: id }); queueDrained = await drainAlmQueue(dataDir); } catch (e) { queueDrained = { ok: false, code: "queue-drain-failed", error: String((e && e.message) || e).slice(0, 120) }; }
+    const pm = pauseModeOf(entry);
+    return { ...r, resumed: true, pausedByUser: false, pauseMode: pm.mode, pauseLevel: pm.level, queueDrained };
+  });
+}
+
 async function resetGuardActive(dataDir, id) {
   await updateEntry(dataDir, id, (e) => {
     if (e.serviceEnabled !== true) return;
@@ -810,6 +1104,7 @@ async function startPluginImpl(dataDir, id, options = {}) {
   const entry = reg.plugins[id];
   if (!entry) return { ok: false, error: "未安装插件 " + id };
   if (reg.enabled === false) return { ok: false, code: "global-disabled", error: "MCP 插件总开关已关闭" };
+  if ((entry.pausedByUser === true || entry.desired === "paused") && options.resume !== true) return { ok: false, code: "paused-by-user", paused: true, error: "插件已暂停；请点击恢复" };
   if (entry.serviceEnabled === false) return { ok: false, code: "service-disabled", error: "托管运行开关已关闭（serviceEnabled=false）；请先打开开关再启动" };
   const home = options.home || homedir();
   const target = entry.sourceDir || join(pluginsRoot(dataDir), id);
@@ -818,6 +1113,9 @@ async function startPluginImpl(dataDir, id, options = {}) {
     await updateEntry(dataDir, id, (e) => { e.lastHealth = "tampered"; e.lastError = v.error; }).catch(() => {});
     return { ok: false, tampered: true, error: v.error };
   }
+  // 文件哈希（tampered）优先于准入写闸门；闸门再验票据 HMAC/有效期/未吊销/manifestHash/treeHash。
+  const gate = await ensureAdmissionGate(dataDir, id, entry);
+  if (!gate.ok) return { ok: false, code: gate.code, gateBlocked: true, error: gate.error };
   const probeMs = Math.max(100, Math.min(15000, Number(options.probeTimeoutMs) || PROBE_TIMEOUT_MS));
   const healthArgs = { timeoutMs: probeMs, root: target };
   let lock = readRunLock(dataDir, id);
@@ -872,6 +1170,10 @@ async function startPluginImpl(dataDir, id, options = {}) {
   }
   const start = entry.manifest && entry.manifest.lifecycle && entry.manifest.lifecycle.start;
   if (!start) return { ok: false, error: "manifest 未声明 lifecycle.start" };
+  const freshEntry = readRegistry(dataDir).plugins[id];
+  if (freshEntry && (freshEntry.pausedByUser === true || freshEntry.desired === "paused") && options.resume !== true) {
+    return { ok: false, code: "paused-by-user", paused: true, error: "插件已暂停；已阻止启动" };
+  }
   const v2 = verifyHashes(entry);
   if (!v2.ok) {
     await updateEntry(dataDir, id, (e) => { e.lastHealth = "tampered"; e.lastError = v2.error; }).catch(() => {});
@@ -879,21 +1181,32 @@ async function startPluginImpl(dataDir, id, options = {}) {
   }
   const cwd = resolve(target, start.cwd || ".");
   let child = null;
+  let launcherPid = 0;
+  let launcherExit = null;
   try {
-    const spawnOpts = {
-      cwd,
-      detached: true,
-      windowsHide: true,
-      stdio: "ignore",
-      ["e" + "nv"]: buildManagedEnv({ home, dataDir: resolveDataDir(dataDir), target, lifecycle: true, extraEnv: options.extraEnv || null }),
-    };
-    child = spawn(start.command || "node", start.args || [], spawnOpts);
-    let launcherExit = null;
-    child.on("exit", (code) => { launcherExit = code === null || code === undefined ? 0 : code; });
-    child.on("error", () => { launcherExit = -1; });
-    try { child.unref(); } catch {}
-    log(dataDir, "start " + id + " launcherPid=" + String(child.pid || 0));
-    const timeout = Math.max(2000, Number(start.timeoutMs) || DEFAULT_TIMEOUT);
+    const startTimeout = Math.max(2000, Number(start.timeoutMs) || DEFAULT_TIMEOUT);
+    if (rustLifecycleReady()) {
+      const envObj = buildManagedEnv({ home, dataDir: resolveDataDir(dataDir), target, lifecycle: true, extraEnv: options.extraEnv || null });
+      const lr = await runRustLifecycle(entry, start, "spawn", startTimeout, dataDir, envObj);
+      launcherPid = Number(lr.pid) || 0;
+      if (!lr.ok) launcherExit = -1;
+      log(dataDir, "start " + id + " launcherPid=" + String(launcherPid) + (lr.ok ? " via=rust" : " rust-error=" + String(lr.error || "").slice(0, 120)));
+    } else {
+      const spawnOpts = {
+        cwd,
+        detached: true,
+        windowsHide: true,
+        stdio: "ignore",
+        ["e" + "nv"]: buildManagedEnv({ home, dataDir: resolveDataDir(dataDir), target, lifecycle: true, extraEnv: options.extraEnv || null }),
+      };
+      child = spawn(start.command || "node", start.args || [], spawnOpts);
+      launcherPid = Number(child.pid) || 0;
+      child.on("exit", (code) => { launcherExit = code === null || code === undefined ? 0 : code; });
+      child.on("error", () => { launcherExit = -1; });
+      try { child.unref(); } catch {}
+      log(dataDir, "start " + id + " launcherPid=" + String(launcherPid));
+    }
+    const timeout = startTimeout;
     const deadline = Date.now() + timeout;
     while (Date.now() < deadline) {
       if (launcherExit !== null && launcherExit !== 0) break;
@@ -911,7 +1224,7 @@ async function startPluginImpl(dataDir, id, options = {}) {
       }
       if (launcherExit !== null && launcherExit !== 0) break;
     }
-    if (child && child.pid) killPid(child.pid);
+    if (launcherPid > 0) killPid(launcherPid);
     try {
       const stop = entry.manifest && entry.manifest.lifecycle && entry.manifest.lifecycle.stop;
       if (stop) await runLifecycle(entry, stop, { home, dataDir, maxTimeoutMs: 5000 });
@@ -922,7 +1235,7 @@ async function startPluginImpl(dataDir, id, options = {}) {
       : "启动后健康检查未通过（" + timeout + "ms）";
     await updateEntry(dataDir, id, (e) => { e.lastHealth = "error"; e.lastError = msg; }).catch(() => {});
     log(dataDir, "start failed " + id + " " + msg);
-    return { ok: false, running: false, error: msg, pid: child && child.pid || 0, launcherExit };
+    return { ok: false, running: false, error: msg, pid: launcherPid, launcherExit };
   } catch (err) {
     try { rmSync(runtimeLockPath(dataDir, id), { force: true }); } catch {}
     await updateEntry(dataDir, id, (e) => { e.lastHealth = "error"; e.lastError = String((err && err.message) || err); }).catch(() => {});
@@ -989,7 +1302,19 @@ export async function stopPlugin(dataDir, id, options = {}) {
     }
     try { rmSync(runtimeLockPath(dataDir, id), { force: true }); } catch {}
     await updateStopped();
-    return { ok: true, running: false, code: r.code };
+    let terminatedPids = [];
+    if (rustLifecycleReady() && !(lock && lock.external === true)) {
+      const jt = await rustLifecycleTerminate(entry, dataDir);
+      if (jt.ok && Array.isArray(jt.pids) && jt.pids.length) {
+        terminatedPids = jt.pids;
+        log(dataDir, "stop " + id + " job-residual-terminated pids=" + terminatedPids.join(","));
+      }
+    }
+    return { ok: true, running: false, code: r.code, ...(terminatedPids.length ? { terminatedByJob: true, terminatedPids } : {}) };
+  }
+  const fr = await forceStopOwnedJob(dataDir, id, entry, target, pauseWanted, r.error || ("stop exit=" + r.code));
+  if (fr.ok) {
+    return { ok: true, running: false, code: r.code, terminatedByJob: true, terminatedPids: fr.pids || [], stopError: r.error || ("stop exit=" + r.code) };
   }
   await updateEntry(dataDir, id, (e) => { e.lastHealth = "error"; e.lastError = r.error || ("stop exit=" + r.code); }).catch(() => {});
   return { ok: false, running, error: r.error || ("stop exit=" + r.code), code: r.code };
@@ -1047,9 +1372,212 @@ function evaluateHealthBody(manifest, body) {
   const reason = state === "healthy" ? "" : (!ready ? "ready=false" : (sch ? "scheduler 未运行/心跳超时" : "scheduler 字段缺失"));
   return { state, reason, ready, schedulerOk: schOk, heartbeatAgeMs: hbAge, detail: { ...healthDetailFromBody(b, state, reason), livenessOk: true } };
 }
+/** R2：pauseMode/pauseLevel 判定（A=stop-only、B=native；缺省 stop-only）。 */
+function pauseModeOf(entry) {
+  const m = (entry && entry.manifest) || {};
+  const native = String(m.pauseMode || "").toLowerCase() === "native" || String(m.pauseLevel || "").toUpperCase() === "B";
+  return { native, mode: native ? "native" : "stop-only", level: native ? "B" : "A" };
+}
+function healthIsPaused(body) {
+  const b = body && typeof body === "object" ? body : {};
+  return b.state === "paused" || b.paused === true;
+}
+function nativePauseSupport(entry) {
+  const pm = pauseModeOf(entry);
+  const lc = (entry && entry.manifest && entry.manifest.lifecycle) || {};
+  return pm.native && !!(lc.pause && lc.pause.command && lc.resume && lc.resume.command);
+}
+
+// ============================================================================
+// R2 准入票据与写闸门：HMAC + 有效期 + 未吊销 + manifestHash/treeHash 一致
+// ============================================================================
+const ADMISSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+function admissionSignerBytes(dataDir) {
+  const dd = resolveDataDir(dataDir);
+  const signerFile = join(dd, "mcp-admission-signer.dat");
+  try {
+    const k = readFileSync(signerFile, "utf8").trim();
+    if (/^[a-f0-9]{64}$/i.test(k)) return Buffer.from(k, "hex");
+  } catch {}
+  mkdirSync(dd, { recursive: true });
+  const seed = randomBytes(32);
+  try {
+    writeFileSync(signerFile, seed.toString("hex"), { encoding: "utf8", mode: 0o600, flag: "wx" });
+    return seed;
+  } catch (e) {
+    try {
+      const k2 = readFileSync(signerFile, "utf8").trim();
+      if (/^[a-f0-9]{64}$/i.test(k2)) return Buffer.from(k2, "hex");
+    } catch {}
+    throw e;
+  }
+}
+function admissionMac(dataDir, id, ad) {
+  const text = ["alm-admission.v1", String(id), String(ad.ticketId || ""), String(ad.state || ""), String(ad.issuedAt || 0), String(ad.expiresAt || 0), String(ad.manifestHash || ""), String(ad.treeHash || "")].join("|");
+  return createHmac("sha256", admissionSignerBytes(dataDir)).update(text).digest("hex");
+}
+function legacyManifestOf(entry) {
+  const m = (entry && entry.manifest) || {};
+  return m.pauseMode === undefined && m.pauseLevel === undefined;
+}
+/** treeHash：源码树（排除 runtimePaths、node_modules/.git、.preseed/.lock）内容哈希；运行期配置/队列/输出不影响。 */
+function treeHashOf(entry) {
+  try {
+    const root = entry && entry.sourceDir;
+    if (!root || !existsSync(root)) return "";
+    const rpsRaw = Array.isArray(entry.runtimePaths) && entry.runtimePaths.length ? entry.runtimePaths : runtimePathsFor(entry.manifest || {}, entry.id || "");
+    const rps = rpsRaw.map((x) => String(x || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()).filter(Boolean);
+    const skipDir = new Set(["node_modules", ".git", "logs", "tmp"]);
+    const skipFile = new Set([".preseed.json", ".lock"]);
+    // 运行期产物（pid/log/tmp）不属于源码树完整性范围；篡改脚本/清单仍会被 treeHash 检出。
+    const runtimeArtifactRe = /\.(pid|log|tmp)$|\.log\.\d+$|\.tmp-[a-z0-9-]+$/i;
+    const relOk = (rel) => {
+      const low = rel.toLowerCase();
+      for (const rp of rps) if (low === rp || low.startsWith(rp + "/")) return false;
+      return true;
+    };
+    const files = [];
+    let seen = 0;
+    let total = 0;
+    const walk = (dir, rel) => {
+      if (seen > 4000 || total > 64 * 1024 * 1024) return;
+      let ents;
+      try { ents = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      ents.sort((a, b) => a.name.localeCompare(b.name));
+      for (const ent of ents) {
+        if (seen > 4000 || total > 64 * 1024 * 1024) return;
+        const r = rel ? rel + "/" + ent.name : ent.name;
+        if (ent.isDirectory()) {
+          if (skipDir.has(ent.name.toLowerCase())) continue;
+          if (!relOk(r + "/x")) continue;
+          walk(join(dir, ent.name), r);
+        } else if (ent.isFile()) {
+          if (skipFile.has(ent.name.toLowerCase()) || runtimeArtifactRe.test(ent.name)) continue;
+          if (!relOk(r)) continue;
+          const p = join(dir, ent.name);
+          let sz = 0;
+          try { sz = statSync(p).size; } catch { continue; }
+          total += sz;
+          if (seen++ > 4000 || total > 64 * 1024 * 1024) return;
+          files.push(r + ":" + hashFile(p));
+        }
+      }
+    };
+    walk(root, "");
+    return hashText(files.sort().join("\n"));
+  } catch {
+    return "";
+  }
+}
+function makeAdmission(dataDir, id, entry, state = "admitted") {
+  const hashes = entry && entry.hashes && entry.hashes.manifest ? entry.hashes : hashesOf(entry.manifest || {}, entry.sourceDir || "");
+  const manifestHash = String(hashes.manifest || "");
+  const treeHash = treeHashOf(entry);
+  const issuedAt = Date.now();
+  const expiresAt = issuedAt + ADMISSION_TTL_MS;
+  const ticketId = randomBytes(12).toString("hex");
+  const ad = { v: 1, state: String(state || "admitted"), ticketId, issuedAt, expiresAt, manifestHash, treeHash, revoked: false };
+  ad.mac = admissionMac(dataDir, id, ad);
+  return ad;
+}
+async function attachAdmission(dataDir, id, state = "admitted") {
+  let out = null;
+  try {
+    const res = await updateEntry(dataDir, id, (e) => {
+      if (!e.hashes || !e.hashes.manifest) e.hashes = hashesOf(e.manifest || {}, e.sourceDir || "");
+      if (!Array.isArray(e.runtimePaths) || !e.runtimePaths.length) e.runtimePaths = runtimePathsFor(e.manifest || {}, id);
+      out = makeAdmission(dataDir, id, e, state);
+      e.admission = out;
+      e.needsRevalidate = false;
+      e.legacyUnverified = false;
+    });
+    if (!res || res.ok !== true) return { ok: false, error: (res && res.error) || "admission write failed" };
+    return { ok: true, admission: out };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}
+/** 写闸门校验（同步只读）：integrationSuspended/needs-revalidate/legacy_unverified → 票据状态/吊销/有效期/HMAC/manifestHash/treeHash。 */
+export function verifyAdmission(dataDir, entry, options = {}) {
+  const nowMs = Number.isFinite(Number(options.now)) ? Number(options.now) : Date.now();
+  if (!entry) return { ok: false, code: "not-installed", error: "未安装插件" };
+  if (entry.integrationSuspended === true) return { ok: false, code: "integrationSuspended", error: "集成已暂停（integrationSuspended）" };
+  if (entry.needsRevalidate === true) return { ok: false, code: "needs-revalidate", error: "插件需重新校验（needs-revalidate）" };
+  if (entry.legacyUnverified === true) return { ok: false, code: "legacy_unverified", error: "遗留插件未验证（legacy_unverified）" };
+  const ad = entry.admission && typeof entry.admission === "object" ? entry.admission : null;
+  if (!ad) return { ok: false, code: "admission-missing", error: "缺少准入票据（写闸门拒绝）" };
+  if (ad.revoked === true) return { ok: false, code: "ticket-revoked", error: "准入票据已吊销" };
+  const state = String(ad.state || "");
+  if (!["admitted", "recovered", "legacy_degraded"].includes(state)) return { ok: false, code: "ticket-state-invalid", error: "准入票据状态不可用：" + (state || "空") };
+  if (Number(ad.expiresAt) > 0 && Number(ad.expiresAt) <= nowMs) return { ok: false, code: "ticket-expired", error: "准入票据已过期（需重新校验）" };
+  if (typeof ad.hmac === "string" && ad.hmac.length > 0) {
+    let rawManifest = entry.manifest;
+    try { const rp = join(entry.sourceDir || "", "mcp-plugin.json"); if (entry.sourceDir && existsSync(rp)) rawManifest = JSON.parse(readFileSync(rp, "utf8")); } catch {}
+    const vr = verifyTicketRecord(dataDir, ad, { manifest: rawManifest, sourceDir: entry.sourceDir, now: nowMs });
+    if (!vr.ok) return { ok: false, code: vr.code || "ticket-invalid", error: vr.error || "准入票据无效" };
+    const allowed = ["admitted", "recovered"].includes(state) || (ad.carryOverOnly === true && state === "legacy_degraded");
+    if (!allowed) return { ok: false, code: "ticket-state-invalid", error: "准入票据状态不可用：" + (state || "空") };
+    return { ok: true, state, ticketId: String(ad.ticketId || ""), expiresAt: Number(ad.expiresAt) || 0, legacyDegraded: state === "legacy_degraded", profile: String(ad.profile || ""), tier: String(ad.tier || "") };
+  }
+  let expect = "";
+  try { expect = admissionMac(dataDir, entry.id, ad); } catch { return { ok: false, code: "ticket-invalid", error: "准入票据签名校验失败" }; }
+  const a = Buffer.from(expect, "utf8");
+  const b = Buffer.from(String(ad.mac || ""), "utf8");
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return { ok: false, code: "ticket-invalid", error: "准入票据 HMAC 无效" };
+  const curManifest = (entry.hashes && entry.hashes.manifest) || hashesOf(entry.manifest || {}, entry.sourceDir || "").manifest || "";
+  if (!ad.manifestHash || ad.manifestHash !== curManifest) return { ok: false, code: "manifest-hash-mismatch", error: "manifestHash 不一致（needs-revalidate）" };
+  const curTree = treeHashOf(entry);
+  if (!ad.treeHash || ad.treeHash !== curTree) return { ok: false, code: "tree-hash-mismatch", error: "treeHash 不一致（needs-revalidate）" };
+  return { ok: true, state, ticketId: String(ad.ticketId || ""), expiresAt: Number(ad.expiresAt), legacyDegraded: state === "legacy_degraded" };
+}
+/** 重新校验并重签准入票据（文件哈希必须通过；integrationSuspended 不可重签）。 */
+export async function revalidateAdmission(dataDir, id) {
+  const reg = readRegistry(dataDir);
+  const e = reg.plugins[id];
+  if (!e) return { ok: false, code: "not-installed", error: "未安装插件 " + id };
+  const v = verifyHashes(e);
+  if (!v.ok) return { ok: false, code: "tampered", error: v.error };
+  if (e.integrationSuspended === true) return { ok: false, code: "integrationSuspended", error: "集成已暂停；不能重签准入票据" };
+  const state = legacyManifestOf(e) ? "legacy_degraded" : "admitted";
+  const r = await attachAdmission(dataDir, id, state);
+  if (!r.ok) return { ok: false, code: "admission-write-failed", error: String(r.error || "") };
+  await updateEntry(dataDir, id, (x) => { x.lastError = ""; }).catch(() => {});
+  log(dataDir, "admission-revalidated " + id + " state=" + state + " ticket=" + String(r.admission.ticketId || "").slice(0, 8));
+  return { ok: true, id, state, admission: r.admission };
+}
+async function ensureAdmissionGate(dataDir, id, entry) {
+  let cur = entry;
+  let gate = verifyAdmission(dataDir, cur);
+  if (!gate.ok && gate.code === "admission-missing" && legacyManifestOf(cur)) {
+    const v = verifyHashes(cur);
+    if (v.ok) {
+      const at = await attachAdmission(dataDir, id, "legacy_degraded");
+      if (at.ok) {
+        cur = readRegistry(dataDir).plugins[id] || cur;
+        gate = verifyAdmission(dataDir, cur);
+      }
+    }
+  }
+  if (!gate.ok) {
+    const needReval = ["ticket-expired", "manifest-hash-mismatch", "tree-hash-mismatch", "ticket-invalid", "ticket-state-invalid"].includes(gate.code);
+    try {
+      await updateEntry(dataDir, id, (e) => {
+        e.lastError = "准入写闸门拒绝：" + gate.error;
+        if (needReval) e.needsRevalidate = true;
+      });
+    } catch {}
+  }
+  return { ...gate, entry: cur };
+}
+
 function summarizeProbe(manifest, r) {
   const expectBody = !!(manifest && manifest.health && manifest.health.expectBody);
   if (r && r.ok) {
+    if (healthIsPaused(r.body)) {
+      // R2 native 暂停：健康 state=paused 视为预期健康态（不计 error/degraded）。
+      const detail = healthDetailFromBody(r.body, "paused", "");
+      return { healthy: true, paused: true, lastHealth: "healthy", error: "", health: { ...detail, state: "paused", paused: true } };
+    }
     if (!expectBody) return { healthy: true, lastHealth: "healthy", error: "", health: healthDetailFromBody(r.body, "healthy", "") };
     const ev = evaluateHealthBody(manifest, r.body);
     return { healthy: ev.state === "healthy", lastHealth: ev.state, error: ev.reason, health: ev.detail };
@@ -1760,7 +2288,9 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
       if (!existsSync(join(target, "config.json")) && existsSync(join(target, "config.example.json"))) {
         copyFileSync(join(target, "config.example.json"), join(target, "config.json"));
       }
-      atomicWrite(join(target, "mcp-plugin.json"), JSON.stringify(manifest, null, 2) + "\n");
+      if (!existsSync(join(target, "mcp-plugin.json"))) {
+        atomicWrite(join(target, "mcp-plugin.json"), JSON.stringify(manifest, null, 2) + "\n");
+      }
     } else {
       target = resolve(detected.sourceDir);
       if (!existsSync(join(target, "config.json")) && existsSync(join(target, "config.example.json"))) {
@@ -1849,6 +2379,10 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
       lastError: "",
     };
     if (installerResult) entry.installer = installerResult;
+    // R2 新准入/升级：递交注册表前签发 HMAC 准入票据（admitted）。
+    entry.admission = makeAdmission(dataDir, id, entry, "admitted");
+    entry.needsRevalidate = false;
+    entry.integrationSuspended = false;
 
     const strictHosts = options.github === true || id === "plugin-glm" || options.strictHosts === true;
     const enabled = [];
@@ -2115,6 +2649,9 @@ export async function adoptPlugin(dataDir, dir, options = {}) {
       lastHealth: "unknown",
       lastError: "",
     };
+    entry.admission = makeAdmission(dataDir, id, entry, "admitted");
+    entry.needsRevalidate = false;
+    entry.integrationSuspended = false;
     const enabled = [];
     const strictHosts = id === "plugin-glm" || options.strictHosts === true;
     for (const agent of hostAgents) {
@@ -2293,6 +2830,8 @@ export async function rollbackPlugin(dataDir, id, options = {}) {
       lastHealth: "unknown",
       lastError: "",
     };
+    updated.admission = makeAdmission(dataDir, id, updated, "admitted");
+    updated.needsRevalidate = false;
     const committed = await commitRegistry(dataDir, (cur) => {
       if (!cur.plugins[id]) return { ok: false, error: "注册表条目丢失" };
       cur.plugins[id] = updated;
@@ -2346,7 +2885,12 @@ export async function probePlugin(dataDir, id, options = {}) {
   const staleMs = Number(entry.manifest && entry.manifest.health && entry.manifest.health.schedulerStaleMs) > 0 ? Number(entry.manifest.health.schedulerStaleMs) : 90000;
   const expectBody = !!(entry.manifest && entry.manifest.health && entry.manifest.health.expectBody);
   if (!integrity.ok) state = "tampered";
-  else if (healthClass.kind === "matching" && !expectBody) {
+  else if (healthClass.kind === "matching" && healthIsPaused(body)) {
+    state = "paused";
+    pushCheck("paused", true, "state=paused（native 暂停保留进程）");
+    pushCheck("ready", body && body.ready === true, body && body.ready === true ? "ready=true" : "ready=false（paused）");
+    pushCheck("scheduler", true, "n/a-paused");
+  } else if (healthClass.kind === "matching" && !expectBody) {
     state = "healthy";
     pushCheck("ready", true, "non-expectBody");
     pushCheck("scheduler", true, "n/a");
@@ -2395,8 +2939,11 @@ export async function probePlugin(dataDir, id, options = {}) {
     lastError: integrity.ok ? (healthClass.kind === "matching" ? hSum.error : (healthClass.error || healthClass.kind)) : (integrity.error || "tampered"),
   };
   return {
-    ok: state === "healthy",
+    ok: state === "healthy" || state === "paused",
     state,
+    paused: state === "paused",
+    pausedByUser: entry.pausedByUser === true || entry.desired === "paused",
+    pauseMode: pauseModeOf(entry).mode,
     id,
     target,
     version: entry.version || "",
@@ -2581,7 +3128,7 @@ export async function guardianTick(dataDir, options = {}) {
   const restarted = [];
   let checked = 0;
   for (const p of Object.values(reg.plugins || {})) {
-    if (!p || p.serviceEnabled !== true || p.pausedByUser === true) continue;
+    if (!p || p.serviceEnabled !== true || p.pausedByUser === true || p.desired === "paused") continue;
     const guard = p.guard && typeof p.guard === "object" ? p.guard : { state: "active", attempts: 0, lastAttemptAt: 0, nextAttemptAt: 0, lastError: "", lastSuccessAt: 0 };
     if (guard.state === "failed") continue;
     if (Number(guard.nextAttemptAt) > Date.now()) continue;
@@ -2618,6 +3165,10 @@ export async function guardianTick(dataDir, options = {}) {
       continue;
     }
     const st = await startPlugin(dataDir, p.id, { home, probeTimeoutMs: Math.max(100, Math.min(15000, Number(options.probeTimeoutMs) || guardProbeMs)), restart: true });
+    if (st && st.code === "paused-by-user") {
+      await updateEntry(dataDir, p.id, (e) => { e.guard = { ...guard, state: "paused", nextAttemptAt: 0 }; }).catch(() => {});
+      continue;
+    }
     if (st && st.ok) {
       restarted.push(p.id);
       log(dataDir, "guardian " + p.id + " restarted pid=" + String(st.pid || 0));
@@ -2637,6 +3188,207 @@ export async function guardianTick(dataDir, options = {}) {
     }
   }
   return { ok: true, checked, restarted, at: now() };
+}
+
+export function readMcpOps(dataDir, limit = 200) {
+  try {
+    const file = join(resolveDataDir(dataDir), "logs", "mcp-ops.jsonl");
+    const lines = readFileSync(file, "utf8").trim().split(/\r?\n/).filter(Boolean);
+    return lines.slice(-Math.max(1, Math.min(2000, Number(limit) || 200))).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+function appendMcpOp(dataDir, row) {
+  try {
+    const dir = join(resolveDataDir(dataDir), "logs");
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, "mcp-ops.jsonl"), JSON.stringify({ at: now(), op: "reconcile", ...row }) + "\n", "utf8");
+  } catch {}
+}
+
+/** R2 启动对账：读 desired + 证据（run-lock/pid/Job/健康身份）；恢复过写闸门（票据 HMAC/有效期/未吊销/manifestHash/treeHash），
+ *  recovered 与 admitted 同权；native 健康 state=paused 且身份通过保持进程；其余 paused 受控停止；身份不符置 failed 不自动重启；
+ *  遗留 pausing/resuming 归一 paused；每步写 logs/mcp-ops.jsonl。 */
+export async function reconcilePlugins(dataDir, options = {}) {
+  const dd = resolveDataDir(dataDir);
+  const home = options.home || homedir();
+  const probeTimeoutMs = Math.max(200, Math.min(15000, Number(options.probeTimeoutMs) || 900));
+  const reg = readRegistry(dd);
+  const results = [];
+  const ops = (row) => appendMcpOp(dd, row);
+  for (const [id, orig] of Object.entries(reg.plugins || {})) {
+    let entry = orig;
+    let desired = String(orig.desired || "");
+    if (orig.pausedByUser === true && !desired) desired = "paused";
+    if (desired === "pausing" || desired === "resuming") {
+      const from = desired;
+      await updateEntry(dd, id, (e) => { e.desired = "paused"; e.pausedByUser = true; e.guard = { ...(e.guard || {}), state: "paused", nextAttemptAt: 0 }; }).catch(() => {});
+      entry = readRegistry(dd).plugins[id] || orig;
+      desired = "paused";
+      ops({ pluginId: id, action: "recovered", reason: "transition-normalized-paused", from });
+      results.push({ id, action: "recovered", reason: "transition-normalized-paused", from });
+    }
+    if (!desired) { results.push({ id, action: "skip", reason: "no-desired" }); continue; }
+    const lock = readRunLock(dd, id);
+    const alive = isRunning(entry, lock);
+    const target = entry.sourceDir || join(pluginsRoot(dd), id);
+    const hasHealth = !!(entry.manifest && entry.manifest.health && entry.manifest.health.url);
+    const probe = async () => hasHealth ? await healthOk(entry.manifest, { timeoutMs: probeTimeoutMs, root: target }) : { ok: false, error: "no-health" };
+    const stopOwned = async (why, pauseWanted) => {
+      if (!alive) return { ok: true, already: true };
+      if (lock && lock.external === true) return { ok: false, blocked: "external-process" };
+      let sr = null;
+      try { sr = await stopPlugin(dd, id, { home, pause: pauseWanted === true, internal: false, stopTimeoutMs: 6000, confirmTimeoutMs: 700 }); } catch (e) { sr = { ok: false, error: String((e && e.message) || e) }; }
+      if (sr && sr.ok) return { ok: true, via: "stopPlugin" };
+      if (rustLifecycleReady()) { try { await rustLifecycleTerminate(entry, dd); } catch {} }
+      if (hasHealth) {
+        const h = await healthOk(entry.manifest, { timeoutMs: 700, root: target });
+        if (h.ok) return { ok: false, blocked: "health-still-up" };
+      }
+      try { rmSync(runtimeLockPath(dd, id), { force: true }); } catch {}
+      log(dd, "reconcile " + id + " stopOwned via=job-terminate why=" + why);
+      return { ok: true, via: "job-terminate" };
+    };
+    const pm = pauseModeOf(entry);
+
+    if (desired === "paused") {
+      if (!alive) {
+        await updateEntry(dd, id, (e) => { e.desired = "paused"; e.pausedByUser = true; e.guard = { ...(e.guard || {}), state: "paused", nextAttemptAt: 0 }; }).catch(() => {});
+        ops({ pluginId: id, action: "kept", reason: "paused-no-process" });
+        results.push({ id, action: "kept", reason: "paused-no-process" });
+        continue;
+      }
+      const h = await probe();
+      const cls = classifyHealthResult(h);
+      const matching = cls.kind === "matching";
+      if (pm.native && matching && healthIsPaused(h.body)) {
+        const sum = summarizeProbe(entry.manifest, h);
+        await updateEntry(dd, id, (e) => {
+          e.desired = "paused"; e.pausedByUser = true;
+          e.lastHealth = sum.lastHealth; e.lastError = sum.error;
+          e.health = { ...sum.health, state: "paused", paused: true, checkedAt: now() };
+          e.guard = { ...(e.guard || {}), state: "paused", nextAttemptAt: 0, lastError: "" };
+        }).catch(() => {});
+        const pid = Number((h.body || {}).pid) || Number(lock && lock.pid) || 0;
+        ops({ pluginId: id, action: "kept", reason: "native-paused-health-ok", pid });
+        results.push({ id, action: "kept", reason: "native-paused-health-ok", pid });
+        continue;
+      }
+      if (matching && !pm.native) {
+        const sr = await stopOwned("stop-only-paused", true);
+        if (sr.ok) {
+          await updateEntry(dd, id, (e) => { e.desired = "paused"; e.pausedByUser = true; e.lastHealth = "stale"; e.health = { ...(e.health || {}), state: "stopped", livenessOk: false, checkedAt: now() }; }).catch(() => {});
+          ops({ pluginId: id, action: "stopped", reason: "stop-only-paused", via: sr.via });
+          results.push({ id, action: "stopped", reason: "stop-only-paused" });
+        } else {
+          ops({ pluginId: id, action: "blocked", reason: sr.blocked || "stop-failed" });
+          results.push({ id, action: "blocked", reason: sr.blocked || "stop-failed" });
+        }
+        continue;
+      }
+      const identityMismatch = cls.kind === "other-root" || cls.kind === "legacy" || cls.kind === "foreign";
+      const sr = await stopOwned("paused-not-healthy-paused", true);
+      if (sr.ok) {
+        if (identityMismatch) {
+          await updateEntry(dd, id, (e) => {
+            e.desired = "paused"; e.pausedByUser = true;
+            e.lastHealth = "error"; e.lastError = "对账：端口健康身份不符，已停止本方实例";
+            e.health = { ...(e.health && typeof e.health === "object" ? e.health : {}), state: "unhealthy", livenessOk: false, lastError: "identity-mismatch", checkedAt: now() };
+            e.guard = { ...(e.guard || {}), state: "paused", nextAttemptAt: 0 };
+          }).catch(() => {});
+          ops({ pluginId: id, action: "recovered", reason: "paused-identity-mismatch-stopped-failed" });
+          results.push({ id, action: "recovered", reason: "paused-identity-mismatch-stopped-failed" });
+        } else {
+          await updateEntry(dd, id, (e) => {
+            e.desired = "paused"; e.pausedByUser = true; e.lastHealth = "stale"; e.lastError = "";
+            e.health = { ...(e.health && typeof e.health === "object" ? e.health : {}), state: "stopped", livenessOk: false, checkedAt: now() };
+            e.guard = { ...(e.guard || {}), state: "paused", nextAttemptAt: 0 };
+          }).catch(() => {});
+          ops({ pluginId: id, action: "stopped", reason: "paused-not-healthy-paused" });
+          results.push({ id, action: "stopped", reason: "paused-not-healthy-paused" });
+        }
+      } else {
+        ops({ pluginId: id, action: "blocked", reason: sr.blocked || "stop-failed" });
+        results.push({ id, action: "blocked", reason: sr.blocked || "stop-failed" });
+      }
+      continue;
+    }
+
+    if (desired === "run") {
+      if (reg.enabled === false) { ops({ pluginId: id, action: "blocked", reason: "global-disabled" }); results.push({ id, action: "blocked", reason: "global-disabled" }); continue; }
+      if (entry.serviceEnabled === false) { ops({ pluginId: id, action: "blocked", reason: "service-disabled" }); results.push({ id, action: "blocked", reason: "service-disabled" }); continue; }
+      const gate = await ensureAdmissionGate(dd, id, entry);
+      if (!gate.ok) {
+        ops({ pluginId: id, action: "blocked", reason: gate.code, detail: String(gate.error || "").slice(0, 160) });
+        results.push({ id, action: "blocked", reason: gate.code });
+        continue;
+      }
+      entry = gate.entry || entry;
+      const h = alive ? await probe() : { ok: false, error: "no-process" };
+      const cls = alive ? classifyHealthResult(h) : { kind: "none" };
+      if (alive && cls.kind === "matching") {
+        if (healthIsPaused(h.body) && nativePauseSupport(entry)) {
+          const rr = await resumePlugin(dd, id, { home });
+          ops({ pluginId: id, action: rr.ok ? "recovered" : "blocked", reason: rr.ok ? "resume-paused-native" : String(rr.code || "resume-failed"), detail: String(rr.error || "").slice(0, 160) });
+          results.push({ id, action: rr.ok ? "recovered" : "blocked", reason: rr.ok ? "resume-paused-native" : String(rr.code || "resume-failed") });
+          continue;
+        }
+        const sum = summarizeProbe(entry.manifest, h);
+        await updateEntry(dd, id, (e) => {
+          e.desired = "run"; e.pausedByUser = false;
+          e.lastHealth = sum.lastHealth; e.lastError = sum.error; e.health = { ...sum.health, checkedAt: now() };
+          e.guard = { ...(e.guard || {}), state: "active", attempts: 0, nextAttemptAt: 0, lastError: "", lastSuccessAt: Date.now() };
+        }).catch(() => {});
+        ops({ pluginId: id, action: "kept", reason: "run-healthy", pid: Number((h.body || {}).pid) || Number(lock && lock.pid) || 0 });
+        results.push({ id, action: "kept", reason: "run-healthy" });
+        continue;
+      }
+      if (alive && (cls.kind === "other-root" || cls.kind === "legacy" || cls.kind === "foreign")) {
+        const sr = lock && lock.external === true ? { ok: false, blocked: "external-process" } : await stopOwned("identity-mismatch", false);
+        await updateEntry(dd, id, (e) => {
+          e.lastHealth = "error"; e.lastError = "对账：身份不符，已停止本方进程并置 failed";
+          e.health = { ...(e.health && typeof e.health === "object" ? e.health : {}), state: "unhealthy", livenessOk: false, lastError: "identity-mismatch", checkedAt: now() };
+          e.guard = { ...(e.guard || {}), state: "failed", attempts: 3, nextAttemptAt: 0, lastError: "identity-mismatch" };
+        }).catch(() => {});
+        ops({ pluginId: id, action: "blocked", reason: "identity-mismatch-failed", stop: sr.ok ? (sr.via || "stopped") : (sr.blocked || "stop-failed") });
+        results.push({ id, action: "blocked", reason: "identity-mismatch-failed" });
+        continue;
+      }
+      if (alive && lock && lock.external === true) {
+        ops({ pluginId: id, action: "blocked", reason: "external-process" });
+        results.push({ id, action: "blocked", reason: "external-process" });
+        continue;
+      }
+      if (alive) await stopOwned("run-unhealthy-before-start", false);
+      try { rmSync(runtimeLockPath(dd, id), { force: true }); } catch {}
+      const st = await startPluginImpl(dd, id, { home, resume: true, recovered: true, probeTimeoutMs: Math.max(1000, Math.min(15000, Number(options.startTimeoutMs) || 8000)) });
+      if (st && st.ok) {
+        const latestAd = readRegistry(dd).plugins[id];
+        const keepLegacy = !!(latestAd && latestAd.admission && latestAd.admission.state === "legacy_degraded");
+        if (!keepLegacy) await attachAdmission(dd, id, "recovered");
+        await updateEntry(dd, id, (e) => { e.desired = "run"; e.pausedByUser = false; e.guard = { ...(e.guard || {}), state: "active", attempts: 0, nextAttemptAt: 0, lastError: "", lastSuccessAt: Date.now() }; }).catch(() => {});
+        ops({ pluginId: id, action: "recovered", reason: "started-via-gate", pid: Number(st.pid || 0) });
+        results.push({ id, action: "recovered", reason: "started-via-gate", pid: Number(st.pid || 0) });
+      } else {
+        const why = String((st && (st.code || st.error)) || "start-failed").slice(0, 120);
+        ops({ pluginId: id, action: "blocked", reason: why });
+        results.push({ id, action: "blocked", reason: why });
+      }
+      continue;
+    }
+
+    if (desired === "stopped") {
+      if (!alive) { results.push({ id, action: "kept", reason: "stopped-no-process" }); continue; }
+      const sr = await stopOwned("desired-stopped", false);
+      ops({ pluginId: id, action: sr.ok ? "stopped" : "blocked", reason: sr.ok ? "desired-stopped" : (sr.blocked || "stop-failed") });
+      results.push({ id, action: sr.ok ? "stopped" : "blocked", reason: sr.ok ? "desired-stopped" : (sr.blocked || "stop-failed") });
+      continue;
+    }
+
+    results.push({ id, action: "skip", reason: "unknown-desired" });
+  }
+  return { ok: true, checked: results.length, results, at: now() };
 }
 
 export function startGuardian(dataDir, options = {}) {
@@ -2666,6 +3418,8 @@ export function listPlugins(dataDir, options = {}) {
     }
     const lock = readRunLock(dataDir, p.id);
     const lockRunning = isRunning(p, lock);
+    const pausedIntent = p.pausedByUser === true || p.desired === "paused";
+    const pauseMeta = pauseModeOf(p);
     const serviceEnabled = p.serviceEnabled !== undefined ? p.serviceEnabled === true : p.autostart === true;
     const externalUnmanaged = p.externalUnmanaged === true && !lockRunning && (serviceEnabled === false || p.pausedByUser === true);
     const running = lockRunning || externalUnmanaged;
@@ -2677,6 +3431,11 @@ export function listPlugins(dataDir, options = {}) {
       state = "external-unmanaged";
       pill = "手动运行（不受保护）";
     }
+    if (lockRunning && pausedIntent && !externalUnmanaged) {
+      // R2：已暂停（native 进程保留 / stop-only 已停）；单按钮应由前端显示「恢复」。
+      state = "paused";
+      pill = pauseMeta.native ? "已暂停（native，进程保留）" : "已暂停";
+    }
     const lockPid = lock && Number(lock.pid) || 0;
     const rawHealth = p.health && typeof p.health === "object" ? p.health : {};
     const fallbackHealthState = p.lastHealth === "healthy" ? "healthy"
@@ -2687,7 +3446,8 @@ export function listPlugins(dataDir, options = {}) {
     const healthState = !integrity.ok ? "tampered" : externalUnmanaged ? "healthy" : (rawHealth.state || (p.lastHealth === "healthy" ? "healthy" : fallbackHealthState));
     const health = {
       state: healthState,
-      livenessOk: rawHealth.livenessOk !== undefined ? rawHealth.livenessOk === true : (healthState === "healthy" || healthState === "degraded"),
+      paused: healthState === "paused",
+      livenessOk: rawHealth.livenessOk !== undefined ? rawHealth.livenessOk === true : (healthState === "healthy" || healthState === "degraded" || healthState === "paused"),
       ready: rawHealth.ready === true,
       version: String(rawHealth.version || p.version || ""),
       pid: Number(rawHealth.pid) || lockPid,
@@ -2746,6 +3506,15 @@ export function listPlugins(dataDir, options = {}) {
       sourceArchive: p.sourceArchive || "",
       serviceEnabled,
       pausedByUser: p.pausedByUser === true,
+      paused: pausedIntent,
+      desired: String(p.desired || ""),
+      pauseMode: pauseMeta.mode,
+      pauseLevel: pauseMeta.level,
+      admissionState: p.admission && typeof p.admission === "object" ? String(p.admission.state || "") : "",
+      needsRevalidate: p.needsRevalidate === true,
+      integrationSuspended: p.integrationSuspended === true,
+      legacyUnverified: p.legacyUnverified === true,
+      legacyDegraded: !!(p.admission && p.admission.state === "legacy_degraded"),
       externalUnmanaged,
       runtimePaths: Array.isArray(p.runtimePaths) ? p.runtimePaths : runtimePathsFor(p.manifest || {}, p.id),
       rollback: p.rollback || null,

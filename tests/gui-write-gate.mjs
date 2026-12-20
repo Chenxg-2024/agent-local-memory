@@ -31,7 +31,7 @@ const l0Gate = await mem.add({
 });
 mem.flush();
 
-const port = 19000 + Math.floor(Math.random() * 300);
+const port = 11200 + Math.floor(Math.random() * 300);
 const child = spawn(process.execPath, ["engine/gui-server.mjs", "--port", String(port), "--data-dir", dataDir, "--project", projectDir, "--no-auth"], {
   cwd: fileURLToPath(new URL("..", import.meta.url)),
   stdio: "ignore",

@@ -50,7 +50,7 @@ try {
     deferEmbed: true,
   });
   mem.flush();
-  const port = 22000 + Math.floor(Math.random() * 2000);
+  const port = 18600 + Math.floor(Math.random() * 2000);
   const server = fileURLToPath(new URL("../engine/gui-server.mjs", import.meta.url));
   child = spawn(process.execPath, [server, "--port", String(port), "--data-dir", data, "--project", proj], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   const base = `http://127.0.0.1:${port}`;

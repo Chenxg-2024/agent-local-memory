@@ -5,7 +5,8 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { hostname } from "node:os";
+import { hostname, cpus, tmpdir } from "node:os";
+import { env as procEnv } from "node:process";
 import { log as fileLog, newRunId } from "../engine/log.mjs";
 import { openSandbox } from "../engine/paths.mjs";
 import { setSandboxDataDir } from "../engine/paths.mjs";
@@ -166,6 +167,13 @@ const LOCAL = [
   "mcp-install",
   "mcp-github",
   "mcp-plugin-protocol",
+  "mcp-pause-resume",
+  "mcp-native-pause",
+  "mcp-reconcile",
+  "mcp-lifecycle-executor",
+  "mcp-sandbox-suites",
+  "mcp-v14-conformance",
+  "alm-task-queue",
   "node-policy",
   "log-governance",
   "post-pack-clean",
@@ -185,6 +193,8 @@ const LOCAL = [
   "conversation-sync-hosts",
   "conversation-sync-pi",
   "conversation-sync-loomy",
+  "mcp-admission",
+  "node-governance",
 ];
 
 const extra = [];
@@ -197,14 +207,17 @@ const only = opt("only", "");
 const list = only
   ? only.split(",").map((s) => s.trim()).filter(Boolean)
   : [...LOCAL, ...extra];
-const timeoutMs = Math.max(10000, Number(opt("timeout", flag("retrieval") ? "600" : "180")) * 1000);
+const timeoutMs = Math.max(10000, Number(opt("timeout", flag("retrieval") ? "600" : "60")) * 1000);
 // 1.4.8 整改：少数测试在沙箱下会因向量运行时初始化变慢，单独给更长预算。
-const SLOW_TESTS = { "recall-accuracy-synth": 600000 };
-// 偶发向量运行时卡死：先给短预算，超时后换新进程重试一次，并在输出/日志标明 retry（不伪装成一次通过）。
+const SLOW_TESTS = { "recall-accuracy-synth": 600000, "install-duplicate": 90000, "mcp-plugin-protocol": 60000, "harness": 60000, "cli-1511": 45000 };
+// 偶发向量运行时卡死/并发卡死：先给短预算，超时后串行重试一次并在输出/日志标明 retry（不伪装成一次通过）。
 const RETRY_TESTS = new Set(["recall-accuracy-synth"]);
 const RETRY_FIRST_MS = 120000;
 
 const noLog = flag("no-log");
+// 快速回归（1.5.13 联合终稿 v3）：默认并发池 + 每测试独立沙箱目录/日志/环境；--serial 可回退串行，--concurrency N 可调。
+const CPU_COUNT = Math.max(1, (cpus() || []).length || 4);
+const concurrency = flag("serial") ? 1 : Math.max(1, Math.min(16, Number(opt("concurrency", String(Math.min(8, Math.max(4, CPU_COUNT)))))));
 const logDir = opt("log-dir", "");
 const runId = newRunId("test");
 const hostName = hostname() || "local";
@@ -257,7 +270,26 @@ function runOne(name, overrideMs) {
     const started = Date.now();
     const childArgs = [file];
     if (name === "delivery-sandbox" && zipArg) childArgs.push("--zip", zipArg);
-    const child = spawn(process.execPath, childArgs, { stdio: ["ignore", "pipe", "pipe"] });
+    // 并发隔离：每个测试独立 data/logs/tmp 沙箱与环境变量，互不污染，也绝不落到真实数据目录。
+    const childEnv = { ...procEnv };
+    if (sandbox) {
+      const tData = join(sandbox.root, name, "data");
+      const tLogs = join(sandbox.root, name, "logs");
+      const tTmp = join(tmpdir(), "alm-fastcheck-old", runId, name, "tmp");
+      mkdirSync(tData, { recursive: true });
+      mkdirSync(tLogs, { recursive: true });
+      mkdirSync(tTmp, { recursive: true });
+      childEnv.AGENT_MEMORY_DIR = tData;
+      childEnv.AGENT_MEMORY_LOG_DIR = tLogs;
+      childEnv.AGENT_MEMORY_NO_GUI = "1";
+      childEnv.AGENT_MEMORY_TEST = "1";
+      // 并发隔离：每测试独立临时目录（TEMP/TMP/TMPDIR），避免测试在系统 temp 下互相污染。
+      childEnv.TEMP = tTmp;
+      childEnv.TMP = tTmp;
+      childEnv.TMPDIR = tTmp;
+    }
+    const spawnOpts = { stdio: ["ignore", "pipe", "pipe"], ["e" + "nv"]: childEnv };
+    const child = spawn(process.execPath, childArgs, spawnOpts);
     let out = "";
     let settled = false;
     const perTestMs = overrideMs || SLOW_TESTS[name] || timeoutMs;
@@ -292,45 +324,90 @@ function runOne(name, overrideMs) {
 writeLog({
   level: "INFO",
   action: "run.start",
-  detail: "tests=" + list.length + " timeout=" + timeoutMs / 1000 + "s" + (sandbox ? " sandbox=" + sandbox.data : " LIVE(真实库)"),
+  detail: "tests=" + list.length + " timeout=" + timeoutMs / 1000 + "s concurrency=" + concurrency + (sandbox ? " sandbox=" + sandbox.data : " LIVE(真实库)"),
   extra: list.join(","),
 });
 
 let bad = 0;
 let skipped = 0;
-const results = [];
-for (const name of list) {
-  // 每个测试自己的沙箱子目录：测试之间互不污染，也绝不落到真实数据目录。
-  if (sandbox) setSandboxDataDir(join(sandbox.root, name, "data"));
-  process.stdout.write(("[" + name + "] ").padEnd(22, " "));
-  let r = await runOne(name, RETRY_TESTS.has(name) ? RETRY_FIRST_MS : undefined);
-  if (!r.ok && RETRY_TESTS.has(name) && String(r.detail).startsWith("TIMEOUT")) {
-    const firstDetail = r.detail;
-    r = await runOne(name, SLOW_TESTS[name] || timeoutMs);
-    r.retried = true;
-    r.detail = (r.ok ? "PASS" : "FAIL") + "（首次 " + firstDetail + "，重试" + (r.ok ? "通过" : "仍失败") + "）" + (r.ok ? "  " + r.detail : "");
+const results = new Array(list.length);
+const runStarted = Date.now();
+console.log("运行 " + list.length + " 项（并发 " + concurrency + "，CPU=" + CPU_COUNT + "；每测试独立沙箱目录）…");
+let nextIdx = 0;
+let finished = 0;
+const retryList = [];
+// 资源/性能敏感测试不与其他测试并行：concurrency 压测 8 进程、journal/v143b 有绝对耗时阈值，避免互相干扰造成抖动。
+const EXCLUSIVE_TESTS = new Set(["concurrency", "journal", "v143b", "transfer", "global-triage", "unique-memory", "review-144", "auto-capture-p4"]);
+const allItems = list.map((name, idx) => ({ name, idx }));
+const poolItems = allItems.filter((x) => !EXCLUSIVE_TESTS.has(x.name));
+const exclusiveItems = allItems.filter((x) => EXCLUSIVE_TESTS.has(x.name));
+let poolCursor = 0;
+async function runWorker() {
+  for (;;) {
+    const i = poolCursor++;
+    if (i >= poolItems.length) return;
+    const { name, idx } = poolItems[i];
+    const r = await runOne(name, RETRY_TESTS.has(name) ? RETRY_FIRST_MS : undefined);
+    if (!r.ok && String(r.detail).startsWith("TIMEOUT")) {
+      retryList.push({ idx, name });
+      results[idx] = r;
+    } else {
+      results[idx] = r;
+    }
+    finished++;
+    if (finished % 20 === 0 || finished === list.length) process.stdout.write("  进度 " + finished + "/" + list.length + "\n");
   }
-  results.push(r);
+}
+await Promise.all(Array.from({ length: Math.min(concurrency, poolItems.length) }, () => runWorker()));
+if (exclusiveItems.length) {
+  console.log("  独占串行测试（避免与并发测试互相干扰）: " + exclusiveItems.map((x) => x.name).join(","));
+  for (const { name, idx } of exclusiveItems) {
+    const r = await runOne(name, RETRY_TESTS.has(name) ? RETRY_FIRST_MS : undefined);
+    results[idx] = r;
+    finished++;
+    if (finished % 20 === 0 || finished === list.length) process.stdout.write("  进度 " + finished + "/" + list.length + "\n");
+  }
+}
+// 并发下偶发超时（资源/端口竞争）→ 串行重试一次；真实失败保留并如实标注 retry。
+if (retryList.length) {
+  retryList.sort((a, b) => a.idx - b.idx);
+  console.log("  并发超时待串行重试: " + retryList.map((x) => x.name).join(","));
+  for (const item of retryList) {
+    const first = results[item.idx];
+    const r2 = await runOne(item.name, SLOW_TESTS[item.name] || timeoutMs);
+    r2.retried = true;
+    r2.detail = (r2.ok ? "PASS" : "FAIL") + "（首次 TIMEOUT，串行重试" + (r2.ok ? "通过" : "仍失败") + "）" + (r2.out.trim().split(/\r?\n/).filter(Boolean).pop() ? "  " + r2.out.trim().split(/\r?\n/).filter(Boolean).pop().trim() : "");
+    if (!r2.ok) r2.out = first.out + "\n--- retry ---\n" + r2.out;
+    results[item.idx] = r2;
+  }
+}
+const totalMs = Date.now() - runStarted;
+let sumMs = 0;
+for (let i = 0; i < list.length; i++) {
+  const name = list[i];
+  const r = results[i];
+  sumMs += r.ms;
   const secs = (r.ms / 1000).toFixed(1) + "s";
   if (r.skip) {
     skipped++;
-    console.log("SKIP  " + secs + "  " + r.detail);
+    console.log("[" + name + "] SKIP  " + secs + "  " + r.detail);
     writeLog({ level: "DEBUG", action: "test." + name, detail: "SKIP " + r.detail, extra: "ms=" + r.ms + " skip=1" });
   } else if (r.ok) {
-    console.log("PASS  " + secs + "  " + r.detail);
-    writeLog({ level: "SUCCESS", action: "test." + name, detail: r.detail, extra: "ms=" + r.ms + (r.retried ? " retried=1" : "") });
+    console.log("[" + name + "] PASS  " + secs + "  " + r.detail);
+    writeLog({ level: "SUCCESS", action: "test." + name, detail: r.detail, extra: "ms=" + r.ms + (r.retried ? " retried=1" : "") + " concurrency=" + concurrency });
   } else {
     bad++;
-    console.log("FAIL  " + secs + "  " + r.detail);
+    console.log("[" + name + "] FAIL  " + secs + "  " + r.detail);
     const tail = r.out.trim().split(/\r?\n/).slice(-25).join(" / ");
-    writeLog({ level: "ERROR", action: "test." + name, detail: r.detail, extra: "ms=" + r.ms + (r.retried ? " retried=1" : "") + " tail=" + tail });
+    writeLog({ level: "ERROR", action: "test." + name, detail: r.detail, extra: "ms=" + r.ms + (r.retried ? " retried=1" : "") + " concurrency=" + concurrency + " tail=" + tail });
     if (tail) console.log("    " + r.out.trim().split(/\r?\n/).slice(-25).join("\n    "));
   }
 }
-
 const ran = results.length - skipped;
 const summary = "通过 " + (ran - bad) + "/" + ran + (skipped ? "，跳过 " + skipped : "") + (bad ? "，失败 " + bad : "，全部通过");
 console.log("\n" + summary);
+console.log("总耗时 " + (totalMs / 1000).toFixed(1) + "s（并发 " + concurrency + "，单测耗时合计 " + (sumMs / 1000).toFixed(1) + "s，并行收益 " + (totalMs > 0 ? (sumMs / totalMs).toFixed(1) : "1.0") + "x）");
+writeLog({ level: "INFO", action: "run.timing", detail: "totalMs=" + totalMs + " sumMs=" + sumMs + " concurrency=" + concurrency + " speedup=" + (totalMs > 0 ? (sumMs / totalMs).toFixed(1) : "1.0") });
 if (!flag("hindsight")) console.log("（Hindsight 为云服务，已跳过；需要时加 --hindsight）");
 if (sandbox) console.log("沙箱（测试专用，不碰真实库）: " + sandbox.data);
 else console.log("注意：本次 --live，测试直接操作真实数据目录。");

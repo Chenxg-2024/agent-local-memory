@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 const W = dirname(dirname(fileURLToPath(import.meta.url)));
 const data = mkdtempSync(join(tmpdir(), "am-patrol-api-"));
 const proj = mkdtempSync(join(tmpdir(), "am-patrol-proj-"));
-const port = 19000 + Math.floor(Math.random() * 1000);
+const port = 12200 + Math.floor(Math.random() * 1000);
 const child = spawn(process.execPath, [join(W, "engine", "gui-server.mjs"), "--port", String(port), "--data-dir", data, "--project", proj, "--no-auth", "--no-open"], { cwd: W, stdio: "ignore" });
 let fail = 0;
 const check = (name, ok, detail) => {

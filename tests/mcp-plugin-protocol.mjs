@@ -387,11 +387,12 @@ try {
   const pauseC = await mcp.stopPlugin(ddC, "plugin-glm", { home: homeC, confirmTimeoutMs: 300 });
   const regPaused = mcp.readRegistry(ddC).plugins["plugin-glm"];
   const gonePause = await waitGone(pC, 4000);
-  const startResume = await mcp.startPlugin(ddC, "plugin-glm", { home: homeC, probeTimeoutMs: 300 });
+  const startBlocked = await mcp.startPlugin(ddC, "plugin-glm", { home: homeC, probeTimeoutMs: 300 });
+  const startResume = await mcp.resumePlugin(ddC, "plugin-glm", { home: homeC, probeTimeoutMs: 300 });
   const hResume = await waitHealth(pC);
   const regResumed = mcp.readRegistry(ddC).plugins["plugin-glm"];
   if (hResume && hResume.pid) trackPids.add(Number(hResume.pid));
-  check("C4 stop 置 pausedByUser=true（托管开·已暂停），start 清除恢复", pauseC.ok === true && regPaused.pausedByUser === true && gonePause === true && startResume.ok === true && regResumed.pausedByUser === false && !!hResume, JSON.stringify({ p: pauseC.ok, paused: regPaused.pausedByUser, s: startResume.ok, resumedPaused: regResumed.pausedByUser }));
+  check("C4 stop 置 pausedByUser=true（托管开·已暂停），start 拒绝，显式 resume 恢复", pauseC.ok === true && regPaused.pausedByUser === true && gonePause === true && startBlocked.ok === false && startBlocked.code === "paused-by-user" && startResume.ok === true && regResumed.pausedByUser === false && !!hResume, JSON.stringify({ p: pauseC.ok, paused: regPaused.pausedByUser, blocked: startBlocked.code || "", s: startResume.ok, resumedPaused: regResumed.pausedByUser }));
   const cOffFinal = await mcp.togglePlugin(ddC, "plugin-glm", false, { home: homeC });
   await waitGone(pC, 4000);
   const regC = mcp.readRegistry(ddC);

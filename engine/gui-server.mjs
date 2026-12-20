@@ -5,7 +5,8 @@
 // Endpoints: GUI static files + /api/*, POST /mcp (JSON-RPC), GET /health.
 import { createServer, get as httpGet } from "node:http";
 import { Worker } from "node:worker_threads";
-import { execFileSync } from "node:child_process";
+import { monitorEventLoopDelay } from "node:perf_hooks";
+import { execFileSync, spawn } from "node:child_process";
 import { readFileSync, writeFileSync, mkdirSync, existsSync, chmodSync, readdirSync, appendFileSync, statSync, unlinkSync, rmSync } from "node:fs";
 import { join, dirname, resolve, basename, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +16,8 @@ import { maybeSweep, deepSweepDue, spawnSweep } from "./sweep-schedule.mjs";
 import { runSweep, sweepStatus, readSweepConfig, setSweepConfig } from "./sweep.mjs";
 import { randomBytes, timingSafeEqual, createHash } from "node:crypto";
 import { createDispatcher, handleMessage } from "./mcp-core.mjs";
-import { listPlugins, installPlugin, adoptPlugin, rollbackPlugin, probePlugin, inspectReservedPlugin, readPluginLog, pluginCapabilities, detectPlugin, setAgents, setAutostart, setGlobalEnabled, startPlugin, stopPlugin, uninstallPlugin, togglePlugin, updatePlugin, refreshPlugins, filterPlugins, readRegistry } from "./mcp-plugins.mjs";
+import { listPlugins, installPlugin, adoptPlugin, rollbackPlugin, probePlugin, inspectReservedPlugin, readPluginLog, pluginCapabilities, detectPlugin, setAgents, setAutostart, setGlobalEnabled, startPlugin, stopPlugin, pausePlugin, resumePlugin, uninstallPlugin, togglePlugin, updatePlugin, refreshPlugins, filterPlugins, readRegistry, reconcilePlugins, revalidateAdmission, readMcpOps } from "./mcp-plugins.mjs";
+import { validatePluginStatic, admitPlugin, listTickets, latestTicket, revokeTicket as revokeAdmissionTicket, readMcpAudit, listToolsSummary, appendMcpAudit } from "./mcp-admission.mjs";
 import { HOSTS } from "./mcp-hosts.mjs";
 import { compareIronRules, isIronRule } from "./iron-rule.mjs";
 import { isGlobalNonP0, GLOBAL_NON_P0_ERROR, p0LowValueReason, lowValueOf } from "./priority-policy.mjs";
@@ -43,6 +45,8 @@ import { recallSkills, renderSkillCard, writeSkillIndexFiles } from "./skill-rec
 import { readPatrolConfig, savePatrolConfig, patrolConfigPath } from "./patrol-config.mjs";
 import { prepareTask, listTasks, readTask, readResult, renderReport, stopTask, deleteTask } from "./patrol-agent.mjs";
 import { detectHosts } from "./host-model.mjs";
+import { submitMcpTestWithToken, readTestReportWithToken } from "./mcp-conformance.mjs";
+import { isAlmPaused } from "./alm-task-queue.mjs";
 import { skillUsageCounts } from "./skill-usage.mjs";
 import { distillLadder, purgeLowValueGarbage } from "./habits.mjs";
 import {
@@ -90,6 +94,8 @@ function githubErrorReply(reply, res, origin, e, fallback = 400) {
 }
 
 const argv = process.argv.slice(2);
+// 1.5.13 R2 A29：只读基准沙箱模式（显式 --bench-sandbox）：跳过 reconcile/migrate/sweep、拒绝一切业务写路径（仅放行 --bench-allow-block 的 /api/__bench/block 负测控制）。
+const benchSandbox = argv.includes("--bench-sandbox");
 function argOf(name, def) {
   const i = argv.indexOf("--" + name);
   return i >= 0 && argv[i + 1] ? argv[i + 1] : def;
@@ -173,6 +179,8 @@ const tokenFileArg = typeof argOf("token-file", "") === "string" ? argOf("token-
 // memory gui 会自动带 fragment 打开授权链接；--no-auth 仅显式调试。
 const noAuth = argv.includes("--no-auth");
 const requireToken = !noAuth;
+// R2：作为 Rust 网关的常驻 Node 后端运行：由网关负责单例/对外 pidfile/端口切换，后端只监听内部回环端口。
+const backendOnly = argv.includes("--backend-only");
 // 1.4.3 路由式端口切换：新端口先监听 → /health 通过 → 页面跳新端口 → 关旧端口（失败回滚）。
 let pendingPort = 0;
 let switching = false;
@@ -313,10 +321,50 @@ function readGuiPid() {
 function writeGuiPid() {
   try {
     mkdirSync(dirname(guiPidFile), { recursive: true });
-    writeFileSync(guiPidFile, JSON.stringify({ pid: process.pid, version: VERSION, port, at: Date.now() }), "utf8");
+    writeFileSync(guiPidFile, JSON.stringify({ pid: process.pid, backendPid: process.pid, version: VERSION, port, backendPort: port, at: Date.now() }), "utf8");
   } catch {
     // pidfile 写失败不影响 GUI
   }
+}
+function updateGuiBackendPid(newPid) {
+  try {
+    let cur = {};
+    try { cur = JSON.parse(readFileSync(guiPidFile, "utf8")) || {}; } catch {}
+    cur.backendPid = Number(newPid) || process.pid;
+    cur.backendPort = port;
+    if (!cur.pid) cur.pid = process.pid;
+    if (!cur.version) cur.version = VERSION;
+    if (!cur.port) cur.port = port;
+    cur.at = Date.now();
+    mkdirSync(dirname(guiPidFile), { recursive: true });
+    writeFileSync(guiPidFile, JSON.stringify(cur), "utf8");
+  } catch {}
+}
+// P1-4：换代成功后由旧进程原子更新 gui.pid（保留 pid/backendPort/port/version/server 等字段；单进程模式下 pid 为旧进程自己时同步替换）。
+function updateGuiPidAfterRestart(newPid, oldPid) {
+  try {
+    let cur = {};
+    try { cur = JSON.parse(readFileSync(guiPidFile, "utf8")) || {}; } catch {}
+    if (Number(cur.pid) === Number(oldPid)) cur.pid = Number(newPid);
+    cur.backendPid = Number(newPid);
+    cur.backendPort = port;
+    if (!cur.port) cur.port = port;
+    if (!cur.version) cur.version = VERSION;
+    cur.at = Date.now();
+    mkdirSync(dirname(guiPidFile), { recursive: true });
+    writeFileSync(guiPidFile, JSON.stringify(cur), "utf8");
+  } catch {}
+}
+// P1-4：新后端若检测到自己正接管一个仍在运行的旧后端（gui.pid.backendPid 指向存活且非自身），不得单方面写 gui.pid，等旧进程确认后更新。
+function backendTakeoverFromLiveOld() {
+  try {
+    const j = JSON.parse(readFileSync(guiPidFile, "utf8"));
+    const old = Number(j && j.backendPid);
+    if (Number.isInteger(old) && old > 0 && old !== process.pid) {
+      try { process.kill(old, 0); return true; } catch { return false; }
+    }
+  } catch {}
+  return false;
 }
 
 function tokenOk(req) {
@@ -349,7 +397,7 @@ if (!isLoopbackName(host)) {
 const dispatcher = createDispatcher({ projectDir, dataDir });
 let guiMem = openMemory({ projectDir, dataDir });
 const memCache = new Map();
-const MAX_MEM_INSTANCES = 32;
+let MAX_MEM_INSTANCES = 4;
 function memFor(dir) {
   const key = String(dir || projectDir);
   if (memCache.has(key)) {
@@ -372,6 +420,385 @@ function memFor(dir) {
     memCache.set(key, openMemory({ projectDir: key, dataDir }));
   }
   return memCache.get(key);
+}
+
+// ── 1.5.13 R2 Node 根因治理（A23–A28b）：快照 worker / 内存看门狗 / 事件循环延迟 / 安全换代 ──
+function ngArgvVal(name) {
+  const i = process.argv.indexOf("--" + name);
+  return i >= 0 && process.argv[i + 1] && !String(process.argv[i + 1]).startsWith("--") ? process.argv[i + 1] : "";
+}
+const ngDelay = (ms) => new Promise((r) => setTimeout(r, ms));
+const ngInitialCfg = await guiMem.config({}).catch(() => ({ params: {} }));
+const ngParams = (ngInitialCfg && ngInitialCfg.params) || {};
+const ngNum = (v, def, min, max) => { const n = Number(v); return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : def; };
+const nodeGuard = {
+  startedAt: Date.now(),
+  softMB: ngNum(ngArgvVal("node-soft-mb") || ngParams.nodeMemorySoftMB, 512, 16, 8192),
+  hardMB: ngNum(ngArgvVal("node-hard-mb") || ngParams.nodeMemoryHardMB, 1024, 16, 8192),
+  graceMs: Math.max(0, ngArgvVal("node-memory-grace-ms") !== "" ? Number(ngArgvVal("node-memory-grace-ms")) || 0 : 30000),
+  loopWindowMs: Math.max(50, Number(ngArgvVal("event-loop-window-ms")) || 5000),
+  // 下面 4 项默认按 v1.4 计划（排水 10s / 等待新后端就绪 20s / 重绑 15s；settled 后仍需换代），仅测试可用参数缩短。
+  drainWaitMs: Math.max(100, Number(ngArgvVal("node-drain-wait-ms")) || 10000),
+  settleWaitMs: Math.max(100, Number(ngArgvVal("node-settle-wait-ms")) || 20000),
+  readyWaitMs: Math.max(50, Number(ngArgvVal("node-restart-ready-ms")) || 20000),
+  rebindWaitMs: Math.max(500, Number(ngArgvVal("node-rebind-wait-ms")) || 15000),
+  // 整改方案 A25：首次部署默认 warn-only（仅告警不自动重启）；真实数据副本沙箱证明稳态低于硬线且沙箱硬重启用例通过后才切 restart。
+  restartMode: (ngArgvVal("node-restart-mode") || ngParams.nodeMemoryRestartMode) === "restart" ? "restart" : "warn-only",
+  hardWarnActive: false,
+  testSpawnFail: argv.includes("--node-test-spawn-fail"),
+  memoryState: "normal",
+  softActive: false,
+  restarts: 0,
+  restarting: false,
+  draining: false,
+  restartBlocked: false,
+  abort: false,
+  activeWrites: 0,
+  activeOps: 0,
+  activeWriteRes: new Set(),
+  lastCanceledAt: 0,
+  lastFallbackAt: 0,
+  lastWorkerRestartAt: 0,
+  loopTimer: null,
+  watchdogTimer: null,
+  loop: monitorEventLoopDelay({ resolution: 10 }),
+  eventLoop: { windows: [], p50Ms: 0, p95Ms: 0, p99Ms: 0, maxMs: 0, peakP95Ms: 0, maxObservedMs: 0 },
+};
+if (nodeGuard.hardMB <= nodeGuard.softMB) nodeGuard.hardMB = Math.min(8192, nodeGuard.softMB + 1);
+try {
+  const mcm = Number(ngParams.nodeMemCacheMax);
+  if (Number.isFinite(mcm)) MAX_MEM_INSTANCES = Math.min(8, Math.max(1, Math.round(mcm)));
+} catch {}
+if (benchSandbox) nodeGuard.restartMode = "warn-only";
+let snapshotWorker = null;
+let snapshotCache = null;
+let snapshotLastMsgAt = 0;
+let snapshotWorkerStartedAt = 0;
+let snapshotStopping = false;
+let testHealthDelayUntil = 0; // 仅测试钩子（--node-test-health-delay-ms）：换代子进程监听后延迟 /health 通过，验证取消换代。
+// P2-2：自动迁移子进程登记与观测（隐藏窗口 windowsHide:true；启动/完成/失败审计；纳入安全重启排水；/api/runtime nodeGuard.migrateWorker 暴露）。
+let migrateChild = null;
+let migrateState = { pid: 0, startedAt: 0, running: false, lastExitCode: null, lastError: "", lastExitAt: 0, lastSummary: null, killedByDrain: false };
+function ngAudit(type, action, detail, extra = {}) {
+  try { auditLog(resolveDataDir(dataDir), { type, action, agent: "gui", ok: true, detail: String(detail || "").slice(0, 500), ...extra }); } catch {}
+}
+function summarizeMcpItems(items) {
+  return (items || []).map((x) => ({
+    id: x.id, state: x.state, pill: x.pill, running: x.running === true, paused: x.paused === true,
+    pausedByUser: x.pausedByUser === true, serviceEnabled: x.serviceEnabled === true,
+    lastHealth: x.lastHealth || "unknown", healthState: x.health && x.health.state ? x.health.state : "",
+    guardState: x.guard && x.guard.state ? x.guard.state : "", admissionState: x.admissionState || "",
+    needsRevalidate: x.needsRevalidate === true, integrationSuspended: x.integrationSuspended === true,
+    legacyUnverified: x.legacyUnverified === true, version: x.version || "",
+  }));
+}
+function ensureSnapshotWorker() {
+  if (snapshotWorker || snapshotStopping) return;
+  try {
+    const w = new Worker(new URL("./plugin-snapshot-worker.mjs", import.meta.url), {
+      workerData: { dataDir: resolveDataDir(dataDir), home: homedir(), intervalMs: 80 },
+    });
+    snapshotWorker = w;
+    snapshotLastMsgAt = 0;
+    snapshotWorkerStartedAt = Date.now();
+    w.on("message", (m) => {
+      if (m && m.type === "snapshot") {
+        snapshotCache = { mcp: m.mcp, summary: m.summary, computedAt: Number(m.computedAt) || Date.now(), receivedAt: Date.now() };
+        snapshotLastMsgAt = Date.now();
+      }
+    });
+    w.on("error", () => {
+      if (snapshotWorker === w) snapshotWorker = null;
+      ngAudit("node.snapshot.worker-restarted", "error", "worker error; restarting");
+      setTimeout(ensureSnapshotWorker, 500).unref?.();
+    });
+    w.on("exit", () => {
+      if (snapshotWorker === w) snapshotWorker = null;
+      if (!snapshotStopping) setTimeout(ensureSnapshotWorker, 500).unref?.();
+    });
+  } catch (e) {
+    snapshotWorker = null;
+  }
+}
+function refreshSnapshotNow() {
+  try { if (snapshotWorker) snapshotWorker.postMessage({ type: "refreshNow" }); } catch {}
+}
+async function ngFallbackSnapshot() {
+  const all = listPlugins(resolveDataDir(dataDir), { home: homedir() });
+  const items = Array.isArray(all.items) ? all.items : [];
+  const computedAt = Date.now();
+  return {
+    mcp: { ok: true, enabled: all.enabled !== false, refreshedAt: all.refreshedAt || "", items, total: items.length },
+    summary: { ok: true, summary: true, enabled: all.enabled !== false, refreshedAt: all.refreshedAt || "", total: items.length, items: summarizeMcpItems(items) },
+    computedAt,
+    receivedAt: computedAt,
+  };
+}
+async function ngSnapshot() {
+  const now = Date.now();
+  // P1-2：worker 缓存在 2000ms 可达上限内直接返回并如实按 computedAt 标龄；超时不回退主线程。
+  if (snapshotCache && now - snapshotCache.computedAt <= 2000) return snapshotCache;
+  // 仅当无可用缓存（从未取得或缓存超过 2000ms 上限）且需要兜底时，主线程同步回退，且每 5 秒最多 1 次并审计。
+  if (now - nodeGuard.lastFallbackAt >= 5000) {
+    nodeGuard.lastFallbackAt = now;
+    ngAudit("node.snapshot.fallback", "fallback", "worker 无可用缓存/超时，主线程同步兜底（每5s最多1次）");
+    try {
+      const s = await ngFallbackSnapshot();
+      snapshotCache = s;
+      return s;
+    } catch {}
+  }
+  if (snapshotCache) return snapshotCache;
+  const at = Date.now();
+  return {
+    mcp: { ok: true, enabled: true, refreshedAt: "", items: [], total: 0 },
+    summary: { ok: true, summary: true, enabled: true, refreshedAt: "", total: 0, items: [] },
+    computedAt: 0,
+    receivedAt: at,
+  };
+}
+function sampleEventLoopDelay() {
+  try {
+    const p = (q) => Math.round((nodeGuard.loop.percentile(q) / 1e6) * 100) / 100;
+    const win = { at: Date.now(), p50Ms: p(50), p95Ms: p(95), p99Ms: p(99), maxMs: Math.round((nodeGuard.loop.max / 1e6) * 100) / 100 };
+    nodeGuard.loop.reset();
+    const e = nodeGuard.eventLoop;
+    e.windows.push(win);
+    if (e.windows.length > 12) e.windows.shift();
+    e.p50Ms = win.p50Ms; e.p95Ms = win.p95Ms; e.p99Ms = win.p99Ms; e.maxMs = win.maxMs;
+    e.peakP95Ms = Math.max(Number(e.peakP95Ms) || 0, win.p95Ms);
+    e.maxObservedMs = Math.max(Number(e.maxObservedMs) || 0, win.maxMs);
+  } catch {}
+}
+function nodeGuardView() {
+  const m = process.memoryUsage();
+  const round = (v) => Math.round((Number(v) / 1048576) * 10) / 10;
+  const stateAgeMs = snapshotCache ? Math.max(0, Date.now() - snapshotCache.computedAt) : null;
+  return {
+    startedAt: nodeGuard.startedAt,
+    graceMs: nodeGuard.graceMs,
+    rssMB: round(m.rss), heapUsedMB: round(m.heapUsed), externalMB: round(m.external), arrayBuffersMB: round(m.arrayBuffers),
+    softMB: nodeGuard.softMB, hardMB: nodeGuard.hardMB, memoryState: nodeGuard.memoryState, restarts: nodeGuard.restarts,
+    restartMode: nodeGuard.restartMode,
+    migrateWorker: { running: !!migrateState.running, pid: migrateState.pid, startedAt: migrateState.startedAt, lastExitCode: migrateState.lastExitCode, lastError: migrateState.lastError, lastExitAt: migrateState.lastExitAt, lastSummary: migrateState.lastSummary, killedByDrain: migrateState.killedByDrain === true },
+    eventLoopLagMs: { p50Ms: nodeGuard.eventLoop.p50Ms, p95Ms: nodeGuard.eventLoop.p95Ms, p99Ms: nodeGuard.eventLoop.p99Ms, maxMs: nodeGuard.eventLoop.maxMs, peakP95Ms: nodeGuard.eventLoop.peakP95Ms, maxObservedMs: nodeGuard.eventLoop.maxObservedMs, windows: nodeGuard.eventLoop.windows.slice() },
+    backend: { reachable: snapshotCache ? stateAgeMs !== null && stateAgeMs <= 2000 : Date.now() - nodeGuard.startedAt <= 2000, stateAgeMs },
+  };
+}
+
+const NG_RESTART_WINDOW_MS = 10 * 60 * 1000;
+const NG_STORM_MAX = 3;
+const NG_COOLDOWN_MS = 60000;
+function ngRestartHistoryFile() { return join(resolveDataDir(dataDir), "logs", "node-restarts.json"); }
+function ngReadRestartHistory() {
+  try { const a = JSON.parse(readFileSync(ngRestartHistoryFile(), "utf8")); return Array.isArray(a) ? a.map(Number).filter(Number.isFinite) : []; } catch { return []; }
+}
+function ngRecordRestart(now) {
+  const arr = ngReadRestartHistory().filter((t) => now - t < NG_RESTART_WINDOW_MS);
+  arr.push(now);
+  try { mkdirSync(dirname(ngRestartHistoryFile()), { recursive: true }); writeFileSync(ngRestartHistoryFile(), JSON.stringify(arr), "utf8"); } catch {}
+  return arr.length;
+}
+function ngProbeHealthPid(targetPort, wantPid) {
+  return new Promise((resolve) => {
+    const req = httpGet({ host: "127.0.0.1", port: targetPort, path: "/health", timeout: 1000 }, (res) => {
+      let raw = "";
+      res.on("data", (c) => { if (raw.length < 4096) raw += c; });
+      res.on("end", () => {
+        try { const j = JSON.parse(raw); resolve(!!(j && j.name === "agent-memory" && (Number(j.pid) === Number(wantPid) || Number(j.backendPid) === Number(wantPid)))); } catch { resolve(false); }
+      });
+    });
+    req.on("timeout", () => { try { req.destroy(); } catch {} resolve(false); });
+    req.on("error", () => resolve(false));
+  });
+}
+async function triggerSafeRestart(reason) {
+  if (benchSandbox) return;
+  if (nodeGuard.restarting || nodeGuard.restartBlocked) return;
+  const now = Date.now();
+  if (now - nodeGuard.lastCanceledAt < NG_COOLDOWN_MS) return;
+  const count = ngRecordRestart(now);
+  if (count > NG_STORM_MAX) {
+    nodeGuard.restartBlocked = true;
+    nodeGuard.memoryState = "restart-blocked";
+    nodeGuard.draining = true;
+    ngAudit("node.restart.blocked", "blocked", "10分钟内>=3次硬触发，进入只读降级；可调整 nodeMemorySoftMB/nodeMemoryHardMB");
+    return;
+  }
+  nodeGuard.restarting = true;
+  nodeGuard.draining = true;
+  nodeGuard.abort = false;
+  nodeGuard.memoryState = "draining-restart";
+  const t0 = Date.now();
+  const rss0 = Math.round(process.memoryUsage().rss / 1048576);
+  const oldPid = process.pid;
+  ngAudit("node.restart.draining", "start", "reason=" + String(reason || "hard") + " rssMB=" + rss0);
+  const migratePending = () => !!(migrateState.running || migrateChild);
+  // P1-3：拒绝新写已由请求入口 503 拦截；这里统计在途写 + 在途插件操作，最多等 drainWaitMs（默认 10s）。
+  while ((nodeGuard.activeWrites > 0 || nodeGuard.activeOps > 0) && Date.now() - t0 < nodeGuard.drainWaitMs) await ngDelay(100);
+  if (nodeGuard.activeWrites > 0 || nodeGuard.activeOps > 0) {
+    nodeGuard.abort = true;
+    let writeAborted = 0, writeAlreadySent = 0, opAborted = 0;
+    for (const r of nodeGuard.activeWriteRes) {
+      if (!r.writableEnded && !r.headersSent) {
+        try { reply(r, 503, { ok: false, code: "backend-restarting", error: "Node 后端内存达到硬上限，正在安全重启", retryAfterMs: 1000 }, ""); writeAborted++; } catch {}
+      } else writeAlreadySent++;
+    }
+    for (const op of mcpOps.values()) {
+      if (op && op.status === "running") {
+        op.canceled = true;
+        op.cancelPendingReconcile = true;
+        op.state = "aborted";
+        op.error = "backend-restarting";
+        op.updatedAt = Date.now();
+        opAborted++;
+        ngAudit("node.op.aborted", "op", "operationId=" + op.operationId + " id=" + op.id + " action=" + op.action + " actionState=" + op.state, { operationId: op.operationId, pluginId: op.id });
+      }
+    }
+    ngAudit("node.op.aborted", "timeout", "waitMs=" + nodeGuard.drainWaitMs + " writes=" + nodeGuard.activeWrites + " ops=" + nodeGuard.activeOps + " abortedResponses=" + writeAborted + " alreadySent=" + writeAlreadySent + " abortedOps=" + opAborted);
+    try { publishMcpState("aborted", { reason: "backend-restarting", ops: opAborted }); } catch {}
+    // 必须等处理函数真正结束（settled）后才 flush、记审计、进入换代；若长时间不 settled，则取消本次换代恢复服务。
+    const settleDeadline = Date.now() + nodeGuard.settleWaitMs;
+    while ((nodeGuard.activeWrites > 0 || nodeGuard.activeOps > 0) && Date.now() < settleDeadline) await ngDelay(50);
+  }
+  if (nodeGuard.activeWrites > 0 || nodeGuard.activeOps > 0) {
+    nodeGuard.abort = false;
+    nodeGuard.restarting = false;
+    nodeGuard.draining = false;
+    nodeGuard.memoryState = process.memoryUsage().rss / 1048576 >= nodeGuard.softMB * 0.9 ? "soft" : "normal";
+    nodeGuard.lastCanceledAt = Date.now();
+    updateGuiBackendPid(process.pid);
+    ngAudit("node.restart.canceled", "canceled", "reason=in-flight-not-settled writes=" + nodeGuard.activeWrites + " ops=" + nodeGuard.activeOps + " oldPid=" + oldPid);
+    ngAudit("node.restart.pid-restored", "canceled", "gui.pid.backendPid 恢复为旧进程 " + process.pid);
+    return;
+  }
+  // P2-4 方案甲：在途迁移子进程不终止、不设 10s 上限，等其自然完成后才换代（迁移无外部客户端等待；避免中断到一半的写入）。
+  if (migratePending()) {
+    const migrateWaitedFrom = Date.now();
+    while (migratePending()) await ngDelay(100);
+    ngAudit("node.restart.migrate-waited", "waited", "waitedMs=" + (Date.now() - migrateWaitedFrom) + " lastExitCode=" + String(migrateState.lastExitCode));
+  }
+  try { dispatcher.syncAll(); } catch {}
+  // 停止接受新连接并关闭监听；保留旧进程直到新后端就绪或被取消后重绑。
+  await new Promise((resolve) => {
+    let done = false;
+    const fin = () => { if (!done) { done = true; resolve(); } };
+    try { server.close(fin); } catch { fin(); }
+    setTimeout(() => { try { if (typeof server.closeAllConnections === "function") server.closeAllConnections(); } catch {} }, 100).unref?.();
+    setTimeout(fin, 1500).unref?.();
+  });
+  let child = null;
+  if (!nodeGuard.testSpawnFail) {
+    try {
+      child = spawn(process.execPath, process.argv.slice(1), { detached: true, stdio: "ignore", windowsHide: true });
+    } catch {}
+  }
+  let ready = false;
+  const readyDeadline = Date.now() + nodeGuard.readyWaitMs;
+  while (child && child.pid && Date.now() < readyDeadline) {
+    if (await ngProbeHealthPid(port, child.pid)) { ready = true; break; }
+    await ngDelay(150);
+  }
+  if (ready) {
+    updateGuiPidAfterRestart(child.pid, oldPid);
+    nodeGuard.restarts += 1;
+    nodeGuard.restarting = false;
+    nodeGuard.draining = false;
+    nodeGuard.memoryState = "normal";
+    ngAudit("node.restart.recovered", "recovered", "oldPid=" + oldPid + " newPid=" + child.pid + " rssMB=" + rss0 + " elapsedMs=" + (Date.now() - t0));
+    try { child.unref(); } catch {}
+    setTimeout(() => process.exit(0), 50);
+    return;
+  }
+  // 取消前先复查一次新进程是否其实已就绪（P1-4）。
+  if (child && child.pid && await ngProbeHealthPid(port, child.pid)) {
+    updateGuiPidAfterRestart(child.pid, oldPid);
+    nodeGuard.restarts += 1;
+    nodeGuard.restarting = false;
+    nodeGuard.draining = false;
+    nodeGuard.memoryState = "normal";
+    ngAudit("node.restart.recovered", "recovered", "oldPid=" + oldPid + " newPid=" + child.pid + " rssMB=" + rss0 + " elapsedMs=" + (Date.now() - t0));
+    try { child.unref(); } catch {}
+    setTimeout(() => process.exit(0), 50);
+    return;
+  }
+  if (child) {
+    try { child.kill(); } catch {}
+    const killDeadline = Date.now() + 2000;
+    while (child.exitCode === null && child.signalCode === null && Date.now() < killDeadline) await ngDelay(50);
+    if (child.exitCode === null && child.signalCode === null) { try { child.kill("SIGKILL"); } catch {} }
+    await ngDelay(150);
+  }
+  let rebound = false;
+  let backoff = 150;
+  const rebindDeadline = Date.now() + nodeGuard.rebindWaitMs;
+  while (Date.now() < rebindDeadline) {
+    try { await listenOn(server, host, port); rebound = true; break; } catch { await ngDelay(backoff); backoff = Math.min(1000, backoff * 2); }
+  }
+  if (rebound) {
+    updateGuiBackendPid(process.pid);
+    nodeGuard.restarting = false;
+    nodeGuard.draining = false;
+    nodeGuard.memoryState = process.memoryUsage().rss / 1048576 >= nodeGuard.softMB * 0.9 ? "soft" : "normal";
+    nodeGuard.lastCanceledAt = Date.now();
+    ngAudit("node.restart.canceled", "canceled", "reason=" + (nodeGuard.testSpawnFail ? "spawn-failed" : "new-backend-not-ready") + " oldPid=" + oldPid + " childPid=" + (child && child.pid ? child.pid : 0) + " elapsedMs=" + (Date.now() - t0));
+    ngAudit("node.restart.pid-restored", "canceled", "gui.pid.backendPid 恢复为旧进程 " + process.pid);
+  } else {
+    nodeGuard.restarting = false;
+    nodeGuard.restartBlocked = true;
+    nodeGuard.memoryState = "restart-blocked";
+    ngAudit("node.restart.rebind-failed", "failed", "原端口重绑失败，不保留双后端；oldPid=" + oldPid);
+  }
+}
+function watchdogTick() {
+  try {
+    const rssMB = process.memoryUsage().rss / 1048576;
+    if (rssMB < nodeGuard.softMB * 0.9 && nodeGuard.memoryState === "soft") nodeGuard.memoryState = "normal";
+    if (rssMB < nodeGuard.softMB * 0.9) nodeGuard.softActive = false;
+    if (rssMB >= nodeGuard.softMB && !nodeGuard.softActive && nodeGuard.memoryState !== "restart-blocked" && !nodeGuard.restarting) {
+      nodeGuard.softActive = true;
+      if (nodeGuard.memoryState === "normal") nodeGuard.memoryState = "soft";
+      ngAudit("node.memory.soft", "soft", "rssMB=" + Math.round(rssMB) + " softMB=" + nodeGuard.softMB);
+    }
+    const hardHit = rssMB >= nodeGuard.hardMB && Date.now() - nodeGuard.startedAt >= nodeGuard.graceMs && !nodeGuard.restarting && !nodeGuard.restartBlocked;
+    if (hardHit) {
+      if (nodeGuard.restartMode === "restart") {
+        void triggerSafeRestart("hard-limit");
+      } else if (!nodeGuard.hardWarnActive) {
+        nodeGuard.hardWarnActive = true;
+        if (nodeGuard.memoryState === "normal" || nodeGuard.memoryState === "soft") nodeGuard.memoryState = "hard-warn";
+        ngAudit("node.memory.hard", "warn-only", "rssMB=" + Math.round(rssMB) + " hardMB=" + nodeGuard.hardMB + " mode=warn-only（不自动重启；配置 nodeMemoryRestartMode=restart 才启用安全重启）");
+      }
+    }
+    if (nodeGuard.hardWarnActive && rssMB < nodeGuard.hardMB * 0.9) {
+      nodeGuard.hardWarnActive = false;
+      if (nodeGuard.memoryState === "hard-warn") nodeGuard.memoryState = rssMB >= nodeGuard.softMB * 0.9 ? "soft" : "normal";
+    }
+    if (snapshotWorker && (snapshotLastMsgAt || snapshotWorkerStartedAt) && Date.now() - (snapshotLastMsgAt || snapshotWorkerStartedAt) > 1500 && Date.now() - nodeGuard.lastWorkerRestartAt > 1500) {
+      nodeGuard.lastWorkerRestartAt = Date.now();
+      const w = snapshotWorker;
+      snapshotWorker = null;
+      try { w.terminate(); } catch {}
+      ngAudit("node.snapshot.worker-restarted", "timeout", "worker >1500ms 未回传，返回旧缓存并重启");
+      setTimeout(ensureSnapshotWorker, 100).unref?.();
+    }
+    const m = process.memoryUsage();
+    if (m.rss > 0 && !nodeGuard.lastRssAt) nodeGuard.lastRssAt = Date.now();
+  } catch {}
+}
+function startNodeGovernance() {
+  try { nodeGuard.loop.enable(); } catch {}
+  if (!nodeGuard.loopTimer) { nodeGuard.loopTimer = setInterval(sampleEventLoopDelay, nodeGuard.loopWindowMs); if (nodeGuard.loopTimer.unref) nodeGuard.loopTimer.unref(); }
+  if (!nodeGuard.watchdogTimer) { nodeGuard.watchdogTimer = setInterval(watchdogTick, 1000); if (nodeGuard.watchdogTimer.unref) nodeGuard.watchdogTimer.unref(); }
+  ensureSnapshotWorker();
+}
+function stopNodeGovernance() {
+  snapshotStopping = true;
+  try { if (nodeGuard.loopTimer) clearInterval(nodeGuard.loopTimer); } catch {}
+  try { if (nodeGuard.watchdogTimer) clearInterval(nodeGuard.watchdogTimer); } catch {}
+  try { nodeGuard.loop.disable(); } catch {}
+  try { if (snapshotWorker) snapshotWorker.terminate(); } catch {}
+  snapshotWorker = null;
 }
 
 try {
@@ -546,6 +973,7 @@ function isJsonPatrolRequest(req) {
 }
 
 function reply(res, status, obj, origin) {
+  if (res.writableEnded || res.headersSent) return;
   const payload =
     obj && typeof obj === "object" && !Array.isArray(obj)
       ? (() => {
@@ -835,15 +1263,133 @@ async function memForRecord(id, fallback) {
   return fallback;
 }
 
+const mcpOps = new Map();
+const mcpEventClients = new Set();
+function pruneMcpOps() {
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  for (const [k, v] of mcpOps) if (v && v.updatedAt < cutoff) mcpOps.delete(k);
+}
+function publishMcpState(reason, extra = {}) {
+  let payload = { ok: true, reason, at: Date.now(), ...extra };
+  try {
+    const all = listPlugins(resolveDataDir(dataDir), { home: homedir() });
+    payload = { ...payload, items: all.items || [], total: (all.items || []).length, enabled: all.enabled !== false };
+  } catch {}
+  const line = "event: state\ndata: " + JSON.stringify(payload) + "\n\n";
+  for (const client of mcpEventClients) {
+    try { client.write(line); } catch {}
+  }
+}
+function startMcpOp(action, id, fn) {
+  pruneMcpOps();
+  const operationId = "op-" + randomBytes(8).toString("hex");
+  const state = action === "pause" ? "pausing" : "resuming";
+  const op = { operationId, id, action, state, status: "running", ok: true, result: null, error: "", at: Date.now(), updatedAt: Date.now() };
+  mcpOps.set(operationId, op);
+  nodeGuard.activeOps += 1;
+  publishMcpState("accepted", { operationId, id, action, state });
+  setImmediate(async () => {
+    try {
+      const r = await fn();
+      op.result = r && typeof r === "object" ? r : null;
+      if (op.canceled) {
+        // 排水超时被标记取消的操作：不得覆盖 aborted 状态，待对账。
+        op.ok = false;
+        op.status = "aborted";
+        op.error = op.error || "backend-restarting";
+      } else {
+        op.ok = !!(r && r.ok === true);
+        op.status = op.ok ? "done" : "failed";
+        op.state = op.ok ? (action === "pause" ? "paused" : "running") : (action === "pause" ? "failed" : "paused");
+        op.error = op.ok ? "" : String((r && r.error) || "操作失败");
+      }
+    } catch (e) {
+      op.ok = false; op.status = op.canceled ? "aborted" : "failed"; op.state = op.canceled ? "aborted" : (action === "pause" ? "failed" : "paused"); op.error = String((e && e.message) || e);
+    } finally {
+      nodeGuard.activeOps = Math.max(0, nodeGuard.activeOps - 1);
+    }
+    op.updatedAt = Date.now();
+    refreshSnapshotNow();
+    publishMcpState(op.status, { operationId, id, action, state: op.state, ok: op.ok });
+  });
+  return { ok: true, accepted: true, operationId, id, action, state, status: "running" };
+}
+
 async function guiApi(req, res, url, origin) {
   const p = url.pathname;
   const method = req.method || "GET";
+  if (p === "/api/__bench/block" && method === "POST") {
+    // 仅基准负测：需显式传入 --bench-allow-block 才存在（生产 CLI 不传）；同步阻塞 Node 事件循环指定毫秒。
+    if (!argv.includes("--bench-allow-block")) {
+      reply(res, 404, { ok: false, code: "not-found" }, origin);
+      return true;
+    }
+    let b = {};
+    try { b = JSON.parse((await readBody(req)) || "{}"); } catch {}
+    const ms = Math.max(50, Math.min(5000, Number(b.ms) || 2000));
+    const end = Date.now() + ms;
+    let spins = 0;
+    while (Date.now() < end) { spins++; }
+    reply(res, 200, { ok: true, blockedMs: ms, spins }, origin);
+    return true;
+  }
+  if (p === "/api/__bench/slow-write" && method === "POST") {
+    // 仅治理测试（需显式 --bench-allow-block）：在途写请求模拟，用于验证排水/超时 503/settled 后换代。
+    if (!argv.includes("--bench-allow-block")) { reply(res, 404, { ok: false, code: "not-found" }, origin); return true; }
+    let b = {};
+    try { b = JSON.parse((await readBody(req)) || "{}"); } catch {}
+    const ms = Math.max(50, Math.min(30000, Number(b.ms) || 1200));
+    await ngDelay(ms);
+    if (!res.writableEnded && !res.headersSent) reply(res, 200, { ok: true, slowWriteMs: ms, aborted: nodeGuard.abort === true }, origin);
+    return true;
+  }
+  if (p === "/api/__bench/slow-op" && method === "POST") {
+    // 仅治理测试（需显式 --bench-allow-block）：在途插件暂停操作模拟，用于验证插件操作纳入排水与取消审计。
+    if (!argv.includes("--bench-allow-block")) { reply(res, 404, { ok: false, code: "not-found" }, origin); return true; }
+    let b = {};
+    try { b = JSON.parse((await readBody(req)) || "{}"); } catch {}
+    const ms = Math.max(50, Math.min(30000, Number(b.ms) || 1200));
+    const r = startMcpOp("pause", "bench-slow-plugin", async () => { await ngDelay(ms); return { ok: true, bench: true, aborted: nodeGuard.abort === true }; });
+    reply(res, 202, r, origin);
+    return true;
+  }
+  if (p === "/api/__bench/alloc" && method === "POST") {
+    // 仅治理测试（需显式 --bench-allow-block）：真实分配 Buffer 抬高 RSS，用于在合法预算配置范围（≥128MB）内触发硬线。
+    if (!argv.includes("--bench-allow-block")) { reply(res, 404, { ok: false, code: "not-found" }, origin); return true; }
+    let b = {};
+    try { b = JSON.parse((await readBody(req)) || "{}"); } catch {}
+    if (b.free === true) { globalThis.__benchAlloc = []; reply(res, 200, { ok: true, freed: true, rssMB: Math.round(process.memoryUsage().rss / 1048576) }, origin); return true; }
+    const mb = Math.max(1, Math.min(512, Number(b.mb) || 64));
+    const chunks = [];
+    for (let i = 0; i < mb; i++) { const buf = Buffer.alloc(1024 * 1024, i & 0xff); chunks.push(buf); }
+    globalThis.__benchAlloc = (globalThis.__benchAlloc || []).concat(chunks);
+    reply(res, 200, { ok: true, allocatedMB: mb, totalMB: globalThis.__benchAlloc.length, rssMB: Math.round(process.memoryUsage().rss / 1048576) }, origin);
+    return true;
+  }
+  if (p === "/api/mcp-plugins/events" && method === "GET") {
+    res.writeHead(200, Object.assign({ "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", "connection": "keep-alive", "x-accel-buffering": "no" }, corsHeaders(origin)));
+    try { res.write("retry: 1000\n\n"); } catch {}
+    mcpEventClients.add(res);
+    publishMcpState("snapshot");
+    const ping = setInterval(() => { try { res.write(": ping\n\n"); } catch {} }, 15000);
+    if (ping && typeof ping.unref === "function") ping.unref();
+    req.on("close", () => { clearInterval(ping); mcpEventClients.delete(res); });
+    return true;
+  }
+  if (p.startsWith("/api/mcp-plugins/op/") && method === "GET") {
+    const opId = decodeURIComponent(p.slice("/api/mcp-plugins/op/".length));
+    const op = mcpOps.get(opId);
+    if (!op) { reply(res, 404, { ok: false, code: "not-found", error: "操作不存在或已过期" }, origin); return true; }
+    reply(res, 200, { ok: true, operationId: op.operationId, id: op.id, action: op.action, state: op.state, status: op.status, acceptedOk: op.ok, error: op.error, result: op.result, updatedAt: op.updatedAt }, origin);
+    return true;
+  }
   const mem = memFor(url.searchParams.get("project") || projectDir);
   if (p === "/api/health") {
     reply(res, 200, { ok: true, version: VERSION, pid: process.pid }, origin);
     return true;
   }
   if (p === "/api/runtime") {
+    const ng = nodeGuardView();
     reply(res, 200, {
       ok: true,
       version: VERSION,
@@ -853,7 +1399,67 @@ async function guiApi(req, res, url, origin) {
       port,
       auth: requireToken,
       agents: agentStatus(),
+      nodeGuard: ng,
+      nodeGuardConfig: { nodeMemorySoftMB: nodeGuard.softMB, nodeMemoryHardMB: nodeGuard.hardMB, nodeMemCacheMax: MAX_MEM_INSTANCES, nodeMemoryRestartMode: nodeGuard.restartMode, graceMs: nodeGuard.graceMs, eventLoopWindowMs: nodeGuard.loopWindowMs },
+      memCache: { size: memCache.size, max: MAX_MEM_INSTANCES },
+      eventLoopLagMs: ng.eventLoopLagMs,
     }, origin);
+    return true;
+  }
+  if (p === "/api/gateway/snapshot" && method === "GET") {
+    const ra = String((req.socket && req.socket.remoteAddress) || "").toLowerCase();
+    const loop = ra === "" || ra === "127.0.0.1" || ra === "::1" || ra === "::ffff:127.0.0.1";
+    if (!loop) { reply(res, 403, { ok: false, code: "loopback-only", error: "仅允许本机回环直连" }, origin); return true; }
+    const snap = await ngSnapshot();
+    const ng = nodeGuardView();
+    let config = { ok: true, params: {} };
+    try { config = { ok: true, ...(await mem.config({})) }; } catch (e) { config = { ok: true, params: {}, error: String((e && e.message) || e).slice(0, 80) }; }
+    const runtime = { ok: true, version: VERSION, dataDir: resolveDataDir(dataDir), projectDir, runtime: ROOT, port, auth: requireToken, agents: agentStatus(), nodeGuard: ng, nodeGuardConfig: { nodeMemorySoftMB: nodeGuard.softMB, nodeMemoryHardMB: nodeGuard.hardMB, nodeMemCacheMax: MAX_MEM_INSTANCES, nodeMemoryRestartMode: nodeGuard.restartMode, graceMs: nodeGuard.graceMs, eventLoopWindowMs: nodeGuard.loopWindowMs }, memCache: { size: memCache.size, max: MAX_MEM_INSTANCES }, eventLoopLagMs: ng.eventLoopLagMs };
+    reply(res, 200, { ok: true, mcp: snap.mcp, runtime, config, summary: snap.summary, computedAt: snap.computedAt, nodeGuard: ng, eventLoopLagMs: ng.eventLoopLagMs }, origin);
+    return true;
+  }
+  if (p === "/api/gui/config" && method === "GET") {
+    try {
+      reply(res, 200, { ok: true, ...(await mem.config({})) }, origin);
+    } catch (e) {
+      reply(res, 200, { ok: true, params: {}, error: String((e && e.message) || e).slice(0, 80) }, origin);
+    }
+    return true;
+  }
+  if (p === "/api/mcp-plugins/summary" && method === "GET") {
+    const dd = resolveDataDir(dataDir);
+    const all = listPlugins(dd, { home: homedir() });
+    const items = (all.items || []).map((x) => ({
+      id: x.id,
+      state: x.state,
+      pill: x.pill,
+      running: x.running === true,
+      paused: x.paused === true,
+      pausedByUser: x.pausedByUser === true,
+      serviceEnabled: x.serviceEnabled === true,
+      lastHealth: x.lastHealth || "unknown",
+      healthState: x.health && x.health.state ? x.health.state : "",
+      guardState: x.guard && x.guard.state ? x.guard.state : "",
+      admissionState: x.admissionState || "",
+      needsRevalidate: x.needsRevalidate === true,
+      integrationSuspended: x.integrationSuspended === true,
+      legacyUnverified: x.legacyUnverified === true,
+      version: x.version || "",
+    }));
+    reply(res, 200, { ok: true, summary: true, enabled: all.enabled !== false, refreshedAt: all.refreshedAt || "", total: items.length, items }, origin);
+    return true;
+  }
+  if (p.startsWith("/api/mcp-plugins/") && p.endsWith("/state") && method === "GET") {
+    let pid = "";
+    try { pid = decodeURIComponent(p.slice("/api/mcp-plugins/".length, -"/state".length)); } catch { pid = ""; }
+    const dd = resolveDataDir(dataDir);
+    const all = listPlugins(dd, { home: homedir() });
+    const item = (all.items || []).find((x) => x.id === pid) || null;
+    if (!item) {
+      reply(res, 404, { ok: false, code: "not-found", error: "插件不存在：" + pid }, origin);
+      return true;
+    }
+    reply(res, 200, { ok: true, stateAgeMs: 0, item }, origin);
     return true;
   }
   if (p === "/api/projects") {
@@ -1420,6 +2026,130 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
     reply(res, 200, pluginCapabilities(resolveDataDir(dataDir)), origin);
     return true;
   }
+  if (p === "/api/mcp-plugins/validate" && method === "POST") {
+    const dd = resolveDataDir(dataDir);
+    let b;
+    try { b = JSON.parse((await readBody(req)) || "{}"); } catch { reply(res, 400, { ok: false, code: "bad-json", error: "请求体不是合法 JSON" }, origin); return true; }
+    const r = validatePluginStatic(dd, {
+      id: b.id ? String(b.id) : "", path: b.path ? String(b.path) : "",
+      profile: b.profile, tier: b.tier, legacy: b.legacy === true, legacyIdentity: b.legacyIdentity === true, confirmL3: b.confirmL3 === true,
+    });
+    appendMcpAudit(dd, { type: "mcp.validate", action: "validate", actor: "gui", pluginId: r.pluginId, ok: !!r.ok, detail: "blockers=" + (r.blockers || []).length });
+    reply(res, r.ok ? 200 : 409, r, origin);
+    return true;
+  }
+  if (p === "/api/mcp-plugins/admit" && method === "POST") {
+    const dd = resolveDataDir(dataDir);
+    let b;
+    try { b = JSON.parse((await readBody(req)) || "{}"); } catch { reply(res, 400, { ok: false, code: "bad-json", error: "请求体不是合法 JSON" }, origin); return true; }
+    if (b.confirm !== true) {
+      reply(res, 400, { ok: false, code: "confirm-required", error: "准入需要 confirm:true", detail: { blockerKind: "policy" }, blockers: [{ code: "confirm-required", message: "准入需要 confirm:true", blockerKind: "policy" }], warnings: [] }, origin);
+      return true;
+    }
+    const r = await admitPlugin(dd, {
+      id: b.id ? String(b.id) : "", path: b.path ? String(b.path) : "", profile: b.profile, tier: b.tier,
+      confirm: true, dryRun: b.dryRun === true, migrate: b.migrate === true, legacyIdentity: b.legacyIdentity === true,
+      actor: "gui-user",
+    });
+    const status = r.ok ? 200 : r.code === "not-installed" ? 404 : r.code === "approval-required" || r.code === "source-not-allowlisted" ? 403 : 409;
+    reply(res, status, r, origin);
+    return true;
+  }
+  if (p === "/api/mcp-plugins/audit" && method === "GET") {
+    const dd = resolveDataDir(dataDir);
+    const r = readMcpAudit(dd, { since: Number(url.searchParams.get("since") || 0), limit: Number(url.searchParams.get("limit") || 100) });
+    reply(res, 200, r, origin);
+    return true;
+  }
+  {
+    const mt = p.match(/^\/api\/mcp-plugins\/([^/]+)\/(admission|tickets|tools)$/);
+    if (mt && method === "GET") {
+      const dd = resolveDataDir(dataDir);
+      let id = "";
+      try { id = decodeURIComponent(mt[1]); } catch { id = mt[1]; }
+      if (mt[2] === "admission") {
+        const entry = readRegistry(dd).plugins[id] || null;
+        if (!entry) { reply(res, 404, { ok: false, code: "not-found", error: "未找到插件 " + id, detail: { blockerKind: "admission" }, warnings: [] }, origin); return true; }
+        const ad = entry.admission && typeof entry.admission === "object" ? { ...entry.admission } : null;
+        if (ad) delete ad.hmac;
+        const lt = latestTicket(dd, id);
+        reply(res, 200, { ok: true, id, admission: ad, latestTicket: lt || null, state: ad ? String(ad.state || "") : "none", profile: ad ? String(ad.profile || "") : "", tier: ad ? String(ad.tier || "") : "", legacyDegraded: !!(entry.legacyDegraded || entry.legacyUnverified), carryOverOnly: !!entry.carryOverOnly, needsRevalidate: entry.needsRevalidate === true }, origin);
+        return true;
+      }
+      if (mt[2] === "tickets") {
+        const entry = readRegistry(dd).plugins[id] || null;
+        if (!entry) { reply(res, 404, { ok: false, code: "not-found", error: "未找到插件 " + id, detail: { blockerKind: "admission" }, warnings: [] }, origin); return true; }
+        reply(res, 200, { ok: true, id, tickets: listTickets(dd, { id }), warnings: [] }, origin);
+        return true;
+      }
+      const tr = await listToolsSummary(dd, id);
+      reply(res, tr.ok ? 200 : 404, tr, origin);
+      return true;
+    }
+    const mr = p.match(/^\/api\/mcp-plugins\/([^/]+)\/ticket\/revoke$/);
+    if (mr && method === "POST") {
+      const dd = resolveDataDir(dataDir);
+      let id = "";
+      try { id = decodeURIComponent(mr[1]); } catch { id = mr[1]; }
+      let b;
+      try { b = JSON.parse((await readBody(req)) || "{}"); } catch { reply(res, 400, { ok: false, code: "bad-json", error: "请求体不是合法 JSON" }, origin); return true; }
+      if (b.confirm !== true) {
+        reply(res, 400, { ok: false, code: "confirm-required", error: "吊销票据需要 confirm:true", detail: { blockerKind: "policy" }, blockers: [{ code: "confirm-required", message: "吊销票据需要 confirm:true", blockerKind: "policy" }], warnings: [] }, origin);
+        return true;
+      }
+      const r = revokeAdmissionTicket(dd, id, { confirm: true, actor: "gui-user" });
+      reply(res, r.ok ? 200 : r.code === "not-installed" ? 404 : 409, r, origin);
+      return true;
+    }
+  }
+  if (p === "/api/mcp-plugins/revalidate" && method === "POST") {
+    const b = JSON.parse((await readBody(req)) || "{}");
+    if (b.confirm !== true) { reply(res, 400, { ok: false, code: "confirm", error: "重新校验需 confirm:true" }, origin); return true; }
+    const dd = resolveDataDir(dataDir);
+    const r = await revalidateAdmission(dd, String(b.id || ""));
+    try { auditLog(dd, { type: "mcp.revalidate", action: "gui", agent: "gui", ok: !!r.ok, detail: String(b.id || "") + " " + String(r.code || r.state || "") }); } catch {}
+    reply(res, r.ok ? 200 : 409, r, origin);
+    return true;
+  }
+  if (p === "/api/mcp-plugins/ops" && method === "GET") {
+    reply(res, 200, { ok: true, items: readMcpOps(resolveDataDir(dataDir), Number(url.searchParams.get("limit") || 100)) }, origin);
+    return true;
+  }
+  if (p === "/api/mcp-admission/test" && method === "POST") {
+    const dd = resolveDataDir(dataDir);
+    const rmAddr = String((req.socket && req.socket.remoteAddress) || "").toLowerCase();
+    const loop = rmAddr === "127.0.0.1" || rmAddr === "::1" || rmAddr === "::ffff:127.0.0.1";
+    if (!loop) {
+      reply(res, 403, { ok: false, code: "loopback-only", error: "测试通道仅允许回环地址" }, origin);
+      return true;
+    }
+    let b;
+    try {
+      b = JSON.parse((await readBody(req)) || "{}");
+    } catch {
+      reply(res, 400, { ok: false, code: "bad-json", error: "请求体不是合法 JSON" }, origin);
+      return true;
+    }
+    const m = String(req.headers.authorization || "").match(/^Bearer\s+(.+)$/i);
+    const r = await submitMcpTestWithToken({ dataDir: dd, token: m ? m[1].trim() : "", body: b, origin, loopback: true, agent: "gui" });
+    reply(res, r.status, r.body, origin);
+    return true;
+  }
+  if (p.startsWith("/api/mcp-admission/test/") && method === "GET") {
+    const dd = resolveDataDir(dataDir);
+    const rmAddr = String((req.socket && req.socket.remoteAddress) || "").toLowerCase();
+    const loop = rmAddr === "127.0.0.1" || rmAddr === "::1" || rmAddr === "::ffff:127.0.0.1";
+    if (!loop) {
+      reply(res, 403, { ok: false, code: "loopback-only", error: "测试通道仅允许回环地址" }, origin);
+      return true;
+    }
+    let tid = "";
+    try { tid = decodeURIComponent(p.slice("/api/mcp-admission/test/".length)); } catch { tid = ""; }
+    const m = String(req.headers.authorization || "").match(/^Bearer\s+(.+)$/i);
+    const r = readTestReportWithToken({ dataDir: dd, token: m ? m[1].trim() : "", testId: tid });
+    reply(res, r.status, r.body, origin);
+    return true;
+  }
   if (p === "/api/mcp-plugins/agents" && method === "POST") {
     const b = JSON.parse((await readBody(req)) || "{}");
     if (b.confirm !== true) {
@@ -1460,8 +2190,38 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       reply(res, 400, { ok: false, code: "confirm", error: "启动需要 confirm:true" }, origin);
       return true;
     }
-    const r = await startPlugin(resolveDataDir(dataDir), String(b.id || ""), { home: homedir() });
+    const dd = resolveDataDir(dataDir);
+    const cur = readRegistry(dd).plugins[String(b.id || "")];
+    const r = cur && (cur.pausedByUser === true || cur.desired === "paused")
+      ? await resumePlugin(dd, String(b.id || ""), { home: homedir() })
+      : await startPlugin(dd, String(b.id || ""), { home: homedir() });
     reply(res, r.ok ? 200 : 400, r, origin);
+    return true;
+  }
+  if (p === "/api/mcp-plugins/pause" && method === "POST") {
+    const b = JSON.parse((await readBody(req)) || "{}");
+    if (b.confirm !== true) { reply(res, 400, { ok: false, code: "confirm", error: "暂停需要 confirm:true" }, origin); return true; }
+    const dd = resolveDataDir(dataDir);
+    const id = String(b.id || "");
+    const r = startMcpOp("pause", id, async () => {
+      const out = await pausePlugin(dd, id, { home: homedir() });
+      auditLog(dd, { type: "mcp.pause", action: "pause", agent: "gui", ok: !!out.ok, detail: id, opId: out.opId || "" });
+      return out;
+    });
+    reply(res, 202, r, origin);
+    return true;
+  }
+  if (p === "/api/mcp-plugins/resume" && method === "POST") {
+    const b = JSON.parse((await readBody(req)) || "{}");
+    if (b.confirm !== true) { reply(res, 400, { ok: false, code: "confirm", error: "恢复需要 confirm:true" }, origin); return true; }
+    const dd = resolveDataDir(dataDir);
+    const id = String(b.id || "");
+    const r = startMcpOp("resume", id, async () => {
+      const out = await resumePlugin(dd, id, { home: homedir() });
+      auditLog(dd, { type: "mcp.resume", action: "resume", agent: "gui", ok: !!out.ok, detail: id, opId: out.opId || "" });
+      return out;
+    });
+    reply(res, 202, r, origin);
     return true;
   }
   if (p === "/api/mcp-plugins/stop" && method === "POST") {
@@ -1470,8 +2230,8 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       reply(res, 400, { ok: false, code: "confirm", error: "停止需要 confirm:true" }, origin);
       return true;
     }
-    const r = await stopPlugin(resolveDataDir(dataDir), String(b.id || ""), { home: homedir() });
-    reply(res, r.ok ? 200 : 400, r, origin);
+    const r = await pausePlugin(resolveDataDir(dataDir), String(b.id || ""), { home: homedir() });
+    reply(res, r.ok ? 200 : 409, r, origin);
     return true;
   }
   if (p === "/api/mcp-plugins/uninstall" && method === "POST") {
@@ -3431,13 +4191,30 @@ async function handleRequest(req, res) {
   // 1.4.4 评审修复（P0-1）：写类 /api 请求必须带 Origin（浏览器自动带）。
   // 本机脚本不带 Origin 的裸 POST 在 token 之外再挡一层；--no-auth 仅调试用。
   const mutating = req.method !== "GET" && req.method !== "HEAD";
+  if (mutating && (nodeGuard.draining || nodeGuard.memoryState === "restart-blocked")) {
+    reply(res, 503, { ok: false, code: "backend-restarting", error: nodeGuard.restartBlocked ? "Node 后端内存重启风暴保护（restart-blocked），当前只读降级；可调整 nodeMemorySoftMB/nodeMemoryHardMB" : "Node 后端内存达到硬上限，正在安全重启", retryAfterMs: 1000 }, origin);
+    return;
+  }
+  if (benchSandbox && mutating) {
+    const rawPath = url.split("?")[0];
+    const benchControl = rawPath === "/api/__bench/block" && argv.includes("--bench-allow-block");
+    if (!benchControl) {
+      reply(res, 403, { ok: false, code: "bench-sandbox-readonly", error: "--bench-sandbox 只读模式禁止写入" }, origin);
+      return;
+    }
+  }
   if (!noAuth && mutating && url.startsWith("/api/") && !origin) {
     reply(res, 403, { error: "origin required for write requests" }, "");
     return;
   }
   if (req.method === "GET" && url.startsWith("/health")) {
+    if (testHealthDelayUntil && Date.now() < testHealthDelayUntil) {
+      reply(res, 503, { ok: false, code: "starting", error: "test-health-delay" }, origin);
+      return;
+    }
     // 启用 token 时不再回显本机项目路径（/health 不需要令牌）。
-    reply(res, 200, { ok: true, name: "agent-memory", version: VERSION, ...(requireToken ? {} : { projectDir }), auth: requireToken }, origin);
+    const ng = nodeGuardView();
+    reply(res, 200, { ok: true, name: "agent-memory", pid: process.pid, backendPid: process.pid, version: VERSION, ...(requireToken ? {} : { projectDir }), auth: requireToken, nodeGuard: ng, backend: ng.backend, eventLoopLagMs: ng.eventLoopLagMs }, origin);
     return;
   }
   const parsed = new URL(url, "http://127.0.0.1");
@@ -3482,7 +4259,9 @@ async function handleRequest(req, res) {
       }
       return;
     }
-    if (!tokenOk(req)) {
+    // R2：测试通道两路径由一次性 HMAC 测试票据鉴权（guiApi 内验签/一次性/作用域），不适用会话令牌；其他 /api/* 仍须 tokenOk。
+    const mcpTestPath = parsed.pathname === "/api/mcp-admission/test" || parsed.pathname.startsWith("/api/mcp-admission/test/");
+    if (!tokenOk(req) && !mcpTestPath) {
       reply(res, 401, { error: "unauthorized" }, origin);
       return;
     }
@@ -3561,7 +4340,12 @@ async function handleRequest(req, res) {
       return;
     }
     const responses = [];
+    const almPaused = isAlmPaused(resolveDataDir(dataDir));
     for (const m of list) {
+      if (almPaused && m && m.method === "tools/call") {
+        responses.push({ jsonrpc: "2.0", id: m.id === undefined ? null : m.id, error: { code: -32000, message: "paused-by-user" } });
+        continue;
+      }
       const r = await handleMessage(m, dispatcher);
       if (r) responses.push(r);
     }
@@ -3586,11 +4370,24 @@ async function handleRequest(req, res) {
 }
 
 function onRequest(req, res) {
-  handleRequest(req, res).catch((err) => {
-    try {
-      reply(res, 500, { ok: false, error: String(err && err.message ? err.message : err) }, "");
-    } catch {}
-  });
+  const mutating = req.method !== "GET" && req.method !== "HEAD";
+  if (mutating) {
+    nodeGuard.activeWrites += 1;
+    nodeGuard.activeWriteRes.add(res);
+  }
+  Promise.resolve(handleRequest(req, res))
+    .catch((err) => {
+      try {
+        reply(res, 500, { ok: false, error: String(err && err.message ? err.message : err) }, "");
+      } catch {}
+    })
+    .finally(() => {
+      if (mutating) {
+        nodeGuard.activeWrites = Math.max(0, nodeGuard.activeWrites - 1);
+        nodeGuard.activeWriteRes.delete(res);
+        refreshSnapshotNow();
+      }
+    });
 }
 
 let server = createServer(onRequest);
@@ -3735,48 +4532,60 @@ function probeExistingGui() {
 
 // 1.4.3 旧记录自动迁移：对所有项目 store 补 projectName / runtime.version（幂等，只跑一次）。
 // 设计要求"自动执行，不需要手动整理"——GUI 启动即迁移，不依赖用户点击。
+// 1.5.13 R2 Node 根因治理：自动迁移移出主线程（独立子进程单实例全库迁移），主线程零阻塞、不污染 memCache。
 async function migrateAllStores() {
   try {
-    guiMem.store.refresh(true);
-    const pids = new Set();
-    for (const k of guiMem.store.map.keys()) {
-      if (k.startsWith("meta:count:p:")) pids.add(k.slice("meta:count:p:".length));
-    }
-    let stores = 0;
-    let renamed = 0;
-    let versioned = 0;
-    for (const pid of pids) {
-      try {
-        const inst = memFor("pid:" + pid);
-        const r = await inst.migrate();
-        if (r && r.ok && !r.skipped) {
-          stores++;
-          renamed += r.renamed || 0;
-          versioned += r.versioned || 0;
-        }
-      } catch {}
-    }
+    if (migrateChild || migrateState.running) return;
+    const workerFile = fileURLToPath(new URL("./migrate-worker.mjs", import.meta.url));
+    const testFail = argv.includes("--node-test-migrate-fail");
+    const testHoldMs = Math.max(0, Number(ngArgvVal("node-test-migrate-hold-ms")) || 0);
+    let args;
+    if (testFail) args = ["-e", "process.stderr.write('test-migrate-fail');process.exit(3)"];
+    else if (testHoldMs > 0) args = ["-e", "setTimeout(()=>{process.stdout.write(JSON.stringify({ok:true,skipped:true,testHoldMs:" + testHoldMs + "})+" + JSON.stringify("\n") + ");process.exit(0);}," + testHoldMs + ")"];
+    else args = [workerFile, "--data-dir", resolveDataDir(dataDir), "--project", projectDir];
+    let child;
     try {
-      const g = await guiMem.migrate();
-      if (g && g.ok && !g.skipped) {
-        stores++;
-        renamed += g.renamed || 0;
-        versioned += g.versioned || 0;
+      child = spawn(process.execPath, args, { detached: false, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+    } catch (err) {
+      migrateState = { ...migrateState, pid: 0, startedAt: Date.now(), running: false, lastExitCode: -1, lastError: String((err && err.message) || err), lastExitAt: Date.now() };
+      ngAudit("node.migrate.worker-failed", "spawn", "error=" + String((err && err.message) || err).slice(0, 200));
+      logSingletonNote("自动迁移子进程失败: " + String(err && err.message ? err.message : err));
+      return;
+    }
+    migrateChild = child;
+    migrateState = { pid: Number(child.pid) || 0, startedAt: Date.now(), running: true, lastExitCode: null, lastError: "", lastExitAt: migrateState.lastExitAt || 0, lastSummary: migrateState.lastSummary || null, killedByDrain: false };
+    ngAudit("node.migrate.worker-start", "start", "pid=" + migrateState.pid + " testFail=" + testFail + " testHoldMs=" + testHoldMs + " windowsHide=true");
+    let out = "";
+    try { if (child.stdout) child.stdout.on("data", (d) => { if (out.length < 4096) out += String(d); }); } catch {}
+    child.on("error", (err) => {
+      if (migrateChild === child) migrateChild = null;
+      migrateState.running = false;
+      migrateState.lastError = String((err && err.message) || err);
+      migrateState.lastExitAt = Date.now();
+      ngAudit("node.migrate.worker-failed", "error", "pid=" + (child.pid || 0) + " error=" + String((err && err.message) || err).slice(0, 200));
+      logSingletonNote("自动迁移子进程失败: " + String(err && err.message ? err.message : err));
+    });
+    child.on("exit", (code, signal) => {
+      if (migrateChild === child) migrateChild = null;
+      migrateState.running = false;
+      migrateState.lastExitCode = code === null ? -1 : Number(code);
+      migrateState.lastExitAt = Date.now();
+      let summary = null;
+      try { const line = out.trim().split(/\r?\n/).filter(Boolean).pop() || ""; if (line) summary = JSON.parse(line); } catch {}
+      migrateState.lastSummary = summary;
+      if (code === 0) {
+        migrateState.lastError = "";
+        ngAudit("node.migrate.worker-done", "done", "pid=" + (child.pid || 0) + " summary=" + JSON.stringify(summary || {}).slice(0, 300));
+      } else {
+        migrateState.lastError = "exit " + (code === null ? String(signal || "null") : String(code)) + (out.trim() ? " " + out.trim().slice(0, 120) : "");
+        ngAudit("node.migrate.worker-failed", "exit", "pid=" + (child.pid || 0) + " code=" + (code === null ? "null" : code) + " signal=" + (signal || "") + " detail=" + out.trim().slice(0, 160));
       }
-    } catch {}
-    if (stores) {
-      auditLog(dataDir, {
-        type: "project.migrate",
-        action: "auto",
-        agent: "gui",
-        count: renamed + versioned,
-        detail: "stores=" + stores + " projectName=" + renamed + " runtime=" + versioned,
-      });
-    }
-    if (renamed || versioned) {
-      logSingletonNote("自动迁移完成：stores=" + stores + " projectName=" + renamed + " runtime=" + versioned);
-    }
+    });
   } catch (err) {
+    migrateState.running = false;
+    migrateState.lastError = String((err && err.message) || err);
+    migrateState.lastExitAt = Date.now();
+    ngAudit("node.migrate.worker-failed", "spawn", "error=" + String((err && err.message) || err).slice(0, 200));
     logSingletonNote("自动迁移失败: " + String(err && err.message ? err.message : err));
   }
 }
@@ -3812,17 +4621,29 @@ function logSingletonNote(note) {
 function onListening() {
   const addr = server.address();
   if (addr && typeof addr === "object") port = addr.port;
-  writeGuiPid();
+  // P1-4：换代子进程若检测到旧后端仍存活（gui.pid.backendPid 为他人），不单方面写 gui.pid，等旧进程确认就绪后原子更新。
+  const takeover = backendOnly && backendTakeoverFromLiveOld();
+  if (!backendOnly) writeGuiPid();
+  else if (!takeover) updateGuiBackendPid(process.pid);
+  if (takeover) {
+    const thd = Number(ngArgvVal("node-test-health-delay-ms")) || 0;
+    if (thd > 0) testHealthDelayUntil = Date.now() + thd;
+  }
+  startNodeGovernance();
   process.stdout.write(
     "agent-memory MCP (HTTP) listening on http://" + host + ":" + port + "/mcp\n" +
       "health: http://" + host + ":" + port + "/health\n" +
       "project: " + projectDir + "\n" +
       "auth: " + (requireToken ? "bearer required (" + (tokenFile || "in-memory") + ")" : "off (loopback + origin checks only)") + "\n",
   );
-  // 1.4.7：监听成功后再延迟迁移，避免大量旧项目阻塞事件循环导致 /health 超时。
-  setTimeout(() => {
+  // R2 启动对账：desired/证据/健康身份/写闸门；每步写 logs/mcp-ops.jsonl（不阻塞监听，空数据目录无副作用）；--bench-sandbox 只读模式跳过。
+  if (!benchSandbox) setTimeout(() => {
+    reconcilePlugins(resolveDataDir(dataDir), { home: homedir() }).catch(() => {});
+  }, 250);
+  // 1.4.7：监听成功后再延迟迁移，避免大量旧项目阻塞事件循环导致 /health 超时；--bench-sandbox 只读模式跳过。
+  if (!benchSandbox) setTimeout(() => {
     migrateAllStores().catch(() => {});
-  }, 30000);
+  }, Math.max(50, Number(ngArgvVal("node-test-migrate-delay-ms")) || 30000));
 }
 
 /** 版本不一致且能按 pidfile 确认旧进程：终止旧 GUI，返回 true。 */
@@ -3847,7 +4668,32 @@ async function takeoverOldGui(info) {
   return false;
 }
 
+let backendListenStart = 0;
+let backendListenBackoff = 100;
+let backendRetryTimer = null;
+function retryBackendListen() {
+  if (backendRetryTimer) return;
+  if (!backendListenStart) backendListenStart = Date.now();
+  if (Date.now() - backendListenStart > 15000) {
+    process.stderr.write("GUI 后端启动失败：端口 " + port + " 重试 15s 仍被占用\n");
+    process.exit(1);
+  }
+  const wait = backendListenBackoff;
+  backendListenBackoff = Math.min(1000, backendListenBackoff * 2);
+  backendRetryTimer = setTimeout(() => {
+    backendRetryTimer = null;
+    try { server.listen(port, host, onListening); } catch { retryBackendListen(); }
+  }, wait);
+  if (backendRetryTimer.unref) backendRetryTimer.unref();
+}
+
 async function startServer() {
+  if (backendOnly) {
+    backendListenStart = Date.now();
+    backendListenBackoff = 100;
+    server.listen(port, host, onListening);
+    return;
+  }
   const info = await probeExistingGui();
   if (info.found && !(await takeoverOldGui(info))) {
     const note = existingGuiNote(info);
@@ -3860,6 +4706,7 @@ async function startServer() {
 
 server.on("error", (err) => {
   if (err && err.code === "EADDRINUSE") {
+    if (backendOnly) { retryBackendListen(); return; }
     probeExistingGui().then(async (info) => {
       if (info.found) {
         if (await takeoverOldGui(info)) {
@@ -3883,10 +4730,12 @@ server.on("error", (err) => {
 startServer();
 
 process.on("SIGINT", () => {
-  dispatcher.syncAll();
+  stopNodeGovernance();
+  if (!benchSandbox) dispatcher.syncAll();
   server.close(() => process.exit(0));
 });
 process.on("SIGTERM", () => {
-  dispatcher.syncAll();
+  stopNodeGovernance();
+  if (!benchSandbox) dispatcher.syncAll();
   server.close(() => process.exit(0));
 });

@@ -119,6 +119,11 @@ export const DEFAULTS = {
   backupPartialDays: 30,
   backupGlobalDays: 30,
   guiPort: 8784,
+  // 1.5.13 R2 Node 根因治理：后端内存预算（MB）、GUI openMemory 缓存上限与重启模式（默认 warn-only，仅告警不自动重启）。
+  nodeMemorySoftMB: 512,
+  nodeMemoryHardMB: 1024,
+  nodeMemCacheMax: 4,
+  nodeMemoryRestartMode: "warn-only",
 };
 
 export const OPTION_KEYS = [
@@ -159,6 +164,10 @@ export const OPTION_KEYS = [
   "backupPartialDays",
   "backupGlobalDays",
   "guiPort",
+  "nodeMemorySoftMB",
+  "nodeMemoryHardMB",
+  "nodeMemCacheMax",
+  "nodeMemoryRestartMode",
 ];
 
 /** 合并默认值 + 全局覆盖 + agent 覆盖（读快照与读快写 opts 缓存共用）。 */
@@ -179,6 +188,10 @@ function normalizeOptions(raw, agent) {
   };
   const w =
     typeof merged.globalWeight === "number" ? merged.globalWeight : DEFAULTS.globalWeight;
+  const nSoft = num(merged.nodeMemorySoftMB, DEFAULTS.nodeMemorySoftMB, 128, 8192);
+  let nHard = num(merged.nodeMemoryHardMB, DEFAULTS.nodeMemoryHardMB, 128, 8192);
+  if (nHard <= nSoft) nHard = Math.min(8192, nSoft + 1);
+  if (nHard <= nSoft) { nSoft = 8191; nHard = 8192; }
   return {
     isolate: merged.isolate !== false,
     hotWindow: num(merged.hotWindow, DEFAULTS.hotWindow, 500, 10000),
@@ -219,6 +232,10 @@ function normalizeOptions(raw, agent) {
     backupPartialDays: num(merged.backupPartialDays, DEFAULTS.backupPartialDays, 1, 365),
     backupGlobalDays: num(merged.backupGlobalDays, DEFAULTS.backupGlobalDays, 1, 365),
     guiPort: num(merged.guiPort, DEFAULTS.guiPort, 1024, 65535),
+    nodeMemorySoftMB: nSoft,
+    nodeMemoryHardMB: nHard,
+    nodeMemCacheMax: num(merged.nodeMemCacheMax, DEFAULTS.nodeMemCacheMax, 1, 8),
+    nodeMemoryRestartMode: merged.nodeMemoryRestartMode === "restart" ? "restart" : "warn-only",
   };
 }
 

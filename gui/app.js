@@ -2938,8 +2938,9 @@ async function renderMcpHome(body) {
   const HOSTS = ["opencode", "codex", "workbuddy", "pi", "loomy", "hermes"];
   state.mcpFilters = state.mcpFilters || { q: "", status: "all", running: "all", transport: "all" };
   let inFlight = false;
+  let pendingPaint = false;
   const paint = async (refreshFirst) => {
-    if (inFlight) return;
+    if (inFlight) { if (refreshFirst === false) pendingPaint = true; return; }
     inFlight = true;
     try {
       if (refreshFirst) {
@@ -2947,6 +2948,21 @@ async function renderMcpHome(body) {
       }
       const qs = new URLSearchParams(state.mcpFilters).toString();
       const r = await api("/api/mcp-plugins" + (qs ? "?" + qs : ""));
+      let caps = null;
+      try { caps = await api("/api/mcp-plugins/capabilities"); } catch (e) { caps = null; }
+      state.mcpCaps = caps || null;
+      let rt = null;
+      try { rt = await api("/api/runtime"); } catch (e) { rt = null; }
+      const ng = rt && rt.nodeGuard ? rt.nodeGuard : null;
+      const ngBanner = ng && ng.memoryState === "restart-blocked"
+        ? `<div class="mcp-line" style="background:#fee2e2;color:#991b1b;border:1px solid #fecaca;border-radius:6px;padding:6px 8px;margin-bottom:6px"><b>Node 后端内存重启风暴保护（restart-blocked）</b>：当前只读降级，写请求返回 503；请调整配置项 <code>nodeMemorySoftMB</code>/<code>nodeMemoryHardMB</code> 后重启后端。</div>`
+        : (ng && ng.memoryState === "hard-warn"
+          ? `<div class="mcp-line" style="background:#fef3c7;color:#92400e;border:1px solid #fde68a;border-radius:6px;padding:6px 8px;margin-bottom:6px"><b>Node 后端内存超硬线（warn-only 仅告警模式）</b>：未自动重启；请调整配置项 <code>nodeMemorySoftMB</code>/<code>nodeMemoryHardMB</code>，核实稳态低于软线后再切换 <code>nodeMemoryRestartMode</code>。</div>`
+          : "");
+      const capsBad = !caps || caps.standard !== "alm-mcp-v1" || !(caps.features && caps.features.pauseResume === true);
+      const capsLine = caps
+        ? `<span class="pill ${capsBad ? "warn" : "muted"}" style="font-size:11px" title="标准握手（缺特性/失败时降级禁用暂停恢复）">${esc(caps.standard || "unknown")} v${esc(caps.standardVersion || "?")} · 产品 v${esc(caps.productVersion || "")}${capsBad ? " · 降级" : ""}</span>`
+        : `<span class="pill warn" style="font-size:11px" title="capabilities 请求失败，暂停/恢复按降级禁用">标准握手失败（降级）</span>`;
       let insp = null;
       try { insp = await api("/api/mcp-plugins/inspect", { method: "POST", body: JSON.stringify({}) }); } catch (e) { insp = { ok: false, found: false, code: "inspect-failed", error: String(e.message || e), target: "mcp-plugins/plugin-glm" }; }
       const items = r.items || [];
@@ -2954,7 +2970,7 @@ async function renderMcpHome(body) {
       const extSeen = !!(ext && (ext.detected || ext.portBusy));
       const unmanagedExt = !!(extSeen && (items.length === 0 || ext.matchingReserved === false));
       const extPill = unmanagedExt ? `<span class="pill warn" style="font-size:11px;vertical-align:middle" title="检测到未纳管的外部实例/端口监听；ALM 不会自动结束外部进程">${ext.detected ? "发现未纳管 plugin-glm" + (ext.pid ? " · pid " + esc(String(ext.pid)) : "") + (ext.version ? " · v" + esc(String(ext.version)) : "") : "端口监听（健康探测超时，未确认身份）"}</span>` : "";
-      body.innerHTML = `<div class="mcp-home-hd"><div>${extPill ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:2px">${extPill}</div>` : ""}<p class="alm-hint" style="margin:0">安装 MCP 服务，为 AI 扩展更多工具能力</p></div><div class="alm-actions"><button class="btn" id="mcpInspectBtn">检查预留目录</button><button class="btn" id="mcpGithubBtn">获取 GitHub 最新版</button><button class="btn primary" id="mcpConnectorBtn">MCP 连接器管理</button></div></div>
+      body.innerHTML = `${ngBanner}<div class="mcp-home-hd"><div>${extPill ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:2px">${extPill}</div>` : ""}<p class="alm-hint" style="margin:0;display:flex;align-items:center;gap:6px;flex-wrap:wrap">安装 MCP 服务，为 AI 扩展更多工具能力 ${capsLine}</p></div><div class="alm-actions"><button class="btn" id="mcpInspectBtn">检查预留目录</button><button class="btn" id="mcpGithubBtn">获取 GitHub 最新版</button><button class="btn primary" id="mcpConnectorBtn">MCP 连接器管理</button></div></div>
         <div class="alm-toolbar" style="margin-top:14px">
           <input id="mcpQ" placeholder="搜索 id / 名称 / 描述 / 版本 / 地址" value="${esc(state.mcpFilters.q)}" style="width:260px">
           <select id="mcpStatus"><option value="all">全部启用态</option><option value="on">已开启</option><option value="off">已关闭</option></select>
@@ -2969,7 +2985,7 @@ async function renderMcpHome(body) {
       $("#mcpStatus").value = state.mcpFilters.status;
       $("#mcpRunning").value = state.mcpFilters.running;
       $("#mcpTransport").value = state.mcpFilters.transport;
-      $("#mcpCards").innerHTML = items.map((p) => mcpCardHtml(p)).join("");
+      $("#mcpCards").innerHTML = items.map((p) => mcpCardHtml(p, caps)).join("");
       if (items.length === 0 && r.total === 0) $("#mcpCards").innerHTML = `<div class="alm-item" style="text-align:center;padding:20px;color:#6e6e73">已登记 0 个 MCP 服务${unmanagedExt ? "；检测到未纳管 plugin-glm 实例，见上方提示" : ""}</div>`;
       if (r.total !== 0 && items.length === 0) $("#mcpCards").innerHTML = '<div class="alm-item" style="text-align:center;padding:28px">没有匹配的 MCP 服务<button class="btn" id="mcpReset2" style="margin-left:10px">重置查询</button></div>';
       const reset2 = $("#mcpReset2");
@@ -2987,7 +3003,7 @@ async function renderMcpHome(body) {
       $("#mcpReset").onclick = () => { state.mcpFilters = { q: "", status: "all", running: "all", transport: "all" }; paint(false); };
       bindPreseedActions(body, insp, () => paint(false));
       bindMcpCardActions(body, items, HOSTS, () => paint(false));
-    } finally { inFlight = false; }
+    } finally { inFlight = false; if (pendingPaint) { pendingPaint = false; paint(false).catch(() => {}); } }
   };
   await paint(true);
   if (state.mcpHomeTimer) clearInterval(state.mcpHomeTimer);
@@ -2999,15 +3015,42 @@ async function renderMcpHome(body) {
   }, 10000);
 }
 
-function mcpCardHtml(p) {
+function mcpCardHtml(p, caps) {
   const enabledAgents = Object.entries(p.agents || {}).filter(([, v]) => v && v.enabled).map(([k]) => k);
   const icon = String(p.displayName || p.id || "M").slice(0, 1).toUpperCase();
   const st = p.state || "stopped";
   const h = p.health || {};
   const hs = h.state || p.lastHealth || "unknown";
-  const pillCls = (st === "running" && hs === "healthy") ? "ok" : (st === "external-unmanaged" || st === "pending" || hs === "degraded") ? "warn" : (st === "error" || st === "tampered" || hs === "unhealthy" || hs === "tampered") ? "bad" : "muted";
+  const pillCls = (st === "running" && (hs === "healthy" || hs === "running")) ? "ok" : (st === "paused") ? "ok" : (st === "external-unmanaged" || st === "pending" || hs === "degraded") ? "warn" : (st === "error" || st === "tampered" || hs === "unhealthy" || hs === "tampered") ? "bad" : "muted";
   const svc = p.serviceEnabled !== undefined ? p.serviceEnabled === true : p.autostart === true;
-  const paused = p.pausedByUser === true;
+  const paused = p.pausedByUser === true || p.desired === "paused";
+  const runningNow = p.running === true || st === "running";
+  const gateReason = p.integrationSuspended === true ? "集成已暂停（integrationSuspended）"
+    : (p.legacyUnverified === true ? "遗留插件未验证（legacy_unverified）"
+    : (p.needsRevalidate === true ? "需要重新校验（needs-revalidate）" : ""));
+  const gateBlocked = !!gateReason;
+  const guarded = p.guard && typeof p.guard === "object" ? p.guard : {};
+  const failed = !paused && !gateBlocked && (st === "error" || st === "tampered" || p.lastHealth === "error" || guarded.state === "failed");
+  const capsPauseOk = !caps || (caps.features && caps.features.pauseResume === true);
+  const admState = String(p.admissionState || "");
+  const legacyNotice = (p.legacyDegraded === true || admState === "legacy_degraded")
+    ? `<div class="mcp-line" style="color:#b45309;font-size:11px;line-height:1.5"><b>legacy_degraded（carryOverOnly）：</b>只保证不再派发新任务，在途任务可能丢失；补齐 v1.4 声明并重新准入前禁止扩权/升级。</div>` : "";
+  const susBanner = p.integrationSuspended === true
+    ? `<div class="mcp-line" style="background:#fee2e2;color:#991b1b;border:1px solid #fecaca;border-radius:6px;padding:4px 8px;font-size:11px;line-height:1.5"><b>集成已暂停（integrationSuspended）</b>：疑似端口冒充/完整性失配/身份不符；不自动停杀，仅恢复类与显式复检可用。</div>` : "";
+  const transition = ["pausing", "resuming", "stopping", "starting"].includes(String(st)) || p.pendingOp === true;
+  const lockAttr = transition ? ` disabled title="过渡处理中，请稍候"` : "";
+  const gateAttr = gateBlocked ? ` disabled title="${esc(gateReason)}"` : lockAttr;
+  const lifecycleRaw = paused
+    ? `<button class="btn primary" data-mcp-act="resume" data-id="${esc(p.id)}"${gateAttr}>恢复</button>`
+    : gateBlocked
+      ? `<button class="btn" disabled title="${esc(gateReason)}">启动</button>`
+      : failed
+        ? `<button class="btn primary" data-mcp-act="start" data-id="${esc(p.id)}"${gateAttr}>重试</button><button class="btn" data-mcp-act="error" data-id="${esc(p.id)}">查看错误</button>`
+        : (runningNow ? `<button class="btn" data-mcp-act="pause" data-id="${esc(p.id)}"${gateAttr}>暂停</button>` : `<button class="btn primary" data-mcp-act="start" data-id="${esc(p.id)}"${gateAttr}>启动</button>`);
+  const lifecycleBtn = capsPauseOk ? lifecycleRaw : `<button class="btn" disabled title="标准握手未返回 pauseResume 特性，暂停/恢复按降级禁用">暂停/恢复不可用（降级）</button>`;
+  const gateBanner = gateBlocked
+    ? `<div class="mcp-line" style="color:#b91c1c;font-size:11px;line-height:1.5"><b>准入异常：</b>${esc(gateReason)} · 已禁用启动/暂停/恢复${p.needsRevalidate === true ? ` <button class="btn" data-mcp-act="revalidate" data-id="${esc(p.id)}">重新校验</button>` : ""}</div>`
+    : (transition ? `<div class="mcp-line" style="color:#c2410c;font-size:11px"><b>过渡处理中：</b>操作按钮已暂时禁用</div>` : "");
   const sched = h.scheduler ? `scheduler=${h.scheduler.running ? "running" : "stopped"} 心跳=${esc(String(h.scheduler.heartbeatAt || "").replace("T", " ").slice(0, 19) || "-")} queue=${esc(String(h.scheduler.queueDepth ?? 0))} active=${esc(String(h.scheduler.activeTasks ?? 0))}` : "scheduler=-";
   const guard = p.guard || {};
   const rb = p.rollback;
@@ -3015,10 +3058,14 @@ function mcpCardHtml(p) {
   return `<div class="mcp-card" data-id="${esc(p.id)}">
     <div class="mcp-card-hd"><div class="mcp-ico">${esc(icon)}</div><div class="mcp-name"><b title="${esc(p.displayName || p.id)}">${esc(p.displayName || p.id)}</b><span class="mono" title="${esc(p.id + " · v" + (p.version || ""))}">${esc(p.id)} · v${esc(p.version || "")}</span></div><span class="pill ${pillCls}"${pillCls === "bad" ? ' style="background:#fee2e2;color:#b91c1c"' : pillCls === "warn" ? ' style="background:#fff7ed;color:#c2410c"' : ""} title="${esc(p.pill || "")}">${esc(st === "external-unmanaged" ? "手动运行（不受保护）" : (p.pill || ""))}</span></div>
     <div class="mcp-line" title="${esc((p.transport || "") + " " + (p.url || "stdio"))}">${esc(p.transport || "stdio")}${p.url ? " · " + esc(p.url) : ""}</div>
+    ${susBanner}
+    ${gateBanner}
+    ${legacyNotice}
+    <div class="mcp-line" style="font-size:11px">准入：<b>${esc(admState || "unknown")}</b> · 暂停模式 ${esc(p.pauseMode || "-")}/${esc(p.pauseLevel || "-")} · carryOverOnly=${p.carryOverOnly === true ? "true" : "false"}${p.needsRevalidate === true ? " · needs-revalidate" : ""}</div>
     <div class="mcp-line" title="${esc(enabledAgents.join(", ") || "未启用宿主")}">宿主 ${enabledAgents.length}${enabledAgents.length ? "：" + esc(enabledAgents.join(", ")) : ""}${p.skill ? " · skill " + esc(p.skill.status || "") + (p.skill.pendingUpdate ? "（待更新）" : "") + (p.skill.conflict ? "（冲突）" : "") : ""}</div>
     <div class="mcp-line" style="font-size:11px;line-height:1.5">健康：<b>${esc(hs)}</b> · ready=${h.ready ? "true" : "false"} · pid=${esc(String(h.pid || 0))} · ${sched}${h.lastError ? ' · <span style="color:#b91c1c">' + esc(h.lastError) + '</span>' : ""}${h.checkedAt ? " · 检查于 " + esc(String(h.checkedAt).replace("T", " ").slice(0, 19)) : ""}</div>
     <div class="mcp-line" style="font-size:11px">guard=${esc(guard.state || "-")}${guard.attempts ? " attempts=" + esc(String(guard.attempts)) : ""}${guard.lastError ? " · " + esc(guard.lastError) : ""} · ${esc(rbText)}</div>
-    <div class="mcp-card-ft"><label title="托管运行（保护）：开启后 ALM 启动并 Guardian 守护；关闭会停止 ALM 托管实例且拒绝 ALM 启动；手动脚本仍可运行但不受保护"><input type="checkbox" class="mcpToggle" data-id="${esc(p.id)}" ${svc ? "checked" : ""}> 托管运行（保护）${paused ? " · 已暂停" : ""}</label><div class="mcp-acts"><button class="btn" data-mcp-act="probe" data-id="${esc(p.id)}">刷新健康</button><button class="btn" data-mcp-act="start" data-id="${esc(p.id)}">启动</button><button class="btn" data-mcp-act="stop" data-id="${esc(p.id)}">暂停</button><button class="btn" data-mcp-act="rollback" data-id="${esc(p.id)}" ${rb ? "" : 'disabled title="没有可回滚的上一版本"'}>回滚</button><button class="btn" data-mcp-act="edit" data-id="${esc(p.id)}">编辑</button><button class="btn danger" data-mcp-act="del" data-id="${esc(p.id)}">删除</button></div></div>
+    <div class="mcp-card-ft"><label title="托管运行（保护）：开启后 ALM 启动并 Guardian 守护；关闭会停止 ALM 托管实例且拒绝 ALM 启动；手动脚本仍可运行但不受保护"><input type="checkbox" class="mcpToggle" data-id="${esc(p.id)}" ${svc ? "checked" : ""}> 托管运行（保护）${paused ? " · 已暂停" : ""}</label><div class="mcp-acts"><button class="btn" data-mcp-act="detail" data-id="${esc(p.id)}">详情</button><button class="btn" data-mcp-act="probe" data-id="${esc(p.id)}">刷新健康</button>${lifecycleBtn}<button class="btn" data-mcp-act="rollback" data-id="${esc(p.id)}" ${rb ? "" : 'disabled title="没有可回滚的上一版本"'}>回滚</button><button class="btn" data-mcp-act="edit" data-id="${esc(p.id)}">编辑</button><button class="btn danger" data-mcp-act="del" data-id="${esc(p.id)}">删除</button></div></div>
   </div>`;
 }
 
@@ -3043,15 +3090,84 @@ function bindMcpCardActions(body, items, HOSTS, repaint) {
     if (!p) return;
     const act = btn.dataset.mcpAct;
     try {
+    if (act === "detail") {
+      const jget = async (u) => { try { return await api(u); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } };
+      const [admR, tkR, tlR, logR] = await Promise.all([
+        jget("/api/mcp-plugins/" + encodeURIComponent(p.id) + "/admission"),
+        jget("/api/mcp-plugins/" + encodeURIComponent(p.id) + "/tickets"),
+        jget("/api/mcp-plugins/" + encodeURIComponent(p.id) + "/tools"),
+        jget("/api/mcp-plugins/log?lines=120"),
+      ]);
+      const adm = admR && admR.ok ? admR : { ok: false, error: admR && admR.error || "admission unavailable" };
+      const overview = `标准：${esc((state.mcpCaps && state.mcpCaps.standard) || "-")} v${esc((state.mcpCaps && state.mcpCaps.standardVersion) || "-")} · 产品 v${esc((state.mcpCaps && state.mcpCaps.productVersion) || "-")}\n插件：${esc(p.id)} v${esc(p.version || "")} · ${esc(p.pauseMode || "-")}/${esc(p.pauseLevel || "-")}\n准入状态：${esc(adm.state || adm.admission && adm.admission.state || "unknown")} · profile=${esc(adm.profile || "-")} · tier=${esc(adm.tier || "-")}\nlegacy_degraded=${adm.legacyDegraded === true ? "true" : "false"} · carryOverOnly=${adm.carryOverOnly === true ? "true" : "false"} · needsRevalidate=${adm.needsRevalidate === true ? "true" : "false"}\n票据：${esc(adm.latestTicket && adm.latestTicket.ticketId ? adm.latestTicket.ticketId : "无")} · expiresAt=${esc(String(adm.latestTicket && adm.latestTicket.expiresAt || "0"))}\n注意：legacy_degraded 只保证不再派发新任务，在途任务可能丢失；integrationSuspended 时按钮禁用，仅恢复类操作可用。`;
+      const tabs = [
+        { id: "overview", label: "概览", html: `<pre class="alm-log" style="white-space:pre-wrap;word-break:break-word">${esc(overview)}</pre>` },
+        { id: "health", label: "健康", html: `<pre class="alm-log" style="white-space:pre-wrap;word-break:break-word">${esc(JSON.stringify({ state: p.state, desired: p.desired, health: p.health, lastHealth: p.lastHealth, lastError: p.lastError, guard: p.guard, rollback: p.rollback }, null, 2))}</pre>` },
+        { id: "tools", label: "工具", html: `<pre class="alm-log" style="white-space:pre-wrap;word-break:break-word">${esc(JSON.stringify(tlR, null, 2))}</pre>` },
+        { id: "admission", label: "准入记录", html: `<pre class="alm-log" style="white-space:pre-wrap;word-break:break-word">${esc(JSON.stringify({ admission: adm, tickets: (tkR && tkR.tickets) || [], ok: tkR && tkR.ok }, null, 2))}</pre>` },
+        { id: "log", label: "日志", html: `<pre class="alm-log" style="white-space:pre-wrap;word-break:break-word">${esc(((logR && logR.lines) || []).join("\n") || (logR && logR.error) || "（无日志）")}</pre>` },
+      ];
+      modal("MCP 服务详情：" + esc(p.id), `<div class="alm-actions" id="mcpDetailTabs">${tabs.map((t, i) => `<button class="btn${i === 0 ? " primary" : ""}" data-mcp-tab="${t.id}">${esc(t.label)}</button>`).join("")}</div><div id="mcpDetailBody" style="margin-top:10px">${tabs[0].html}</div>`, { wide: true });
+      document.querySelectorAll("#mcpDetailTabs [data-mcp-tab]").forEach((tb) => (tb.onclick = () => {
+        const t = tabs.find((x) => x.id === tb.dataset.mcpTab);
+        if (!t) return;
+        document.querySelectorAll("#mcpDetailTabs [data-mcp-tab]").forEach((x) => x.classList.remove("primary"));
+        tb.classList.add("primary");
+        const box = $("#mcpDetailBody");
+        if (box) box.innerHTML = t.html;
+      }));
+      return;
+    }
+    if (act === "error") {
+      modal("错误信息：" + esc(p.id), '<pre class="alm-log" style="white-space:pre-wrap;word-break:break-word">' + esc(JSON.stringify({ state: p.state, lastHealth: p.lastHealth, lastError: p.lastError, guard: p.guard, health: { state: p.health && p.health.state, lastError: p.health && p.health.lastError } }, null, 2)) + '</pre>', { wide: true });
+      return;
+    }
+    if (act === "revalidate") {
+      const ok = await warnConfirm("重新校验准入票据", "将核对文件哈希并重签 HMAC 准入票据（不改插件源码、不触碰外部进程）。继续？", "重新校验");
+      if (!ok) return;
+      try {
+        const r = await api("/api/mcp-plugins/revalidate", { method: "POST", body: JSON.stringify({ id: p.id, confirm: true }) });
+        toast(r && r.ok ? "已重新校验并重签准入票据" : ("重新校验失败：" + ((r && r.error) || "失败")), !(r && r.ok));
+      } catch (e) { toast("重新校验失败：" + (e.message || e), true); }
+      repaint();
+      return;
+    }
     if (act === "probe") {
       const r = await api("/api/mcp-plugins/probe", { method: "POST", body: JSON.stringify({ id: p.id, deep: false }) });
       modal("健康探测：" + esc(p.id), '<pre class="alm-log" style="white-space:pre-wrap;word-break:break-word">' + esc(JSON.stringify({ state: r.state, ok: r.ok, checks: r.checks, health: r.health }, null, 2)) + '</pre>', { wide: true });
       return;
     }
-    if (act === "start" || act === "stop") {
-      if (act === "stop" && !(await warnConfirm("暂停托管运行", "停止后进入用户暂停（pausedByUser）状态，Guardian 不再自动拉起；启动可恢复托管保护。继续？", "暂停"))) return;
-      const r = await api("/api/mcp-plugins/" + act, { method: "POST", body: JSON.stringify({ id: p.id, confirm: true }) });
-      toast(act + "：" + (r.ok ? "OK" : (r.error || "失败")), !r.ok);
+    if (act === "start" || act === "stop" || act === "pause" || act === "resume") {
+      const endpoint = (act === "stop" || act === "pause") ? "pause" : (act === "start" ? "start" : "resume");
+      const busyText = (act === "stop" || act === "pause") ? "暂停中…" : (act === "resume" ? "恢复中…" : "启动中…");
+      const tip = (act === "stop" || act === "pause") ? "正在暂停…" : (act === "resume" ? "正在恢复…" : "正在启动…");
+      const doneText = (act === "stop" || act === "pause") ? "已暂停" : (act === "resume" ? "已恢复" : "已启动");
+      const oldText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = busyText;
+      toast(tip);
+      try {
+        let r = await api("/api/mcp-plugins/" + endpoint, { method: "POST", body: JSON.stringify({ id: p.id, confirm: true }) });
+        if (r && r.operationId) {
+          toast("已受理，处理中…");
+          let final = null;
+          for (let i = 0; i < 120; i++) {
+            await new Promise((res) => setTimeout(res, 250));
+            try {
+              const st = await api("/api/mcp-plugins/op/" + encodeURIComponent(r.operationId));
+              if (st.status === "done" || st.status === "failed") { final = st; break; }
+            } catch {}
+          }
+          if (!final) { toast("状态未知，请刷新", true); return; }
+          r = Object.assign({}, final.result || {}, { ok: final.status === "done", error: final.error || (final.result && final.result.error) || "" });
+        }
+        toast(r.ok ? doneText : ("操作失败：" + (r.error || "失败")), !r.ok);
+        if (!r.ok) { btn.disabled = false; btn.textContent = oldText; }
+      } catch (e) {
+        toast((endpoint === "pause" ? "暂停失败：" : endpoint === "resume" ? "恢复失败：" : "启动失败：") + (e.message || e), true);
+        btn.disabled = false;
+        btn.textContent = oldText;
+      }
       repaint();
       return;
     }

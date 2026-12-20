@@ -68,7 +68,7 @@ const s1 = await seed.add({ text: "巡检种子一", title: "种子一", kind: "
 const s2 = await seed.add({ text: "巡检种子二", title: "种子二", kind: "note", scope: "project", priority: 4, deferEmbed: true });
 seed.flush();
 
-const port = 19600 + Math.floor(Math.random() * 300);
+const port = 13200 + Math.floor(Math.random() * 300);
 const child = spawn(process.execPath, [serverPath, "--port", String(port), "--data-dir", dataDir, "--project", projectDir, "--no-auth"], {
   stdio: "ignore",
   windowsHide: true,

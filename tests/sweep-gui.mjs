@@ -13,7 +13,7 @@ const proj = join(root, "proj");
 mkdirSync(data, { recursive: true });
 mkdirSync(proj, { recursive: true });
 const server = fileURLToPath(new URL("../engine/gui-server.mjs", import.meta.url));
-const port = 18000 + Math.floor(Math.random() * 1000);
+const port = 14800 + Math.floor(Math.random() * 1000);
 const child = spawn(process.execPath, [server, "--port", String(port), "--data-dir", data, "--project", proj], {
   stdio: ["ignore", "pipe", "pipe"],
   windowsHide: true,

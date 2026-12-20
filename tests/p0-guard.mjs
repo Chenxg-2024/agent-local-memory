@@ -120,7 +120,7 @@ try {
   const gP1Conflict = await gSeed.add({ text: "决策：禁止使用中文回复。", kind: "fact", priority: 1, scope: "project", deferEmbed: true });
   const gCand = await gSeed.add({ text: "候选确认 GUI 参数用例：上线前需核对回滚阈值。", kind: "fact", priority: 1, scope: "project", deferEmbed: true });
   gSeed.flush();
-  const port = 20200 + Math.floor(Math.random() * 400);
+  const port = 15800 + Math.floor(Math.random() * 400);
   const server = join(pkg, "engine", "gui-server.mjs");
   guiChild = spawn(process.execPath, [server, "--port", String(port), "--data-dir", gDir, "--project", gProj, "--no-auth"], { stdio: "ignore" });
   const base = "http://127.0.0.1:" + port;

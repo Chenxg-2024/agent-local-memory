@@ -82,7 +82,7 @@ function httpGet(port, path) {
 }
 
 async function guiHealth(rt, home, dataDir) {
-  const port = 19400 + Math.floor(Math.random() * 300);
+  const port = 11500 + Math.floor(Math.random() * 300);
   const child = spawn(process.execPath, [join(rt, "engine", "gui-server.mjs"), "--port", String(port), "--data-dir", dataDir, "--project", home], { stdio: "ignore" });
   try {
     for (let i = 0; i < 80; i++) {

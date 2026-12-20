@@ -52,6 +52,8 @@ To switch back to the bundled runtime: rerun the installer with `-UseBundledNode
 - After upgrade, `memory --version` reports `1.5.13`; `memory doctor --json` and `memory logs status --json` should pass.
 - 1.5.13 defaults remain conservative: `autoConclusion=off` (cross-agent conversation conclusion sharing is opt-in), global scope keeps P0 only, and non-P0 global writes still require `--allow-global-non-p0` / `allowGlobalNonP0=true`.
 - New CLI commands are listed by `memory help`; the memory GUI exposes the merged "Global list & P0 candidates" table (global records / pending candidates / quarantined candidates / pending conflicts).
+- `memory gui` starts the Rust gateway (`tools/alm-gateway/alm-gateway.exe`) with a persistent Node `--backend-only` backend. The public source repository does not include compiled `.exe` binaries; an installer package supplies them, or build them separately from `tools/alm-gateway/main.rs` and `tools/alm-gateway/lifecycle.rs`.
+- Node backend governance defaults: `nodeMemorySoftMB=512`, `nodeMemoryHardMB=1024` (range 128–8192, soft < hard), `nodeMemCacheMax=4` (1–8), `nodeMemoryRestartMode=warn-only` (audits `node.memory.hard` without auto-restart; choose `restart` explicitly after verifying memory stability). See `docs/CLI.md` for tuning; `/health` and `/api/runtime` expose `nodeGuard`.
 
 ## Linux / macOS
 
@@ -79,4 +81,4 @@ memory p0-candidates --json
 
 ## Manual/dev install
 
-The source tree does not include `node_modules/`, `models/`, or `runtime/`. For a source checkout, use Node.js >= 22.5.0 and `npm install --omit=optional` (or full `npm install` for vector recall).
+The source tree does not include `node_modules/`, `models/`, `runtime/`, or compiled Rust binaries (`tools/alm-gateway/*.exe`). For a source checkout, use Node.js >= 22.5.0 and `npm install --omit=optional` (or full `npm install` for vector recall); tests that require the compiled Rust gateway/lifecycle binaries print `SKIP` (exit code 77) when those binaries are absent.
