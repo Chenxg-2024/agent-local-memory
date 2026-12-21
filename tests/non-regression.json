@@ -15,6 +15,7 @@
     "reset-marker.mjs": "运维脚本：重置注入标记，手动执行",
     "bench-7nodes": "R2 7 关键节点基准与 SLO 实测脚本（手动慢基准，非每日回归）",
     "bench-load-worker": "R2 基准压测 worker 线程（由 bench-7nodes 启动）",
-    "node-lag-acceptance": "R2 Node 事件循环 lag 主验收脚本（可写一次性沙箱直连 Node 并发8快照+写负载：10s 预热+60s，约 80s 手动慢验收）"
+    "node-lag-acceptance": "R2 Node 事件循环 lag 主验收脚本（可写一次性沙箱直连 Node 并发8快照+写负载：10s 预热+60s，约 80s 手动慢验收）",
+    "plugin-glm-isolated-propagation.mjs": "R2 真实 plugin-glm 隔离实例暂停/恢复传播补测（临时数据目录/随机端口/临时 profile，autoStart=false 不触碰真实 9030 与真实数据；需本机已安装 plugin-glm，手动验收脚本）"
   }
 }

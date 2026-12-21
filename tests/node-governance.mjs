@@ -583,6 +583,160 @@ try {
     const iRecD = lines11d.findIndex((l) => l.includes("node.restart.recovered"));
     check("P2-4 方案甲：在途迁移超写/插件排水上限仍等待自然完成（done→migrate-waited→recovered，无 worker-killed/无 migrate op.aborted），随后换代成功", newPid > 0 && newPid !== oldPid && iDoneD >= 0 && iWaitD > iDoneD && iRecD > iWaitD && !audit11d.includes("node.migrate.worker-killed") && !audit11d.includes('"action":"migrate-worker"'), JSON.stringify({ newPid, iDoneD, iWaitD, iRecD, hasKilled: audit11d.includes("node.migrate.worker-killed"), hasAbortedMigrate: audit11d.includes('"action":"migrate-worker"') }));
   }
+  // ── 12) 新装首启自动闸门：首次启动观察窗通过→持久化 restart；失败/强制失败→保持 warn-only；已有标记不重跑 ──
+  const port12a = await freePort();
+  const d12a = join(base, "d12a"), p12a = join(base, "p12a");
+  mkdirSync(join(d12a, "logs"), { recursive: true }); mkdirSync(p12a, { recursive: true });
+  writeFileSync(join(d12a, "node-auto-gate-pending.json"), new Date().toISOString(), "utf8");
+  const b12a = await startBackend(["--node-auto-gate-force", "--node-auto-gate-start-ms", "1500", "--node-auto-gate-ms", "2000", "--event-loop-window-ms", "200", "--node-soft-mb", "4096", "--node-hard-mb", "8192"], { port: port12a, dataDir: d12a, proj: p12a });
+  check("自动闸门通过夹具启动（无显式 restart 配置）", b12a.ready === true, "port=" + port12a);
+  if (b12a.ready) {
+    let g12a = null;
+    const end12a = Date.now() + 8000;
+    while (Date.now() < end12a) {
+      const rt = await req(port12a, "/api/runtime");
+      const g = rt.json && rt.json.nodeGuard && rt.json.nodeGuard.autoGate;
+      if (g && g.state === "passed") { g12a = { rt, g }; break; }
+      await sleep(120);
+    }
+    const m12a = openMemory({ projectDir: p12a, dataDir: d12a, detectRoot: false });
+    const cfg12a = await m12a.config({});
+    const marker12a = existsSync(join(d12a, "node-auto-gate.json")) ? JSON.parse(readFileSync(join(d12a, "node-auto-gate.json"), "utf8")) : null;
+    const audit12a = existsSync(join(d12a, "logs", "audit.log")) ? readFileSync(join(d12a, "logs", "audit.log"), "utf8") : "";
+    check("自动闸门通过：写 restart、标记 passed、审计 gate-start/gate-passed、/api/runtime 暴露 autoGate", !!g12a && g12a.g.enabled === true && g12a.g.state === "passed" && g12a.rt.json.nodeGuard.restartMode === "restart" && cfg12a.stored && cfg12a.stored.nodeMemoryRestartMode === "restart" && marker12a && marker12a.state === "passed" && marker12a.mode === "restart" && audit12a.includes("node.restart.gate-start") && audit12a.includes("node.restart.gate-passed"), JSON.stringify({ g: g12a && g12a.g, stored: cfg12a.stored && cfg12a.stored.nodeMemoryRestartMode, marker: marker12a && marker12a.state }));
+    try { m12a.flush(); } catch {}
+    const b12a2 = await startBackend(["--node-auto-gate-force", "--node-auto-gate-start-ms", "1500", "--node-auto-gate-ms", "2000", "--node-soft-mb", "4096", "--node-hard-mb", "8192"], { port: await freePort(), dataDir: d12a, proj: p12a });
+    if (b12a2.ready) {
+      const rt12a2 = await req(b12a2.port, "/api/runtime");
+      const g2 = rt12a2.json && rt12a2.json.nodeGuard && rt12a2.json.nodeGuard.autoGate;
+      check("自动闸门已有标记不重跑（already-passed），显式 restart 保持生效", g2 && String(g2.state).startsWith("already-passed") && g2.enabled !== true && rt12a2.json.nodeGuard.restartMode === "restart", JSON.stringify(g2));
+    } else check("自动闸门二次启动夹具就绪", false);
+  }
+  const port12b = await freePort();
+  const d12b = join(base, "d12b"), p12b = join(base, "p12b");
+  mkdirSync(join(d12b, "logs"), { recursive: true }); mkdirSync(p12b, { recursive: true });
+  writeFileSync(join(d12b, "node-auto-gate-pending.json"), new Date().toISOString(), "utf8");
+  const b12b = await startBackend(["--node-auto-gate-fail", "--node-auto-gate-force", "--node-auto-gate-start-ms", "1500", "--node-auto-gate-ms", "2000", "--event-loop-window-ms", "200", "--node-soft-mb", "4096", "--node-hard-mb", "8192"], { port: port12b, dataDir: d12b, proj: p12b });
+  check("自动闸门失败夹具启动（强制失败）", b12b.ready === true, "port=" + port12b);
+  if (b12b.ready) {
+    let g12b = null;
+    const end12b = Date.now() + 8000;
+    while (Date.now() < end12b) {
+      const rt = await req(port12b, "/api/runtime");
+      const g = rt.json && rt.json.nodeGuard && rt.json.nodeGuard.autoGate;
+      if (g && g.state === "failed") { g12b = { rt, g }; break; }
+      await sleep(120);
+    }
+    const m12b = openMemory({ projectDir: p12b, dataDir: d12b, detectRoot: false });
+    const cfg12b = await m12b.config({});
+    const marker12b = existsSync(join(d12b, "node-auto-gate.json")) ? JSON.parse(readFileSync(join(d12b, "node-auto-gate.json"), "utf8")) : null;
+    const audit12b = existsSync(join(d12b, "logs", "audit.log")) ? readFileSync(join(d12b, "logs", "audit.log"), "utf8") : "";
+    check("自动闸门失败：保持 warn-only、不写 restart 配置、标记 failed+原因、审计 gate-failed", !!g12b && g12b.g.state === "failed" && String(g12b.g.reason || "").includes("forced-fail") && g12b.rt.json.nodeGuard.restartMode === "warn-only" && !(cfg12b.stored && cfg12b.stored.nodeMemoryRestartMode) && marker12b && marker12b.state === "failed" && marker12b.mode === "warn-only" && marker12b.attempts === 1 && audit12b.includes("node.restart.gate-failed"), JSON.stringify({ g: g12b && g12b.g, stored: cfg12b.stored, marker: marker12b }));
+    try { m12b.flush(); } catch {}
+  }
+  // 12c) 升级/既有安装豁免：没有 installer 新装标记（node-auto-gate-pending.json）时，即使无显式配置也不启用闸门
+  const port12c = await freePort();
+  const d12c = join(base, "d12c"), p12c = join(base, "p12c");
+  mkdirSync(join(d12c, "logs"), { recursive: true }); mkdirSync(p12c, { recursive: true });
+  writeFileSync(join(d12c, "opts.json"), JSON.stringify({ v: 1, set: { autoCaptureTtlDays: 30 }, ts: Date.now() }), "utf8");
+  const b12c = await startBackend(["--node-auto-gate-force", "--node-auto-gate-start-ms", "1500", "--node-auto-gate-ms", "2000", "--node-soft-mb", "4096", "--node-hard-mb", "8192"], { port: port12c, dataDir: d12c, proj: p12c });
+  check("升级/既有安装豁免夹具启动（无 pending 标记）", b12c.ready === true, "port=" + port12c);
+  if (b12c.ready) {
+    await sleep(1300);
+    const rt12c = await req(port12c, "/api/runtime");
+    const g12c = rt12c.json && rt12c.json.nodeGuard && rt12c.json.nodeGuard.autoGate;
+    const m12c = openMemory({ projectDir: p12c, dataDir: d12c, detectRoot: false });
+    const cfg12c = await m12c.config({});
+    check("升级/既有安装不触发闸门：state=existing-install-skip、无标记/无配置写入、保持 warn-only", g12c && g12c.enabled === false && g12c.state === "existing-install-skip" && rt12c.json.nodeGuard.restartMode === "warn-only" && !existsSync(join(d12c, "node-auto-gate.json")) && !(cfg12c.stored && cfg12c.stored.nodeMemoryRestartMode), JSON.stringify({ g: g12c, marker: existsSync(join(d12c, "node-auto-gate.json")), stored: cfg12c.stored }));
+    try { m12c.flush(); } catch {}
+  }
+  // 12d) 自然失败（RSS 超软线）→ 标记 failed attempts=1 → 同样数据目录再启动重试并通过（attempts=2）→ 持久化 restart
+  const port12d = await freePort();
+  const d12d = join(base, "d12d"), p12d = join(base, "p12d");
+  mkdirSync(join(d12d, "logs"), { recursive: true }); mkdirSync(p12d, { recursive: true });
+  writeFileSync(join(d12d, "node-auto-gate-pending.json"), new Date().toISOString(), "utf8");
+  const b12d = await startBackend(["--node-auto-gate-force", "--node-auto-gate-start-ms", "1500", "--node-auto-gate-ms", "2000", "--event-loop-window-ms", "200", "--node-soft-mb", "16", "--node-hard-mb", "32"], { port: port12d, dataDir: d12d, proj: p12d });
+  check("自动闸门自然失败夹具启动（低软线）", b12d.ready === true, "port=" + port12d);
+  if (b12d.ready) {
+    let g12d = null;
+    const end12d = Date.now() + 8000;
+    while (Date.now() < end12d) {
+      const rt = await req(port12d, "/api/runtime");
+      const g = rt.json && rt.json.nodeGuard && rt.json.nodeGuard.autoGate;
+      if (g && g.state === "failed") { g12d = { rt, g }; break; }
+      await sleep(120);
+    }
+    const mk12d = existsSync(join(d12d, "node-auto-gate.json")) ? JSON.parse(readFileSync(join(d12d, "node-auto-gate.json"), "utf8")) : null;
+    check("自然失败：reason 含 rss-over-soft、attempts=1、保持 warn-only、标记 failed", g12d && String(g12d.g.reason || "").includes("rss-over-soft") && g12d.g.attempts === 1 && g12d.rt.json.nodeGuard.restartMode === "warn-only" && mk12d && mk12d.state === "failed" && mk12d.attempts === 1 && mk12d.mode === "warn-only", JSON.stringify({ g: g12d && g12d.g, marker: mk12d }));
+    const port12d2 = await freePort();
+    const b12d2 = await startBackend(["--node-auto-gate-force", "--node-auto-gate-start-ms", "1500", "--node-auto-gate-ms", "2000", "--event-loop-window-ms", "200", "--node-soft-mb", "4096", "--node-hard-mb", "8192"], { port: port12d2, dataDir: d12d, proj: p12d });
+    if (b12d2.ready) {
+      let g12d2 = null;
+      const end12d2 = Date.now() + 8000;
+      while (Date.now() < end12d2) {
+        const rt = await req(port12d2, "/api/runtime");
+        const g = rt.json && rt.json.nodeGuard && rt.json.nodeGuard.autoGate;
+        if (g && g.state === "passed") { g12d2 = { rt, g }; break; }
+        await sleep(120);
+      }
+      const mk12d2 = existsSync(join(d12d, "node-auto-gate.json")) ? JSON.parse(readFileSync(join(d12d, "node-auto-gate.json"), "utf8")) : null;
+      check("失败后第二次启动有限重试通过：attempts=2、持久化 restart、标记 passed", !!g12d2 && g12d2.g.attempts === 2 && g12d2.rt.json.nodeGuard.restartMode === "restart" && mk12d2 && mk12d2.state === "passed" && mk12d2.attempts === 2, JSON.stringify({ g: g12d2 && g12d2.g, marker: mk12d2 }));
+    } else check("自动闸门重试夹具启动", false);
+  }
+  // 12e) marker=passed 但显式 restart 配置缺失（配置被清）：不沿用陈旧 passed，重新闸门
+  const port12e = await freePort();
+  const d12e = join(base, "d12e"), p12e = join(base, "p12e");
+  mkdirSync(join(d12e, "logs"), { recursive: true }); mkdirSync(p12e, { recursive: true });
+  writeFileSync(join(d12e, "node-auto-gate-pending.json"), new Date().toISOString(), "utf8");
+  writeFileSync(join(d12e, "node-auto-gate.json"), JSON.stringify({ state: "passed", attempts: 1, evaluatedAt: Date.now(), reason: "ok", mode: "restart" }), "utf8");
+  const b12e = await startBackend(["--node-auto-gate-force", "--node-auto-gate-start-ms", "1500", "--node-auto-gate-ms", "2000", "--event-loop-window-ms", "200", "--node-soft-mb", "4096", "--node-hard-mb", "8192"], { port: port12e, dataDir: d12e, proj: p12e });
+  check("marker 与配置不一致夹具启动", b12e.ready === true, "port=" + port12e);
+  if (b12e.ready) {
+    let g12e = null;
+    const end12e = Date.now() + 8000;
+    while (Date.now() < end12e) {
+      const rt = await req(port12e, "/api/runtime");
+      const g = rt.json && rt.json.nodeGuard && rt.json.nodeGuard.autoGate;
+      if (g && g.state === "passed") { g12e = { rt, g }; break; }
+      await sleep(120);
+    }
+    check("marker=passed 但配置缺失：重新运行闸门（attempts=2）并落回 restart", !!g12e && g12e.g.attempts === 2 && g12e.rt.json.nodeGuard.restartMode === "restart" && String(g12e.g.reason || "") === "ok", JSON.stringify(g12e && g12e.g));
+  }
+  // 12f) 显式 mode 优先：即使存在 pending 新装标记和显式配置，闸门不启用、不改配置、不写标记
+  const port12f = await freePort();
+  const d12f = join(base, "d12f"), p12f = join(base, "p12f");
+  mkdirSync(join(d12f, "logs"), { recursive: true }); mkdirSync(p12f, { recursive: true });
+  writeFileSync(join(d12f, "node-auto-gate-pending.json"), new Date().toISOString(), "utf8");
+  await presetOpts(d12f, p12f, { nodeMemoryRestartMode: "warn-only" });
+  const b12f = await startBackend(["--node-auto-gate-fail", "--node-auto-gate-force", "--node-auto-gate-start-ms", "1500", "--node-auto-gate-ms", "2000", "--node-soft-mb", "4096", "--node-hard-mb", "8192"], { port: port12f, dataDir: d12f, proj: p12f });
+  check("显式 mode 夹具启动", b12f.ready === true, "port=" + port12f);
+  if (b12f.ready) {
+    await sleep(700);
+    const rt12f = await req(port12f, "/api/runtime");
+    const g12f = rt12f.json && rt12f.json.nodeGuard && rt12f.json.nodeGuard.autoGate;
+    const m12f = openMemory({ projectDir: p12f, dataDir: d12f, detectRoot: false });
+    const cfg12f = await m12f.config({});
+    check("显式 mode 优先：state=explicit-mode、enabled=false、保持 warn-only、不写标记、不触发 gate 审计", g12f && g12f.state === "explicit-mode" && g12f.enabled === false && rt12f.json.nodeGuard.restartMode === "warn-only" && cfg12f.stored && cfg12f.stored.nodeMemoryRestartMode === "warn-only" && !existsSync(join(d12f, "node-auto-gate.json")) && !(existsSync(join(d12f, "logs", "audit.log")) && readFileSync(join(d12f, "logs", "audit.log"), "utf8").includes("node.restart.gate-")), JSON.stringify({ g: g12f, stored: cfg12f.stored, marker: existsSync(join(d12f, "node-auto-gate.json")) }));
+    try { m12f.flush(); } catch {}
+  }
+  // 12g) failed 标记达到 3 次上限：failed-terminal 终态，不再启动闸门（不新增 gate-start 审计，保持 warn-only）
+  const port12g = await freePort();
+  const d12g = join(base, "d12g"), p12g = join(base, "p12g");
+  mkdirSync(join(d12g, "logs"), { recursive: true }); mkdirSync(p12g, { recursive: true });
+  writeFileSync(join(d12g, "node-auto-gate-pending.json"), new Date().toISOString(), "utf8");
+  writeFileSync(join(d12g, "node-auto-gate.json"), JSON.stringify({ schema: 1, state: "failed", reason: "rss-over-soft", attempts: 3, maxAttempts: 3, mode: "warn-only" }), "utf8");
+  const b12g = await startBackend(["--node-auto-gate-force", "--node-auto-gate-start-ms", "1500", "--node-auto-gate-ms", "2000", "--node-soft-mb", "4096", "--node-hard-mb", "8192"], { port: port12g, dataDir: d12g, proj: p12g });
+  check("failed-terminal 夹具启动", b12g.ready === true, "port=" + port12g);
+  if (b12g.ready) {
+    await sleep(700);
+    const rt12g = await req(port12g, "/api/runtime");
+    const g12g = rt12g.json && rt12g.json.nodeGuard && rt12g.json.nodeGuard.autoGate;
+    const mk12g = existsSync(join(d12g, "node-auto-gate.json")) ? JSON.parse(readFileSync(join(d12g, "node-auto-gate.json"), "utf8")) : null;
+    check("failed 3 次后终态：state=failed-terminal、attempts=3、不再进入闸门、保持 warn-only、无 gate 审计", g12g && g12g.state === "failed-terminal" && g12g.enabled === false && g12g.attempts === 3 && rt12g.json.nodeGuard.restartMode === "warn-only" && mk12g && mk12g.state === "failed" && mk12g.attempts === 3 && !(existsSync(join(d12g, "logs", "audit.log")) && readFileSync(join(d12g, "logs", "audit.log"), "utf8").includes("node.restart.gate-")), JSON.stringify({ g: g12g, marker: mk12g }));
+  }
+  // 12h) 测试钩子硬门禁（静态断言）：--node-auto-gate-fail/force/start-ms/ms 仅在 AGENT_MEMORY_TEST=1 的隔离环境生效
+  const guiSrc = readFileSync(new URL("../engine/gui-server.mjs", import.meta.url), "utf8");
+  check("测试钩子硬门禁：autoGateFail/autoGateForce/autoGateStartMs/autoGateMs 均受 testIsolationEnv() 约束", guiSrc.includes('autoGateFail: testIsolationEnv() && argv.includes("--node-auto-gate-fail")') && guiSrc.includes('autoGateForce: testIsolationEnv() && argv.includes("--node-auto-gate-force")') && guiSrc.includes('autoGateStartMs: testIsolationEnv() && ngArgvVal("node-auto-gate-start-ms")') && guiSrc.includes('autoGateMs: testIsolationEnv() && ngArgvVal("node-auto-gate-ms")'), "");
 } finally {
   try { await mcp.pausePlugin(join(base, "d5"), "nodegov-fixture", { home: join(base, "home5") }); } catch {}
   for (const pid of trackedPids) { try { process.kill(Number(pid)); } catch {} }

@@ -209,7 +209,7 @@ const list = only
   : [...LOCAL, ...extra];
 const timeoutMs = Math.max(10000, Number(opt("timeout", flag("retrieval") ? "600" : "60")) * 1000);
 // 1.4.8 整改：少数测试在沙箱下会因向量运行时初始化变慢，单独给更长预算。
-const SLOW_TESTS = { "recall-accuracy-synth": 600000, "install-duplicate": 90000, "mcp-plugin-protocol": 60000, "harness": 60000, "cli-1511": 45000 };
+const SLOW_TESTS = { "recall-accuracy-synth": 600000, "node-governance": 150000, "install-duplicate": 90000, "mcp-plugin-protocol": 60000, "harness": 60000, "cli-1511": 45000 };
 // 偶发向量运行时卡死/并发卡死：先给短预算，超时后串行重试一次并在输出/日志标明 retry（不伪装成一次通过）。
 const RETRY_TESTS = new Set(["recall-accuracy-synth"]);
 const RETRY_FIRST_MS = 120000;
@@ -337,7 +337,7 @@ let nextIdx = 0;
 let finished = 0;
 const retryList = [];
 // 资源/性能敏感测试不与其他测试并行：concurrency 压测 8 进程、journal/v143b 有绝对耗时阈值，避免互相干扰造成抖动。
-const EXCLUSIVE_TESTS = new Set(["concurrency", "journal", "v143b", "transfer", "global-triage", "unique-memory", "review-144", "auto-capture-p4"]);
+const EXCLUSIVE_TESTS = new Set(["concurrency", "journal", "v143b", "transfer", "global-triage", "unique-memory", "review-144", "auto-capture-p4", "node-governance"]);
 const allItems = list.map((name, idx) => ({ name, idx }));
 const poolItems = allItems.filter((x) => !EXCLUSIVE_TESTS.has(x.name));
 const exclusiveItems = allItems.filter((x) => EXCLUSIVE_TESTS.has(x.name));

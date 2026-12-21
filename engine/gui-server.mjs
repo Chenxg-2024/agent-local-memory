@@ -7,11 +7,11 @@ import { createServer, get as httpGet } from "node:http";
 import { Worker } from "node:worker_threads";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { execFileSync, spawn } from "node:child_process";
-import { readFileSync, writeFileSync, mkdirSync, existsSync, chmodSync, readdirSync, appendFileSync, statSync, unlinkSync, rmSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, chmodSync, readdirSync, appendFileSync, statSync, unlinkSync, rmSync, renameSync } from "node:fs";
 import { join, dirname, resolve, basename, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir, userInfo, tmpdir } from "node:os";
-import { resolveDataDir, makeTempDir } from "./paths.mjs";
+import { resolveDataDir, makeTempDir, testIsolationEnv } from "./paths.mjs";
 import { maybeSweep, deepSweepDue, spawnSweep } from "./sweep-schedule.mjs";
 import { runSweep, sweepStatus, readSweepConfig, setSweepConfig } from "./sweep.mjs";
 import { randomBytes, timingSafeEqual, createHash } from "node:crypto";
@@ -444,6 +444,13 @@ const nodeGuard = {
   rebindWaitMs: Math.max(500, Number(ngArgvVal("node-rebind-wait-ms")) || 15000),
   // 整改方案 A25：首次部署默认 warn-only（仅告警不自动重启）；真实数据副本沙箱证明稳态低于硬线且沙箱硬重启用例通过后才切 restart。
   restartMode: (ngArgvVal("node-restart-mode") || ngParams.nodeMemoryRestartMode) === "restart" ? "restart" : "warn-only",
+  // 1.5.13 新装首启自动闸门：仅全新安装（installer 写 node-auto-gate-pending.json）且未显式配置 nodeMemoryRestartMode 时，先 warn-only，稳定观察窗通过后自动写 restart；失败有限重试。
+  autoGateStartMs: testIsolationEnv() && ngArgvVal("node-auto-gate-start-ms") !== "" ? Math.max(0, Number(ngArgvVal("node-auto-gate-start-ms")) || 0) : 30000,
+  autoGateMs: testIsolationEnv() && ngArgvVal("node-auto-gate-ms") !== "" ? Math.max(100, Number(ngArgvVal("node-auto-gate-ms")) || 30000) : 30000,
+  autoGateMaxAttempts: 3,
+  autoGateFail: testIsolationEnv() && argv.includes("--node-auto-gate-fail"),
+  autoGateForce: testIsolationEnv() && argv.includes("--node-auto-gate-force"),
+  autoGate: { enabled: false, state: "not-needed", reason: "", startedAt: 0, deadlineAt: 0, evaluatedAt: 0, rssPeakMB: 0, rssLastMB: 0, softMB: 0, loopPeakP95Ms: 0, loopWindows: 0, samples: 0, attempts: 0, loopWindowsStart: 0, marker: "" },
   hardWarnActive: false,
   testSpawnFail: argv.includes("--node-test-spawn-fail"),
   memoryState: "normal",
@@ -470,6 +477,57 @@ try {
   if (Number.isFinite(mcm)) MAX_MEM_INSTANCES = Math.min(8, Math.max(1, Math.round(mcm)));
 } catch {}
 if (benchSandbox) nodeGuard.restartMode = "warn-only";
+const ngStoredOpts = ngInitialCfg && ngInitialCfg.stored && typeof ngInitialCfg.stored === "object" ? ngInitialCfg.stored : {};
+const ngDataDirResolved = resolveDataDir(dataDir);
+const ngAutoGateMarker = join(ngDataDirResolved, "node-auto-gate.json");
+const ngAutoGatePending = existsSync(join(ngDataDirResolved, "node-auto-gate-pending.json"));
+let ngAutoGatePrev = null;
+try { if (existsSync(ngAutoGateMarker)) ngAutoGatePrev = JSON.parse(readFileSync(ngAutoGateMarker, "utf8")); } catch {}
+const ngExplicitRestartMode = Object.prototype.hasOwnProperty.call(ngStoredOpts, "nodeMemoryRestartMode");
+const ngAutoGateAllowed = !benchSandbox && (!testIsolationEnv() || nodeGuard.autoGateForce);
+const ngPrevAttempts = Math.max(0, Number(ngAutoGatePrev && ngAutoGatePrev.attempts) || (ngAutoGatePrev && ngAutoGatePrev.state ? 1 : 0));
+nodeGuard.autoGate.marker = "node-auto-gate.json";
+if (ngAutoGatePrev && ngAutoGatePrev.state === "passed" && ngExplicitRestartMode && ngStoredOpts.nodeMemoryRestartMode === "restart") {
+  nodeGuard.autoGate.state = "already-passed";
+  nodeGuard.autoGate.reason = String(ngAutoGatePrev.reason || "ok");
+  nodeGuard.autoGate.evaluatedAt = Number(ngAutoGatePrev.evaluatedAt) || 0;
+} else if (ngExplicitRestartMode) {
+  nodeGuard.autoGate.state = "explicit-mode";
+  nodeGuard.autoGate.reason = "nodeMemoryRestartMode 已显式配置";
+} else if (!ngAutoGatePending) {
+  nodeGuard.autoGate.state = "existing-install-skip";
+  nodeGuard.autoGate.reason = "升级/既有安装无新装标记，不自动切换";
+} else if (!ngAutoGateAllowed) {
+  nodeGuard.autoGate.state = "not-needed";
+  nodeGuard.autoGate.reason = "测试/只读基准环境不启用";
+} else if (ngAutoGatePrev && ngAutoGatePrev.state === "passed") {
+  if (ngPrevAttempts < nodeGuard.autoGateMaxAttempts) {
+    nodeGuard.autoGate.enabled = true;
+    nodeGuard.autoGate.state = "waiting-start";
+    nodeGuard.autoGate.attempts = ngPrevAttempts;
+    nodeGuard.autoGate.softMB = nodeGuard.softMB;
+    nodeGuard.autoGate.reason = "marker-config-mismatch-retry";
+  } else {
+    nodeGuard.autoGate.state = "failed-terminal";
+    nodeGuard.autoGate.attempts = ngPrevAttempts;
+    nodeGuard.autoGate.reason = "marker-config-mismatch";
+  }
+} else if (ngAutoGatePrev && ngAutoGatePrev.state === "failed") {
+  nodeGuard.autoGate.attempts = ngPrevAttempts;
+  if (ngPrevAttempts < nodeGuard.autoGateMaxAttempts) {
+    nodeGuard.autoGate.enabled = true;
+    nodeGuard.autoGate.state = "waiting-start";
+    nodeGuard.autoGate.softMB = nodeGuard.softMB;
+    nodeGuard.autoGate.reason = "retry-after-failed";
+  } else {
+    nodeGuard.autoGate.state = "failed-terminal";
+    nodeGuard.autoGate.reason = String(ngAutoGatePrev.reason || "failed");
+  }
+} else {
+  nodeGuard.autoGate.enabled = true;
+  nodeGuard.autoGate.state = "waiting-start";
+  nodeGuard.autoGate.softMB = nodeGuard.softMB;
+}
 let snapshotWorker = null;
 let snapshotCache = null;
 let snapshotLastMsgAt = 0;
@@ -570,6 +628,81 @@ function sampleEventLoopDelay() {
     e.maxObservedMs = Math.max(Number(e.maxObservedMs) || 0, win.maxMs);
   } catch {}
 }
+function ngWriteAutoGateMarker(state, reason, extra = {}) {
+  try {
+    const g = nodeGuard.autoGate;
+    mkdirSync(dirname(ngAutoGateMarker), { recursive: true });
+    const body = {
+      schema: 1,
+      state,
+      reason: String(reason || ""),
+      evaluatedAt: g.evaluatedAt,
+      samples: g.samples,
+      rssPeakMB: g.rssPeakMB,
+      rssLastMB: g.rssLastMB,
+      softMB: g.softMB,
+      hardMB: nodeGuard.hardMB,
+      loopPeakP95Ms: g.loopPeakP95Ms,
+      loopWindows: g.loopWindows,
+      attempts: g.attempts,
+      maxAttempts: nodeGuard.autoGateMaxAttempts,
+      mode: state === "passed" ? "restart" : "warn-only",
+      ...extra,
+    };
+    // 原子写：先写临时文件再改名，避免半截 marker 被启动对账误读。
+    const text = JSON.stringify(body, null, 2) + "\n";
+    const tmp = ngAutoGateMarker + ".tmp-" + process.pid;
+    writeFileSync(tmp, text, "utf8");
+    try { renameSync(tmp, ngAutoGateMarker); } catch { writeFileSync(ngAutoGateMarker, text, "utf8"); try { unlinkSync(tmp); } catch {} }
+  } catch {}
+}
+function ngAutoGateTick(rssMB) {
+  const g = nodeGuard.autoGate;
+  if (!g.enabled || g.state !== "running") return;
+  const r = Math.round(Number(rssMB || 0) * 10) / 10;
+  g.samples += 1;
+  g.rssPeakMB = Math.max(g.rssPeakMB, r);
+  g.rssLastMB = r;
+  if (Date.now() < g.deadlineAt) return;
+  g.state = "evaluating";
+  const allWins = Array.isArray(nodeGuard.eventLoop.windows) ? nodeGuard.eventLoop.windows : [];
+  const wins = Math.max(0, allWins.length - g.loopWindowsStart);
+  g.loopWindows = wins;
+  g.loopPeakP95Ms = wins > 0 ? Math.max(...allWins.slice(-wins).map((w) => Number(w && w.p95Ms) || 0)) : 0;
+  const reasons = [];
+  if (nodeGuard.autoGateFail) reasons.push("forced-fail");
+  if (g.samples < 1) reasons.push("no-samples");
+  if (g.rssPeakMB >= nodeGuard.softMB) reasons.push("rss-over-soft");
+  if (g.rssLastMB >= nodeGuard.softMB) reasons.push("rss-last-over-soft");
+  if (wins < 1) reasons.push("no-event-loop-window");
+  if (g.loopPeakP95Ms > 50) reasons.push("event-loop-p95-over-50ms");
+  if (nodeGuard.hardWarnActive) reasons.push("hard-warn-triggered");
+  if (!(nodeGuard.hardMB > nodeGuard.softMB)) reasons.push("invalid-budget");
+  g.evaluatedAt = Date.now();
+  g.reason = reasons.length ? reasons.join(",") : "ok";
+  const detail = "attempt=" + g.attempts + " rssPeakMB=" + g.rssPeakMB + " softMB=" + nodeGuard.softMB + " loopPeakP95Ms=" + g.loopPeakP95Ms + " samples=" + g.samples + " windows=" + wins + " reason=" + g.reason;
+  if (!reasons.length) {
+    void (async () => {
+      try {
+        // P0/GLM F8：先持久化配置，再写 passed 标记；若在两步之间崩溃，下次启动因无 passed 标记而重跑闸门，不会出现“标记通过但配置未落”。
+        await guiMem.config({ apply: { nodeMemoryRestartMode: "restart" } });
+        nodeGuard.restartMode = "restart";
+        g.state = "passed";
+        ngWriteAutoGateMarker("passed", g.reason);
+        ngAudit("node.restart.gate-passed", "passed", detail + " mode=restart");
+      } catch (e) {
+        g.state = "failed";
+        g.reason = "persist-failed:" + String((e && e.message) || e).slice(0, 120);
+        ngWriteAutoGateMarker("failed", g.reason);
+        ngAudit("node.restart.gate-failed", "failed", "attempt=" + g.attempts + " rssPeakMB=" + g.rssPeakMB + " softMB=" + nodeGuard.softMB + " loopPeakP95Ms=" + g.loopPeakP95Ms + " samples=" + g.samples + " windows=" + wins + " reason=" + g.reason + " mode=warn-only");
+      }
+    })();
+    return;
+  }
+  g.state = "failed";
+  ngWriteAutoGateMarker("failed", g.reason);
+  ngAudit("node.restart.gate-failed", "failed", detail + " mode=warn-only");
+}
 function nodeGuardView() {
   const m = process.memoryUsage();
   const round = (v) => Math.round((Number(v) / 1048576) * 10) / 10;
@@ -580,6 +713,7 @@ function nodeGuardView() {
     rssMB: round(m.rss), heapUsedMB: round(m.heapUsed), externalMB: round(m.external), arrayBuffersMB: round(m.arrayBuffers),
     softMB: nodeGuard.softMB, hardMB: nodeGuard.hardMB, memoryState: nodeGuard.memoryState, restarts: nodeGuard.restarts,
     restartMode: nodeGuard.restartMode,
+    autoGate: { enabled: nodeGuard.autoGate.enabled, state: nodeGuard.autoGate.state, reason: nodeGuard.autoGate.reason, rssPeakMB: nodeGuard.autoGate.rssPeakMB, softMB: nodeGuard.autoGate.softMB, loopPeakP95Ms: nodeGuard.autoGate.loopPeakP95Ms, loopWindows: nodeGuard.autoGate.loopWindows, samples: nodeGuard.autoGate.samples, attempts: nodeGuard.autoGate.attempts, maxAttempts: nodeGuard.autoGateMaxAttempts, evaluatedAt: nodeGuard.autoGate.evaluatedAt, marker: nodeGuard.autoGate.marker },
     migrateWorker: { running: !!migrateState.running, pid: migrateState.pid, startedAt: migrateState.startedAt, lastExitCode: migrateState.lastExitCode, lastError: migrateState.lastError, lastExitAt: migrateState.lastExitAt, lastSummary: migrateState.lastSummary, killedByDrain: migrateState.killedByDrain === true },
     eventLoopLagMs: { p50Ms: nodeGuard.eventLoop.p50Ms, p95Ms: nodeGuard.eventLoop.p95Ms, p99Ms: nodeGuard.eventLoop.p99Ms, maxMs: nodeGuard.eventLoop.maxMs, peakP95Ms: nodeGuard.eventLoop.peakP95Ms, maxObservedMs: nodeGuard.eventLoop.maxObservedMs, windows: nodeGuard.eventLoop.windows.slice() },
     backend: { reachable: snapshotCache ? stateAgeMs !== null && stateAgeMs <= 2000 : Date.now() - nodeGuard.startedAt <= 2000, stateAgeMs },
@@ -784,16 +918,36 @@ function watchdogTick() {
     }
     const m = process.memoryUsage();
     if (m.rss > 0 && !nodeGuard.lastRssAt) nodeGuard.lastRssAt = Date.now();
+    ngAutoGateTick(rssMB);
   } catch {}
 }
+let ngAutoGateStartTimer = null;
 function startNodeGovernance() {
   try { nodeGuard.loop.enable(); } catch {}
   if (!nodeGuard.loopTimer) { nodeGuard.loopTimer = setInterval(sampleEventLoopDelay, nodeGuard.loopWindowMs); if (nodeGuard.loopTimer.unref) nodeGuard.loopTimer.unref(); }
   if (!nodeGuard.watchdogTimer) { nodeGuard.watchdogTimer = setInterval(watchdogTick, 1000); if (nodeGuard.watchdogTimer.unref) nodeGuard.watchdogTimer.unref(); }
+  if (nodeGuard.autoGate.enabled && nodeGuard.autoGate.state === "waiting-start") {
+    const beginGate = () => {
+      if (!nodeGuard.autoGate.enabled || nodeGuard.autoGate.state !== "settling") return;
+      nodeGuard.autoGate.attempts = (Number(nodeGuard.autoGate.attempts) || 0) + 1;
+      nodeGuard.autoGate.startedAt = Date.now();
+      nodeGuard.autoGate.deadlineAt = nodeGuard.autoGate.startedAt + nodeGuard.autoGateMs;
+      nodeGuard.autoGate.loopWindowsStart = Array.isArray(nodeGuard.eventLoop.windows) ? nodeGuard.eventLoop.windows.length : 0;
+      nodeGuard.autoGate.samples = 0;
+      nodeGuard.autoGate.rssPeakMB = 0;
+      nodeGuard.autoGate.rssLastMB = 0;
+      nodeGuard.autoGate.state = "running";
+      ngAudit("node.restart.gate-start", "running", "attempt=" + nodeGuard.autoGate.attempts + " settleMs=" + nodeGuard.autoGateStartMs + " windowMs=" + nodeGuard.autoGateMs + " softMB=" + nodeGuard.softMB + " hardMB=" + nodeGuard.hardMB + " mode=warn-only");
+    };
+    nodeGuard.autoGate.state = "settling";
+    if (nodeGuard.autoGateStartMs <= 0) beginGate();
+    else { ngAutoGateStartTimer = setTimeout(beginGate, nodeGuard.autoGateStartMs); if (ngAutoGateStartTimer.unref) ngAutoGateStartTimer.unref(); }
+  }
   ensureSnapshotWorker();
 }
 function stopNodeGovernance() {
   snapshotStopping = true;
+  try { if (ngAutoGateStartTimer) clearTimeout(ngAutoGateStartTimer); } catch {}
   try { if (nodeGuard.loopTimer) clearInterval(nodeGuard.loopTimer); } catch {}
   try { if (nodeGuard.watchdogTimer) clearInterval(nodeGuard.watchdogTimer); } catch {}
   try { nodeGuard.loop.disable(); } catch {}

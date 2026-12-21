@@ -586,6 +586,20 @@ if ($OldRuntimeVersion) {
 } else {
   Write-Host "检测到: 未安装（首次安装）"
 }
+# 2026-12-21：全新安装标记（仅首次安装且数据目录无既有记忆数据时）；供新装首启自动闸门使用；升级/重装不写。
+if (-not $DryRun -and -not $HadRuntime) {
+  $gateDataDir = Join-Path $HomeDir ".agent-memory"
+  $hadMemData = (Test-Path -LiteralPath (Join-Path $gateDataDir "memory.shard")) -or (Test-Path -LiteralPath (Join-Path $gateDataDir "opts.json")) -or (Test-Path -LiteralPath (Join-Path $gateDataDir "backups"))
+  if (-not $hadMemData) {
+    try {
+      New-Item -ItemType Directory -Path $gateDataDir -Force | Out-Null
+      if (-not (Test-Path -LiteralPath (Join-Path $gateDataDir "node-auto-gate.json"))) {
+        Set-Content -LiteralPath (Join-Path $gateDataDir "node-auto-gate-pending.json") -Value ((Get-Date).ToString("o")) -Encoding UTF8
+        Write-Log "INFO" "fresh-install.marker" "node-auto-gate-pending.json" ""
+      }
+    } catch {}
+  }
+}
 Write-Host ("运行时: " + $SharedRuntime + $(if ($IsFirstRuntime) { "（首个安装，建立）" } else { "（复用已有）" }))
 
 # 便携入口：skill 只引用 ~/.agent-memory/bin，不写死用户名/运行时路径；换设备/换目录仍可用。

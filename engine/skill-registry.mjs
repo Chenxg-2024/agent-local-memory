@@ -23,6 +23,7 @@ const SECRET_RE =
 const SAFE_PROJECT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const BUILTIN_LEVEL = {
   "agent-local-memory-journal": 0,
+  "decision-briefing-seven-elements": 0,
   "project-governance": 0,
   "project-file-governance": 0,
   "grill-me": 0,
@@ -31,6 +32,7 @@ const BUILTIN_LEVEL = {
 // 1.5.6 C3：builtin 召回触发词（SKILL.md frontmatter 未声明 triggers，随包内置）。
 const BUILTIN_TRIGGERS = {
   "agent-local-memory-journal": ["记忆", "记忆写入", "记忆检索", "蒸馏", "归档"],
+  "decision-briefing-seven-elements": ["拍板", "决策简报", "七要素", "选择", "批准", "定范围", "接受风险", "决策"],
   "project-governance": ["项目治理", "台账", "归位", "交付检查"],
   "project-file-governance": ["文件治理", "日志归位", "临时文件", "命名规范"],
   "grill-me": ["grill-me", "七要素", "决策咨询", "方案评审", "反方挑刺", "重大决策"],

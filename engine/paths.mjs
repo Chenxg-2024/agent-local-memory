@@ -110,6 +110,11 @@ export function pluginImportPath() {
   return join(pluginLogDir(), "local-memory-import.jsonl");
 }
 
+/** 测试隔离变量（AGENT_MEMORY_TEST=1）。 */
+export function testIsolationEnv() {
+  return env.AGENT_MEMORY_TEST === "1";
+}
+
 /** 沙箱里禁止自启动 GUI：测试不得拉起真实 GUI 进程。 */
 export function guiDisabled() {
   return env.AGENT_MEMORY_NO_GUI === "1";

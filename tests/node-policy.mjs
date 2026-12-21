@@ -37,6 +37,9 @@ check("包根 memory.cmd 系统优先", winLauncher.includes("process.versions.n
 const ps = readScript("../../scripts/install.ps1");
 const sh = readScript("../../scripts/install.sh");
 check("install.ps1 使用 node-run/marker", ps.includes("node-run.cmd") && ps.includes("system-node.json") && ps.includes("UseBundledNode"));
+const iPend = ps.indexOf("node-auto-gate-pending.json");
+const iP0 = ps.indexOf("p0-baseline apply");
+check("install.ps1 先写新装 pending 标记再执行安装后检查（F1/R1 顺序）", iPend > 0 && iP0 > iPend, "pendingAt=" + iPend + " p0At=" + iP0);
 check("install.sh 系统优先/回退", sh.includes("USING_SYSTEM_NODE") && sh.includes("system-node.json") && sh.includes("--bundled-node"));
 check("change-gate 读取 marker", read("tools/change-gate.mjs").includes("validateSystemNodeMarker"));
 check("selfcheck-package 读取 marker", read("tools/selfcheck-package.mjs").includes("validateSystemNodeMarker"));

@@ -47,6 +47,7 @@ const remaining = existsSync(plugins)
 check("插件入口只剩一个", remaining.length === 1, remaining.join(","));
 const installed = join(plugins, "agent-local-memory", "local-memory.ts");
 check("安装入口含 P0 代码", existsSync(installed) && readFileSync(installed, "utf8").includes("P0 铁律注入 system"));
+check("新装写入自动闸门 pending 标记（R1）", existsSync(join(home, ".agent-memory", "node-auto-gate-pending.json")), join(home, ".agent-memory", "node-auto-gate-pending.json"));
 const disabled = join(home, ".config", "opencode", "plugins-disabled");
 check("重复入口进入 plugins-disabled", existsSync(disabled) && readdirSync(disabled).length >= 2, existsSync(disabled) ? readdirSync(disabled).join(",") : "missing");
 

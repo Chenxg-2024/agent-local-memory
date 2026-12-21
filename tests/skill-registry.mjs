@@ -42,9 +42,10 @@ const throws = (fn, match) => {
 
 try {
   const reg = registerBuiltins(data, builtinRoot);
-  check("注册 5 个 builtin", reg.added.length === 5 && reg.total === 5, JSON.stringify(reg));
+  check("注册 6 个 builtin", reg.added.length === 6 && reg.total === 6, JSON.stringify(reg));
+  check("decision 技能描述解析正常（非 >）", String(getSkill(data, "decision-briefing-seven-elements").description || "").includes("需要用户拍板"), String(getSkill(data, "decision-briefing-seven-elements").description || "").slice(0, 60));
   const list0 = listSkills(data);
-  check("库只含 builtin", list0.length === 5 && list0.every((s) => s.source === "builtin"), JSON.stringify(list0.map((s) => s.name)));
+  check("库只含 builtin", list0.length === 6 && list0.every((s) => s.source === "builtin"), JSON.stringify(list0.map((s) => s.name)));
   check("grill-me 已收录", list0.some((s) => s.name === "grill-me" && s.level === 0), "");
   check("project-file-governance 已收录", list0.some((s) => s.name === "project-file-governance" && s.level === 0), "");
   check("journal 为 P0", list0.find((s) => s.name === "agent-local-memory-journal").level === 0, "");
