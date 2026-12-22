@@ -1,7 +1,7 @@
 ---
 name: project-governance
 description: 项目治理入口：项目新增、资产变更、根目录整理、规范调整、交付前检查时，按六目录归位并生成/更新 AGENTS.md、progress.md、docs/资产台账.md，运行 memory governance check（覆盖率 missing=0、ghost=0）；未通过不得写 pass、不得称完成。适用于 OpenCode/WorkBuddy/Codex/Pi。
-version: 1.5.13
+version: 1.5.14
 priority: 2
 category: "项目治理"
 ---

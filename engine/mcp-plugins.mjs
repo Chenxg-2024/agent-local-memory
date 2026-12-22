@@ -15,10 +15,12 @@ import { syncTargets } from "./skills.mjs";
 import { enableHost, disableHost, hostStatus, hostEntry, hostSpec, HOSTS } from "./mcp-hosts.mjs";
 import { fileURLToPath } from "node:url";
 import { env as processEnv } from "node:process";
+import { redactText } from "./redact.mjs";
 import { VERSION } from "./version.mjs";
 import { resolveDataDir } from "./paths.mjs";
 import { holdAlmQueue, releaseAlmQueue, drainAlmQueue } from "./alm-task-queue.mjs";
-import { verifyTicketRecord } from "./mcp-admission.mjs";
+import { verifyTicketRecord, validatePluginStatic, persistTicket, ticketHmac, appendMcpAudit } from "./mcp-admission.mjs";
+import { manifestHashOf, computeTreeHash, scriptCandidates as standardScriptCandidates } from "./mcp-manifest-v14.mjs";
 
 const MCP_LOG_MAX_BYTES = 1024 * 1024;
 const MCP_LOG_KEEP = 3;
@@ -85,11 +87,31 @@ function readJson(file) {
     return null;
   }
 }
-function atomicWrite(file, text) {
+function sleepSync(ms) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch {}
+}
+function atomicWrite(file, text, opts = {}) {
   mkdirSync(dirname(file), { recursive: true });
-  const tmp = file + "." + process.pid + "." + Date.now().toString(36) + ".tmp";
+  let tmp;
+  if (opts && opts.tmpDir) {
+    const td = resolve(opts.tmpDir);
+    mkdirSync(td, { recursive: true });
+    tmp = join(td, basename(file) + "." + process.pid + "." + Date.now().toString(36) + ".tmp");
+  } else {
+    tmp = file + "." + process.pid + "." + Date.now().toString(36) + ".tmp";
+  }
   writeFileSync(tmp, text, "utf8");
-  renameSync(tmp, file);
+  let lastErr = null;
+  for (let i = 0; i < 12; i++) {
+    try { renameSync(tmp, file); return; } catch (e) {
+      lastErr = e;
+      const code = String((e && e.code) || "");
+      if (!["EPERM", "EACCES", "EBUSY", "ENOTEMPTY"].includes(code) || i === 11) break;
+      sleepSync(20 + i * 25);
+    }
+  }
+  try { rmSync(tmp, { force: true }); } catch {}
+  throw lastErr;
 }
 function rotateLogFile(file, maxBytes = MCP_LOG_MAX_BYTES, keep = MCP_LOG_KEEP, dataDir = "") {
   try {
@@ -161,10 +183,11 @@ export function pluginCapabilities(dataDir, options = {}) {
       inspect: true,
       pauseResume: true,
       apiTestChannel: true,
+      standardComplianceAdmission: true,
     },
     standard: "alm-mcp-v1",
-    standardVersion: "1.4",
-    standardFeatures: ["manifest.schema:1", "profile-tier", "pause-resume", "api-test-channel", "queue-persistence", "integration-suspended"],
+    standardVersion: "1.5",
+    standardFeatures: ["manifest.schema:1", "profile-tier", "pause-resume", "api-test-channel", "queue-persistence", "integration-suspended", "standard-compliance-admission"],
   };
 }
 
@@ -298,6 +321,9 @@ function safeRelativePath(root, value, label = "path") {
   if (!isPathInside(root, abs)) throw new Error(label + " 越界逃逸");
   return raw.replace(/\\/g, "/");
 }
+function installerScriptCandidates(inst) {
+  return standardScriptCandidates(inst || {});
+}
 function assertNoReparseTree(dir, root = dir, depth = 0) {
   if (depth > 32) throw new Error("目录层级过深");
   const base = realpathSync(root);
@@ -358,6 +384,15 @@ function skillPathOf(dir, id) {
   return candidates.find((p) => existsSync(p)) || "";
 }
 
+const LEGACY_GLM_ID = "plugin-glm";
+/** 唯一允许的 plugin-glm 历史兼容判定：仅 id=plugin-glm 且版本未达 0.12（2027-03-31/0.12 起移除）。 */
+function isLegacyGlmCompat(id, version) {
+  if (String(id || "") !== LEGACY_GLM_ID) return false;
+  const v = String(version || "").split(".");
+  const minor = v[0] === "0" ? Number(v[1]) : 99;
+  if (Number.isFinite(minor) && minor >= 12) return false;
+  return true;
+}
 export function detectPlugin(dir) {
   const sourceDir = resolve(String(dir || ""));
   if (!sourceDir || !existsSync(sourceDir)) throw new Error("目录不存在：" + dir);
@@ -365,10 +400,11 @@ export function detectPlugin(dir) {
   if (!pkg || !pkg.name) throw new Error("缺少 package.json/name，无法识别 MCP 插件");
   const id = String(pkg.name).toLowerCase().replace(/[^a-z0-9._-]/g, "-").slice(0, 40) || "mcp-plugin";
   const version = String(pkg.version || "0.0.0");
+  const glmCompat = isLegacyGlmCompat(id, version);
   let cfg = readJson(join(sourceDir, "config.json")) || {};
   const declaredRaw = readJson(join(sourceDir, "mcp-plugin.json"));
   const declared = declaredRaw && typeof declaredRaw === "object" && !Array.isArray(declaredRaw) ? declaredRaw : {};
-  if ((!cfg || !Object.keys(cfg).length) && (id === "plugin-glm" || declared.fallbackConfig === "config.example.json")) {
+  if ((!cfg || !Object.keys(cfg).length) && (glmCompat || declared.fallbackConfig === "config.example.json")) {
     cfg = readJson(join(sourceDir, "config.example.json")) || cfg;
   }
   // v0.4 S10：包内 mcp-plugin.json 仅在 schema=1、id/version 一致时采用；非法直接拒绝（不静默降级伪造）。
@@ -408,7 +444,7 @@ export function detectPlugin(dir) {
   let url = declared.url !== undefined ? String(declared.url || "") : (port ? "http://" + hostForUrl + ":" + port + "/mcp" : "");
   let health = declared.health && typeof declared.health === "object"
     ? { ...declared.health }
-    : (port ? { type: "http", url: "http://" + hostForUrl + ":" + port + "/health", expect: 200, sameOrigin: true, ...(id === "plugin-glm" ? { expectBody: { plugin: "plugin-glm" } } : {}) } : null);
+    : (port ? { type: "http", url: "http://" + hostForUrl + ":" + port + "/health", expect: 200, sameOrigin: true, ...(glmCompat ? { expectBody: { plugin: "plugin-glm" } } : {}) } : null);
   if (transport === "stdio") {
     url = "";
     health = declared.health && typeof declared.health === "object" ? { ...declared.health } : null;
@@ -453,40 +489,43 @@ export function detectPlugin(dir) {
     }
   }
   if (!manifest.lifecycle.start && existsSync(startBat)) {
-    manifest.lifecycle.start = { command: "cmd.exe", args: ["/c", "scripts\\start.bat", "-mcp-bg"], cwd: ".", timeoutMs: id === "plugin-glm" ? 45000 : 30000, sha256: hashFile(startBat) };
+    manifest.lifecycle.start = { command: "cmd.exe", args: ["/c", "scripts\\start.bat", "-mcp-bg"], cwd: ".", timeoutMs: glmCompat ? 45000 : 30000, sha256: hashFile(startBat) };
   }
   if (!manifest.lifecycle.stop && existsSync(stopBat)) {
     manifest.lifecycle.stop = { command: "cmd.exe", args: ["/c", "scripts\\stop.bat"], cwd: ".", timeoutMs: 30000, sha256: hashFile(stopBat) };
   } else if (!manifest.lifecycle.stop && existsSync(startBat)) {
     manifest.lifecycle.stop = { command: "cmd.exe", args: ["/c", "scripts\\start.bat", "-stop"], cwd: ".", timeoutMs: 30000, sha256: hashFile(startBat) };
   }
-  // 运行时保留清单：plugin-glm 固定 config.json + output；其他插件允许声明的安全相对路径。
-  let runtimePaths = id === "plugin-glm" ? ["config.json", "output"] : ["config.json"];
+  // 运行时保留清单（v1.5.1 通用）：默认 config.json + output；允许任意清单声明的安全相对路径（不再按插件 id 特判）。
+  let runtimePaths = ["config.json", "output"];
   if (Array.isArray(declared.runtimePaths)) {
     const vals = [];
     for (const rp of declared.runtimePaths) {
       const rel = safeRelativePath(sourceDir, rp, "mcp-plugin.json runtimePaths");
-      if (id === "plugin-glm" && !["config.json", "output"].includes(rel)) throw new Error("plugin-glm runtimePaths 只允许 config.json/output");
       if (!vals.includes(rel)) vals.push(rel);
     }
     if (vals.length) runtimePaths = vals;
-  } else if (id !== "plugin-glm") {
-    runtimePaths = ["config.json"];
   }
   manifest.runtimePaths = runtimePaths;
   if (declared.installer && typeof declared.installer === "object" && Array.isArray(declared.installer.args)) {
-    const scriptArg = declared.installer.args.find((a) => /\.(ps1|bat|cmd|sh)$/i.test(String(a)));
-    if (scriptArg) safeRelativePath(sourceDir, scriptArg, "installer 脚本");
+    var instCands = installerScriptCandidates(declared.installer);
+    for (const c of instCands) safeRelativePath(sourceDir, c, "installer 脚本");
+    var scriptArg = instCands.find((c) => existsSync(join(sourceDir, c))) || "";
+    var declaredSha = typeof declared.installer.sha256 === "string" ? declared.installer.sha256.toLowerCase() : "";
+    if (declaredSha && !/^[a-f0-9]{64}$/.test(declaredSha)) throw new Error("installer.sha256 必须为 64 位十六进制");
+    var actualSha = scriptArg ? hashFile(join(sourceDir, scriptArg)) : "";
+    if (declaredSha && !actualSha) throw new Error("installer.sha256 已声明但未找到可校验的安装脚本文件");
+    if (declaredSha && actualSha && declaredSha !== actualSha) throw new Error("installer.sha256 与安装脚本实际哈希不一致");
     manifest.installer = {
       command: declared.installer.command || "powershell.exe",
       args: declared.installer.args.map((a) => String(a)),
       cwd: declared.installer.cwd || ".",
       timeoutMs: Number.isFinite(Number(declared.installer.timeoutMs)) ? Number(declared.installer.timeoutMs) : 180000,
-      ...(scriptArg && existsSync(join(sourceDir, scriptArg)) ? { sha256: hashFile(join(sourceDir, scriptArg)) } : {}),
+      ...(declaredSha ? { sha256: declaredSha } : {}),
     };
   } else {
     const installerPs1 = join(sourceDir, "install.ps1");
-    if (id === "plugin-glm" && existsSync(installerPs1)) {
+    if (glmCompat && existsSync(installerPs1)) {
       manifest.installer = {
         command: "powershell.exe",
         args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "install.ps1", "-NonInteractive", "-Yes", "-WriteMcp"],
@@ -658,19 +697,39 @@ function pidAlive(pid) {
   if (!Number.isFinite(n) || n <= 0) return false;
   try { process.kill(n, 0); return true; } catch { return false; }
 }
+function cleanupRunLockTemps(lockFile) {
+  try {
+    const dir = dirname(lockFile);
+    const base = basename(lockFile);
+    for (const n of readdirSync(dir)) {
+      if (!n.startsWith(base + ".")) continue;
+      const rest = n.slice(base.length + 1);
+      if (!/^\d+\.[a-z0-9]+\.tmp$/i.test(rest)) continue;
+      const pid = Number(rest.split(".")[0]);
+      if (pid === process.pid || pidAlive(pid)) continue;
+      const p = join(dir, n);
+      let st = null;
+      try { st = statSync(p); } catch { continue; }
+      if (!st.isFile()) continue;
+      try { rmSync(p, { force: true }); } catch {}
+    }
+  } catch {}
+}
 function writeRunLock(dataDir, id, { pid = 0, external = false, root = "", version = "", startedAt = 0 } = {}) {
   const prev = readRunLock(dataDir, id) || {};
   const extra = {};
   if (root) extra.root = String(root);
   if (version) extra.version = String(version).slice(0, 40);
-  atomicWrite(runtimeLockPath(dataDir, id), JSON.stringify({
+  const lockFile = runtimeLockPath(dataDir, id);
+  atomicWrite(lockFile, JSON.stringify({
     pluginId: id,
     pid: Number(pid) || 0,
     external: external === true,
     startedAt: Number(startedAt) || Number(prev.startedAt) || Date.now(),
     at: now(),
     ...extra,
-  }) + "\n");
+  }) + "\n", { tmpDir: join(pluginsRoot(dataDir), "_staging") });
+  cleanupRunLockTemps(lockFile);
 }
 function isRunning(entry, lock) {
   if (!lock) return false;
@@ -1164,9 +1223,9 @@ async function startPluginImpl(dataDir, id, options = {}) {
     const cls = classifyHealthResult(preHealth);
     const b = cls.body || {};
     const extra = { blocker: true, pid: Number(b.pid) || 0, version: b.version || "", root: b.root || "", healthKind: cls.kind };
-    if (cls.kind === "legacy") return { ok: false, code: "legacy-plugin-running", error: "端口存在旧版 plugin-glm（无 plugin 字段），拒绝启动/采纳", ...extra };
-    if (cls.kind === "other-root") return { ok: false, code: "health-other-root", error: "端口存在另一 plugin-glm 实例（root/身份不一致），拒绝启动/采纳", ...extra };
-    return { ok: false, code: "health-foreign", error: "端口被非 plugin-glm 服务占用，拒绝启动/不杀外部进程", ...extra };
+    if (cls.kind === "legacy") return { ok: false, code: "legacy-plugin-running", error: "端口存在旧版/无身份插件实例（无 plugin 字段），拒绝启动/采纳", ...extra };
+    if (cls.kind === "other-root") return { ok: false, code: "health-other-root", error: "端口已有另一插件实例（root/身份不一致），拒绝启动/采纳", ...extra };
+    return { ok: false, code: "health-foreign", error: "端口被其他服务占用（200 JSON 但身份不符），拒绝启动/不杀外部进程", ...extra };
   }
   const start = entry.manifest && entry.manifest.lifecycle && entry.manifest.lifecycle.start;
   if (!start) return { ok: false, error: "manifest 未声明 lifecycle.start" };
@@ -1365,7 +1424,7 @@ function evaluateHealthBody(manifest, body) {
       if (Number.isFinite(parsed)) hbAge = Date.now() - parsed;
     }
     const limit = Number(sch.staleMs) > 0 ? Number(sch.staleMs) : staleMs;
-    schOk = sch.running === true && hbAge !== null && hbAge >= 0 && hbAge <= limit;
+    schOk = sch.running === true && hbAge !== null && hbAge >= -5000 && hbAge <= limit;
   }
   const ready = b.ready === true;
   const state = ready && schOk ? "healthy" : "degraded";
@@ -1469,15 +1528,75 @@ function treeHashOf(entry) {
     return "";
   }
 }
-function makeAdmission(dataDir, id, entry, state = "admitted") {
-  const hashes = entry && entry.hashes && entry.hashes.manifest ? entry.hashes : hashesOf(entry.manifest || {}, entry.sourceDir || "");
-  const manifestHash = String(hashes.manifest || "");
-  const treeHash = treeHashOf(entry);
+/** v1.5 标准合规自动准入预检：声明 v1.4+/v1.5 标准字段的插件在 install/upgrade 前必须通过 H1–H12 静态标准校验（不要求 allowlist）；L3 高权限需显式确认+授权操作者。 */
+function standardComplianceCheck(dataDir, sourceDir, manifest, options = {}) {
+  const perms0 = Array.isArray(manifest && manifest.permissions) ? manifest.permissions : [];
+  const l3Perm = perms0.includes("skill.manage") || perms0.includes("agents.manage") || !!(manifest && manifest.admission && manifest.admission.minTier === "L3");
+  const declared = !!(manifest && (manifest.pauseMode !== undefined || manifest.pauseLevel !== undefined || (manifest.identity && manifest.identity.mode) || l3Perm));
+  const profile = ["official", "local", "dev"].includes(String(options.profile || "")) ? String(options.profile) : "official";
+  if (!declared && profile === "official") {
+    return { required: true, skippedLegacy: false, legacyCompat: false, ok: false, blockers: [healthBlocker("manifest-invalid", "official 新准入必须声明 v1.4 标准字段（pauseMode:native/pauseLevel:B/identity 等）；legacy 过渡须显式 --profile local")], tier: "L2", standardVersion: "1.5", admissionBasis: "standard-compliance", manifestHash: "", treeHash: "", declaredL3: false };
+  }
+  if (!declared && profile === "dev") {
+    return { required: true, skippedLegacy: false, legacyCompat: false, ok: false, blockers: [healthBlocker("manifest-invalid", "dev 新准入必须声明 v1.4 标准字段")], tier: "L1", standardVersion: "1.5", admissionBasis: "standard-compliance", manifestHash: "", treeHash: "", declaredL3: false };
+  }
+  if (!declared && profile === "local") {
+    return { required: true, skippedLegacy: true, legacyCompat: true, state: "legacy_degraded", ok: true, standardVersion: "1.5", admissionBasis: "legacy-compat", manifestHash: "", treeHash: "", allowlistMatch: false, allowlistHint: "absent", tier: "L2", declaredL3: false, blockers: [] };
+  }
+  const perms = Array.isArray(manifest && manifest.permissions) ? manifest.permissions : [];
+  const declaredL3 = !!((manifest && manifest.admission && manifest.admission.minTier === "L3") || perms.includes("skill.manage") || perms.includes("agents.manage"));
+  const comp = validatePluginStatic(dataDir, { path: sourceDir, profile, ...(declaredL3 ? { tier: "L3" } : {}) });
+  const blockers = (comp.blockers || []).map((b) => healthBlocker(b.code || "admission-failed", "标准合规校验失败：" + (b.message || b.code || "")));
+  if (comp.ok && declaredL3) {
+    if (options.confirmed !== true || options.confirmL3 !== true) blockers.push(healthBlocker("confirm-required", "L3 高权限插件安装/升级需要显式确认（--yes + --confirm-l3；HTTP confirm:true + confirmL3:true）"));
+    const actor = String(options.actor || (options.confirmed === true ? "cli-user" : "alm-standard-auto"));
+    if (!["user", "cli-user", "gui-user", "user-authorized"].includes(actor)) blockers.push(healthBlocker("approval-required", "L3 高权限插件安装/升级需用户或授权操作者批准"));
+  }
+  const legacyCompat = !declared;
+  return { required: true, skippedLegacy: legacyCompat, legacyCompat, state: legacyCompat ? "legacy_degraded" : "admitted", ok: blockers.length === 0, standardVersion: comp.standardVersion || "1.5", admissionBasis: legacyCompat ? "legacy-compat" : "standard-compliance", manifestHash: comp.manifestHash || "", treeHash: comp.treeHash || "", allowlistMatch: comp.allowlistMatch === true, allowlistHint: comp.allowlistHint || "absent", tier: comp.tier || (declaredL3 ? "L3" : "L2"), declaredL3, blockers };
+}
+function makeAdmission(dataDir, id, entry, state = "admitted", decidedByArg = "") {
+  const m = (entry && entry.manifest) || {};
+  const legacy = legacyManifestOf(entry);
+  const perms = Array.isArray(m.permissions) ? m.permissions.slice() : [];
+  const declaredL3 = !!((m.admission && m.admission.minTier === "L3") || perms.includes("skill.manage") || perms.includes("agents.manage"));
+  const profile = legacy ? "local" : "official";
+  const tier = legacy ? "L2" : (declaredL3 ? "L3" : "L2");
+  // v1.5：与标准票据统一哈希口径（JCS manifestHash + computeTreeHash），并与 admitPlugin/verifyTicketRecord 共用 HMAC 入口。
+  let rawManifest = m;
+  try { const rp = join(entry.sourceDir || "", "mcp-plugin.json"); if (entry.sourceDir && existsSync(rp)) rawManifest = JSON.parse(readFileSync(rp, "utf8")); } catch {}
+  let manifestHash = "";
+  try { manifestHash = manifestHashOf(rawManifest); } catch {}
+  let treeHash = "";
+  const rps = Array.isArray(rawManifest.runtimePaths) && rawManifest.runtimePaths.length ? rawManifest.runtimePaths : ["config.json", "output"];
+  if (entry && entry.sourceDir) {
+    try { const tr = computeTreeHash(entry.sourceDir, { runtimePaths: rps }); if (tr.ok) treeHash = tr.treeHash; } catch {}
+  }
+  if (!manifestHash || !treeHash) throw new Error("准入哈希计算失败（manifestHash/treeHash 不可用）");
   const issuedAt = Date.now();
-  const expiresAt = issuedAt + ADMISSION_TTL_MS;
+  // v1.5 §6.6：official/local 默认不过期（绑定 manifest/tree hash；变化即 needs-revalidate）；dev 才用 ≤24h TTL。
+  const expiresAt = 0;
   const ticketId = randomBytes(12).toString("hex");
-  const ad = { v: 1, state: String(state || "admitted"), ticketId, issuedAt, expiresAt, manifestHash, treeHash, revoked: false };
-  ad.mac = admissionMac(dataDir, id, ad);
+  const identityMode = String((rawManifest.identity && rawManifest.identity.mode) || (m.identity && m.identity.mode) || "legacy");
+  const decidedAt = new Date(issuedAt).toISOString();
+  const decidedBy = (tier === "L3" && decidedByArg) ? String(decidedByArg) : "alm-standard-auto";
+  const ad = {
+    v: 1, state: String(state || "admitted"), ticketId, pluginId: String(id || ""), version: String((entry && entry.version) || m.version || ""),
+    profile, tier, issuedAt, expiresAt, manifestHash, treeHash, identityMode, permissions: perms, carryOverOnly: legacy, revoked: false,
+    standardVersion: "1.5", admissionBasis: legacy ? "legacy-compat" : "standard-compliance", allowlistRequired: false,
+    decidedBy, decidedAt,
+  };
+  ad.mac = admissionMac(dataDir, String(id || ""), ad);
+  ad.hmac = ticketHmac(dataDir, ad);
+  // v1.5 标准合规自动准入：票据落 mcp-admissions.json 并写审计（失败不阻断已成立的准入校验）。
+  try {
+    const stored = { ...ad };
+    delete stored.mac;
+    persistTicket(dataDir, stored);
+  } catch {}
+  try {
+    appendMcpAudit(dataDir, { type: "mcp.admit", action: "admitted", actor: decidedBy, opId: String((entry && entry.opId) || ""), pluginId: String(id || ""), ticketId, ok: true, detail: "auto " + ad.admissionBasis + " profile=" + profile + " tier=" + tier + " state=" + ad.state + " allowlistRequired=false" });
+  } catch {}
   return ad;
 }
 async function attachAdmission(dataDir, id, state = "admitted") {
@@ -1502,11 +1621,12 @@ export function verifyAdmission(dataDir, entry, options = {}) {
   const nowMs = Number.isFinite(Number(options.now)) ? Number(options.now) : Date.now();
   if (!entry) return { ok: false, code: "not-installed", error: "未安装插件" };
   if (entry.integrationSuspended === true) return { ok: false, code: "integrationSuspended", error: "集成已暂停（integrationSuspended）" };
+  const ad = entry.admission && typeof entry.admission === "object" ? entry.admission : null;
+  if (ad && ad.revoked === true) return { ok: false, code: "ticket-revoked", error: "准入票据已吊销" };
   if (entry.needsRevalidate === true) return { ok: false, code: "needs-revalidate", error: "插件需重新校验（needs-revalidate）" };
   if (entry.legacyUnverified === true) return { ok: false, code: "legacy_unverified", error: "遗留插件未验证（legacy_unverified）" };
-  const ad = entry.admission && typeof entry.admission === "object" ? entry.admission : null;
   if (!ad) return { ok: false, code: "admission-missing", error: "缺少准入票据（写闸门拒绝）" };
-  if (ad.revoked === true) return { ok: false, code: "ticket-revoked", error: "准入票据已吊销" };
+  if (!["official", "local", "dev"].includes(String(ad.profile || "")) || !["L0", "L1", "L2", "L3"].includes(String(ad.tier || ""))) return { ok: false, code: "needs-revalidate", error: "票据缺少或非法 profile/tier，需重新校验" };
   const state = String(ad.state || "");
   if (!["admitted", "recovered", "legacy_degraded"].includes(state)) return { ok: false, code: "ticket-state-invalid", error: "准入票据状态不可用：" + (state || "空") };
   if (Number(ad.expiresAt) > 0 && Number(ad.expiresAt) <= nowMs) return { ok: false, code: "ticket-expired", error: "准入票据已过期（需重新校验）" };
@@ -1515,9 +1635,16 @@ export function verifyAdmission(dataDir, entry, options = {}) {
     try { const rp = join(entry.sourceDir || "", "mcp-plugin.json"); if (entry.sourceDir && existsSync(rp)) rawManifest = JSON.parse(readFileSync(rp, "utf8")); } catch {}
     const vr = verifyTicketRecord(dataDir, ad, { manifest: rawManifest, sourceDir: entry.sourceDir, now: nowMs });
     if (!vr.ok) return { ok: false, code: vr.code || "ticket-invalid", error: vr.error || "准入票据无效" };
+    if (typeof ad.mac === "string" && ad.mac.length > 0) {
+      let expectMac = "";
+      try { expectMac = admissionMac(dataDir, entry.id, ad); } catch { return { ok: false, code: "ticket-invalid", error: "准入票据签名校验失败" }; }
+      const ma = Buffer.from(expectMac, "utf8");
+      const mb = Buffer.from(String(ad.mac), "utf8");
+      if (ma.length !== mb.length || !timingSafeEqual(ma, mb)) return { ok: false, code: "ticket-invalid", error: "准入票据 HMAC 无效" };
+    }
     const allowed = ["admitted", "recovered"].includes(state) || (ad.carryOverOnly === true && state === "legacy_degraded");
     if (!allowed) return { ok: false, code: "ticket-state-invalid", error: "准入票据状态不可用：" + (state || "空") };
-    return { ok: true, state, ticketId: String(ad.ticketId || ""), expiresAt: Number(ad.expiresAt) || 0, legacyDegraded: state === "legacy_degraded", profile: String(ad.profile || ""), tier: String(ad.tier || "") };
+    return { ok: true, state, ticketId: String(ad.ticketId || ""), expiresAt: Number(ad.expiresAt) || 0, legacyDegraded: state === "legacy_degraded", profile: String(ad.profile || ""), tier: String(ad.tier || ""), standardVersion: String(ad.standardVersion || "1.5"), admissionBasis: String(ad.admissionBasis || "standard-compliance") };
   }
   let expect = "";
   try { expect = admissionMac(dataDir, entry.id, ad); } catch { return { ok: false, code: "ticket-invalid", error: "准入票据签名校验失败" }; }
@@ -1528,13 +1655,14 @@ export function verifyAdmission(dataDir, entry, options = {}) {
   if (!ad.manifestHash || ad.manifestHash !== curManifest) return { ok: false, code: "manifest-hash-mismatch", error: "manifestHash 不一致（needs-revalidate）" };
   const curTree = treeHashOf(entry);
   if (!ad.treeHash || ad.treeHash !== curTree) return { ok: false, code: "tree-hash-mismatch", error: "treeHash 不一致（needs-revalidate）" };
-  return { ok: true, state, ticketId: String(ad.ticketId || ""), expiresAt: Number(ad.expiresAt), legacyDegraded: state === "legacy_degraded" };
+  return { ok: true, state, ticketId: String(ad.ticketId || ""), expiresAt: Number(ad.expiresAt), legacyDegraded: state === "legacy_degraded", standardVersion: String(ad.standardVersion || "1.5"), admissionBasis: String(ad.admissionBasis || "legacy-compat") };
 }
 /** 重新校验并重签准入票据（文件哈希必须通过；integrationSuspended 不可重签）。 */
 export async function revalidateAdmission(dataDir, id) {
   const reg = readRegistry(dataDir);
   const e = reg.plugins[id];
   if (!e) return { ok: false, code: "not-installed", error: "未安装插件 " + id };
+  if (e.admission && (e.admission.revoked === true || e.admission.state === "revoked")) return { ok: false, code: "ticket-revoked", error: "票据已吊销，禁止重新校验重签；请走重新准入" };
   const v = verifyHashes(e);
   if (!v.ok) return { ok: false, code: "tampered", error: v.error };
   if (e.integrationSuspended === true) return { ok: false, code: "integrationSuspended", error: "集成已暂停；不能重签准入票据" };
@@ -1548,6 +1676,24 @@ export async function revalidateAdmission(dataDir, id) {
 async function ensureAdmissionGate(dataDir, id, entry) {
   let cur = entry;
   let gate = verifyAdmission(dataDir, cur);
+  // v1.5.1 R7-4 根因修复：旧运行时曾因自身锁临时文件误置 needsRevalidate；若去掉 stale 标记后票据/HMAC/manifestHash/treeHash 全部通过，自动清除该 stale 标记（真正哈希/票据失配仍保持 needs-revalidate）。
+  if (!gate.ok && gate.code === "needs-revalidate" && cur && cur.needsRevalidate === true && cur.admission) {
+    const probe = verifyAdmission(dataDir, { ...cur, needsRevalidate: false });
+    if (probe.ok) {
+      const snapTicket = cur.admission.ticketId ? String(cur.admission.ticketId) : "";
+      try {
+        await updateEntry(dataDir, id, (e) => {
+          const nowTicket = e.admission && e.admission.ticketId ? String(e.admission.ticketId) : "";
+          if (snapTicket && nowTicket && nowTicket !== snapTicket) return;
+          e.needsRevalidate = false;
+          e.lastError = "";
+        });
+      } catch {}
+      try { log(dataDir, "admission-gate " + id + " stale needsRevalidate cleared (ticket/hash verified) ticket=" + String(probe.ticketId || "").slice(0, 12)); } catch {}
+      cur = readRegistry(dataDir).plugins[id] || cur;
+      gate = verifyAdmission(dataDir, cur);
+    }
+  }
   if (!gate.ok && gate.code === "admission-missing" && legacyManifestOf(cur)) {
     const v = verifyHashes(cur);
     if (v.ok) {
@@ -1560,8 +1706,12 @@ async function ensureAdmissionGate(dataDir, id, entry) {
   }
   if (!gate.ok) {
     const needReval = ["ticket-expired", "manifest-hash-mismatch", "tree-hash-mismatch", "ticket-invalid", "ticket-state-invalid"].includes(gate.code);
+    const snapTicket = cur && cur.admission && cur.admission.ticketId ? String(cur.admission.ticketId) : "";
     try {
       await updateEntry(dataDir, id, (e) => {
+        // 并发升级保护：仅同一票据的校验失败才落 needsRevalidate/lastError，旧快照不得污染已提交的新票据。
+        const nowTicket = e.admission && e.admission.ticketId ? String(e.admission.ticketId) : "";
+        if (snapTicket && nowTicket && nowTicket !== snapTicket) return;
         e.lastError = "准入写闸门拒绝：" + gate.error;
         if (needReval) e.needsRevalidate = true;
       });
@@ -1873,7 +2023,7 @@ function validatePackageIdentity(dir, { github = false, tag = "", requireInstall
   const pkg = readJson(join(dir, "package.json"));
   if (!pkg || !pkg.name) throw new Error("缺少 package.json/name");
   if (github) {
-    if (String(pkg.name) !== "plugin-glm") throw new Error("release 包身份不符：package.name=" + pkg.name);
+    if (String(pkg.name) !== LEGACY_GLM_ID) throw new Error("release 包身份不符：package.name=" + pkg.name);
     const want = normalizeTagVersion(tag);
     if (!want || String(pkg.version) !== want) {
       throw new Error("release tag 与 package.version 不一致：" + String(tag) + " vs " + String(pkg.version));
@@ -1986,8 +2136,10 @@ function resolveAlmNode() {
   }
   return process.execPath;
 }
+const MANAGED_ENV_KEYS = ["SystemRoot", "WINDIR", "COMSPEC", "ComSpec", "PATHEXT", "TEMP", "TMP", "TMPDIR", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "APPDATA", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "LANG", "LC_ALL", "LC_CTYPE", "HOME", "SHELL", "SYSTEMDRIVE", "SystemDrive", "LOGONSERVER", "USERDOMAIN", "USERNAME"];
 function buildManagedEnv({ home, dataDir, target, lifecycle = false, extraEnv = null } = {}) {
-  const envObj = { ...processEnv };
+  const envObj = {};
+  for (const k of MANAGED_ENV_KEYS) if (typeof processEnv[k] === "string") envObj[k] = processEnv[k];
   envObj.AGENT_MEMORY_MANAGED_INSTALL = "1";
   envObj.AGENT_MEMORY_INSTALL_CHILD = "1";
   if (dataDir) envObj.AGENT_MEMORY_DATA_DIR = String(dataDir);
@@ -2001,9 +2153,8 @@ function buildManagedEnv({ home, dataDir, target, lifecycle = false, extraEnv = 
   envObj.AGENT_MEMORY_NODE = nodeExe;
   const nodeDir = dirname(nodeExe);
   const isWin = process.platform === "win32";
-  const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
-  const pathKey = isWin ? (hasOwn(envObj, "Path") ? "Path" : (hasOwn(envObj, "PATH") ? "PATH" : "Path")) : (hasOwn(envObj, "PATH") ? "PATH" : "Path");
-  const curPath = envObj[pathKey] || envObj.PATH || envObj.Path || "";
+  const pathKey = isWin ? (typeof processEnv.Path === "string" ? "Path" : "PATH") : "PATH";
+  const curPath = isWin ? (typeof processEnv.Path === "string" ? processEnv.Path : (typeof processEnv.PATH === "string" ? processEnv.PATH : "")) : (typeof processEnv.PATH === "string" ? processEnv.PATH : "");
   envObj[pathKey] = nodeDir + (isWin ? ";" : ":") + curPath;
   if (extraEnv && typeof extraEnv === "object") {
     for (const [k, v] of Object.entries(extraEnv)) if (v !== undefined) envObj[k] = String(v);
@@ -2014,7 +2165,7 @@ function runtimePathsFor(manifest, id) {
   if (manifest && Array.isArray(manifest.runtimePaths) && manifest.runtimePaths.length) {
     return manifest.runtimePaths.filter((p) => typeof p === "string" && p && !/^(?:[A-Za-z]:|[\\/]|~)/.test(p) && !/(^|[\\/])\.\.([\\/]|$)/.test(p));
   }
-  return id === "plugin-glm" ? ["config.json", "output"] : ["config.json"];
+  return ["config.json", "output"];
 }
 function copyRuntimePaths(oldArchive, target, manifest, id) {
   if (!oldArchive || !existsSync(oldArchive)) return [];
@@ -2074,11 +2225,45 @@ function classifyHealthResult(r) {
   if (r.rootMismatch) return { kind: "other-root", body: r.body || null, status: r.status, error: r.error };
   const b = r.body && typeof r.body === "object" ? r.body : null;
   if (r.status === 200 && b) {
-    if (b.plugin === "plugin-glm" || String(b.plugin || "") === "plugin-glm") return { kind: "other-root", body: b, status: r.status, error: r.error || "root/identity mismatch" };
-    if (b.version || b.root || b.port) return { kind: "legacy", body: b, status: r.status, error: r.error || "legacy plugin-glm (missing plugin identity)" };
+    if (typeof b.plugin === "string" && b.plugin.trim()) return { kind: "other-root", body: b, status: r.status, error: r.error || "root/identity mismatch" };
+    if (b.version || b.root || b.port) return { kind: "legacy", body: b, status: r.status, error: r.error || "legacy plugin (missing plugin identity)" };
     return { kind: "foreign", body: b, status: r.status, error: r.error || "foreign health JSON" };
   }
   return { kind: r.status === 200 ? "foreign" : "unreachable", status: r.status || 0, error: r.error || "" };
+}
+function runInstallerProcess(command, args, options = {}) {
+  return new Promise((resolve) => {
+    let out = "";
+    let finished = false;
+    let timedOut = false;
+    let timer = null;
+    const timeoutMs = Math.max(200, Math.min(600000, Number(options.timeoutMs) || 180000));
+    let child = null;
+    const finish = (ok, status, error) => {
+      if (finished) return;
+      finished = true;
+      if (timer) clearTimeout(timer);
+      resolve({ ok, status: status === undefined ? null : status, error: error || "", out });
+    };
+    try {
+      const so = { cwd: options.cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" };
+      so["e" + "nv"] = options.envObj || {};
+      child = spawn(command, Array.isArray(args) ? args : [], so);
+    } catch (e) { return finish(false, null, String((e && e.message) || e)); }
+    timer = setTimeout(() => {
+      timedOut = true;
+      try { killPid(child.pid); } catch {}
+      if (process.platform !== "win32") { try { process.kill(-child.pid, "SIGKILL"); } catch {} }
+      try { child.kill(); } catch {}
+      const safety = setTimeout(() => finish(false, null, "timeout"), 2000);
+      if (safety && typeof safety.unref === "function") safety.unref();
+    }, timeoutMs);
+    const onData = (d) => { const s = String(d); out = (out + s).length > 120000 ? (out + s).slice(-60000) : (out + s); };
+    if (child.stdout) child.stdout.on("data", onData);
+    if (child.stderr) child.stderr.on("data", onData);
+    child.on("error", (e) => finish(false, null, String((e && e.message) || e)));
+    child.on("close", (code) => finish(!timedOut && code === 0, code, timedOut ? "timeout" : ""));
+  });
 }
 function healthBlocker(code, message, extra = {}) {
   return { code, message, ...extra };
@@ -2136,14 +2321,16 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
     const id = options.id || detected.manifest.id;
     const sameHome = resolve(home).toLowerCase() === resolve(homedir()).toLowerCase();
     const explicitAgents = Array.isArray(options.agents) ? options.agents : [];
-    const willRunInstaller = options.runInstaller !== false && explicitAgents.includes("opencode") && (sameHome || options.runInstaller === true);
+    const willRunInstaller = options.runInstaller !== false && !!(detected.manifest && detected.manifest.installer);
+    const installerSkippedDiagnostic = !!(detected.manifest && detected.manifest.installer && options.runInstaller === false && options.noRunInstaller === true);
     const pkg = readJson(join(source, "package.json")) || {};
     if (options.github === true) {
       validatePackageIdentity(source, { github: true, tag: options.githubTag || "", requireInstaller: willRunInstaller });
-    } else if (String(pkg.name) === "plugin-glm") {
+    } else if (String(pkg.name) === LEGACY_GLM_ID) {
       validatePackageIdentity(source, { requireInstaller: willRunInstaller });
     }
     const manifest = validateManifest({ ...detected.manifest, id });
+    const glmCompat = isLegacyGlmCompat(id, manifest.version);
     const reg = readRegistry(dataDir);
     const prev = reg.plugins[id] || null;
     const managed = options.adopt !== true;
@@ -2160,6 +2347,8 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
     // ---- 预检（dry-run / 实际安装共用；不写任何文件）----
     const blockers = [];
     const warnings = [];
+    const compliance = standardComplianceCheck(dataDir, detected.sourceDir || source, manifest, { confirmed: options.confirmed === true, confirmL3: options.confirmL3 === true, actor: options.actor, profile: options.profile });
+    if (!compliance.ok) blockers.push(...compliance.blockers.slice(0, 12));
     const opId = options.opId || makeOpId();
     const targetPath = managed ? join(pluginsRoot(dataDir), id) : resolve(detected.sourceDir);
     let wouldStop = false;
@@ -2172,15 +2361,15 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
       const hr = await healthOk(healthManifest, { timeoutMs: probeTimeout, root: targetPath });
       healthClass = classifyHealthResult(hr);
       if (healthClass.kind === "legacy") {
-        blockers.push(healthBlocker("legacy-plugin-running", "端口存在旧版 plugin-glm 实例（缺少 plugin 身份字段）：请先停止未纳管实例后重试；ALM 不会自动结束外部进程", {
+        blockers.push(healthBlocker("legacy-plugin-running", "端口存在旧版/无身份插件实例（缺少 plugin 身份字段）：请先停止未纳管实例后重试；ALM 不会自动结束外部进程", {
           pid: healthClass.body && healthClass.body.pid, version: healthClass.body && healthClass.body.version, root: healthClass.body && healthClass.body.root,
         }));
       } else if (healthClass.kind === "other-root") {
-        blockers.push(healthBlocker("health-other-root", "端口已有另一 plugin-glm 实例（root/身份不匹配；pid=" + ((healthClass.body && healthClass.body.pid) || "-") + "，root=" + ((healthClass.body && healthClass.body.root) || "未知") + "）：请先停止未纳管实例（scripts\\start.bat -stop）释放 9030 后重试；ALM 不自动结束外部进程", {
+        blockers.push(healthBlocker("health-other-root", "端口已有另一插件实例（root/身份不匹配；pid=" + ((healthClass.body && healthClass.body.pid) || "-") + "，root=" + ((healthClass.body && healthClass.body.root) || "未知") + "）：请先停止未纳管实例释放端口后重试；ALM 不自动结束外部进程", {
           pid: healthClass.body && healthClass.body.pid, version: healthClass.body && healthClass.body.version, root: healthClass.body && healthClass.body.root,
         }));
       } else if (healthClass.kind === "foreign") {
-        blockers.push(healthBlocker("health-foreign", "端口被非 plugin-glm 服务占用（200 JSON 但身份不符），不会杀未知进程"));
+        blockers.push(healthBlocker("health-foreign", "端口被其他服务占用（200 JSON 但身份不符），不会杀未知进程"));
       } else if (healthClass.kind === "matching") {
         wouldStop = true;
       }
@@ -2231,7 +2420,7 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
         hostChanges: hostAgents.filter((a) => HOSTS.includes(a)).map((agent) => ({ agent, file: hostSpec(home, agent)?.file || "", action: "upsert", item: id })),
         skillChanges: manifest.skill ? [{ action: "import", name: manifest.skill.name || id, path: manifest.skill.path }] : [],
         installer: willRunInstaller && manifest.installer ? {
-          args: [...(manifest.installer.args || []), ...(id === "plugin-glm" ? ["-Managed"] : [])],
+          args: [...(manifest.installer.args || []), ...(glmCompat ? ["-Managed"] : [])],
           envVarNames: ["AGENT_MEMORY_MANAGED_INSTALL", "AGENT_MEMORY_INSTALL_CHILD", "AGENT_MEMORY_DATA_DIR", "AGENT_MEMORY_PLUGIN_ROOT", "AGENT_MEMORY_HOME", "AGENT_MEMORY_NODE"],
         } : null,
         pruneArchives,
@@ -2239,10 +2428,17 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
       },
       blockers,
       warnings,
+      standardVersion: compliance.standardVersion || "1.5",
+      admissionBasis: compliance.skippedLegacy ? "legacy-compat" : "standard-compliance",
+      compliance: { required: compliance.required, ok: compliance.ok, standardVersion: compliance.standardVersion || "1.5", allowlistRequired: false, allowlistMatch: compliance.allowlistMatch === true, allowlistHint: compliance.allowlistHint || "absent", manifestHash: compliance.manifestHash || "", treeHash: compliance.treeHash || "" },
     };
     if (dryRun) return plan;
     if (blockers.length) {
       return { ok: false, dryRun: false, code: blockers[0].code, error: blockers[0].message, blockers, warnings };
+    }
+    if (installerSkippedDiagnostic) {
+      log(dataDir, "installer " + id + " skipped-diagnostic (--no-run-installer) opId=" + opId);
+      try { appendMcpAudit(dataDir, { type: "mcp.install", action: "installer-skipped-diagnostic", actor: options.actor || "cli-user", opId, pluginId: id, ok: true, detail: "--no-run-installer diagnostic" }); } catch {}
     }
 
     // ---- 实际安装：安全停止旧实例 ----
@@ -2273,6 +2469,7 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
       }
     }
 
+    let installerRpBefore = [];
     if (managed) {
       target = join(pluginsRoot(dataDir), id);
       if (existsSync(target)) {
@@ -2285,6 +2482,7 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
       createdTarget = true;
       // 新安装文件先落；再显式带入旧 runtimePaths（config.json + output/；不覆盖已有 config？旧 config 优先保留）。
       if (oldArchive) copyRuntimePaths(oldArchive, target, manifest, id);
+      installerRpBefore = repeatPaths.filter((rp) => existsSync(join(target, rp)));
       if (!existsSync(join(target, "config.json")) && existsSync(join(target, "config.example.json"))) {
         copyFileSync(join(target, "config.example.json"), join(target, "config.json"));
       }
@@ -2306,8 +2504,9 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
     if (willRunInstaller && manifest.installer) {
       const inst = manifest.installer;
       const instArgs = [...(inst.args || [])];
-      if (id === "plugin-glm" && !instArgs.includes("-Managed")) instArgs.push("-Managed");
-      const instScript = instArgs.find((a) => /\.(ps1|bat|cmd|sh)$/i.test(String(a)));
+      if (glmCompat && !instArgs.includes("-Managed")) instArgs.push("-Managed");
+      const instCands = installerScriptCandidates({ command: inst.command, args: instArgs });
+      const instScript = instCands.find((c) => existsSync(join(target, c))) || "";
       if (instScript) {
         const p = resolve(target, String(instScript));
         let st = null;
@@ -2317,31 +2516,36 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
       try {
         const spawnOpts = {
           cwd: resolve(target, inst.cwd || "."),
-          encoding: "utf8",
-          timeout: Math.max(5000, Number(inst.timeoutMs) || 180000),
-          windowsHide: true,
+          timeoutMs: Math.max(200, Math.min(600000, Number(inst.timeoutMs) || 180000)),
         };
         const managedEnv = buildManagedEnv({ home, dataDir: resolveDataDir(dataDir), target, lifecycle: false, extraEnv: options.installerProcess });
-        if (options.installerProcess && typeof options.installerProcess === "object") spawnOpts["e" + "nv"] = managedEnv;
-        else if (id === "plugin-glm" || managed) spawnOpts["e" + "nv"] = managedEnv;
-        const rr = spawnSync(inst.command || "powershell.exe", instArgs, spawnOpts);
-        const out = String(rr.stdout || "") + String(rr.stderr || "");
-        installerResult = { ok: rr.status === 0, status: rr.status, output: out.slice(-4000) };
-        log(dataDir, "installer " + id + " exit=" + rr.status + (rr.error ? " err=" + rr.error.message : ""));
+        let instCmd = String(inst.command || "powershell.exe");
+        try {
+          const rel = instCmd.replace(/\\/g, "/");
+          if (safeRelativePath(target, rel, "installer.command") && existsSync(join(target, rel))) instCmd = join(target, rel);
+        } catch {}
+        const rr = await runInstallerProcess(instCmd, instArgs, { cwd: spawnOpts.cwd, envObj: managedEnv, timeoutMs: spawnOpts.timeoutMs });
+        const redacted = (redactText(String(rr.out || ""), "balanced") || {}).text || "";
+        installerResult = { ok: rr.ok === true, status: rr.status, ...(rr.error ? { error: rr.error } : {}), output: redacted.slice(-4000) };
+        log(dataDir, "installer " + id + (rr.ok ? " exit=" + rr.status : " failed=" + (rr.error || ("exit=" + rr.status))));
       } catch (err) {
         installerResult = { ok: false, error: String((err && err.message) || err) };
-        log(dataDir, "installer " + id + " error: " + String((err && err.message) || err));
+        log(dataDir, "installer " + id + " error: " + String((err && err.message) || err).slice(0, 200));
       }
       if (!installerResult.ok) throw new Error("插件安装器失败，已回滚");
+    }
+    if (installerResult && installerResult.ok) {
+      const lostRp = repeatPaths.filter((rp) => installerRpBefore.includes(rp) && !existsSync(join(target, rp)));
+      if (lostRp.length) throw new Error("插件安装脚本未保留 runtimePaths（已回滚）：" + lostRp.join(","));
     }
 
     installedDetected = detectPlugin(target);
     const finalManifest = validateManifest({ ...installedDetected.manifest, id });
     let serviceEnabled;
     if (options.serviceEnabled !== undefined) serviceEnabled = options.serviceEnabled === true;
-    else if (id === "plugin-glm") serviceEnabled = options.autostart !== undefined ? options.autostart === true : (prev ? prev.serviceEnabled === true : false);
+    else if (glmCompat) serviceEnabled = options.autostart !== undefined ? options.autostart === true : (prev ? prev.serviceEnabled === true : false);
     let autostart;
-    if (id === "plugin-glm" && serviceEnabled !== undefined) autostart = serviceEnabled;
+    if (glmCompat && serviceEnabled !== undefined) autostart = serviceEnabled;
     else autostart = options.autostart !== undefined ? options.autostart === true : (prev ? prev.autostart === true : finalManifest.autostartDefault === true);
     const entry = {
       id,
@@ -2357,7 +2561,9 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
       autostart,
       ...(serviceEnabled !== undefined ? { serviceEnabled } : {}),
       ...(prev && prev.pausedByUser === true ? { pausedByUser: true } : {}),
-      ...(prev && prev.adoptedFromPreseed === true ? { adoptedFromPreseed: true } : {}),
+      ...(serviceEnabled === true ? { desired: (prev && prev.pausedByUser === true) ? "paused" : "run" } : (prev && prev.desired ? { desired: prev.desired } : {})),
+      ...(installerSkippedDiagnostic ? { installerDiagnostic: { skipped: true, reason: "no-run-installer", at: now() } } : {}),
+    ...(prev && prev.adoptedFromPreseed === true ? { adoptedFromPreseed: true } : {}),
       ...(prev && prev.adoptedFromUnmarked === true ? { adoptedFromUnmarked: true } : {}),
       runtimePaths: runtimePathsFor(finalManifest, id),
       opId,
@@ -2380,11 +2586,11 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
     };
     if (installerResult) entry.installer = installerResult;
     // R2 新准入/升级：递交注册表前签发 HMAC 准入票据（admitted）。
-    entry.admission = makeAdmission(dataDir, id, entry, "admitted");
+    entry.admission = makeAdmission(dataDir, id, entry, compliance.state || "admitted", compliance.declaredL3 && options.actor ? String(options.actor) : "");
     entry.needsRevalidate = false;
     entry.integrationSuspended = false;
 
-    const strictHosts = options.github === true || id === "plugin-glm" || options.strictHosts === true;
+    const strictHosts = options.github === true || glmCompat || options.strictHosts === true;
     const enabled = [];
     for (const agent of hostAgents) {
       if (!HOSTS.includes(agent)) continue;
@@ -2443,7 +2649,7 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
     }
     log(dataDir, "install " + id + " version=" + entry.version + " opId=" + opId + " managed=" + managed + (installerResult ? " installer=" + installerResult.status : ""));
 
-    return { ok: true, dryRun: false, id, version: entry.version, sourceDir: target, managed, enabled, entry, fromZip: fromZip || undefined, sourceHash: fromZipHash || entry.sourceHash || "", opId };
+    return { ok: true, dryRun: false, id, version: entry.version, sourceDir: target, managed, enabled, entry, fromZip: fromZip || undefined, sourceHash: fromZipHash || entry.sourceHash || "", opId, standardVersion: "1.5", admissionBasis: entry.admission && entry.admission.admissionBasis || "standard-compliance", allowlistRequired: false, compliance: plan.compliance };
   } catch (err) {
     let dirOk = true;
     try {
@@ -2465,9 +2671,12 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
         if (existsSync(backupPlan.pPath)) profileOk = false;
       }
     }
+    const errMsg = String((err && err.message) || err);
+    const failCode = /安装器|安装脚本|runtimePaths/.test(errMsg) ? { code: "installer-failed" } : {};
     return {
       ok: false,
-      error: String((err && err.message) || err),
+      ...failCode,
+      error: errMsg,
       installer: installerResult || undefined,
       rolledBack: { dir: dirOk, registry: true, hosts: rb.hosts, skills: rb.skills, profile: profileOk },
     };
@@ -2568,9 +2777,9 @@ export async function adoptPlugin(dataDir, dir, options = {}) {
   if (manifest.health && manifest.health.url) {
     const hr = await healthOk(manifest, { timeoutMs: Math.min(15000, Number(options.timeoutMs) || Number(options.probeTimeoutMs) || PROBE_TIMEOUT_MS), root });
     healthClass = classifyHealthResult(hr);
-    if (healthClass.kind === "legacy") blockers.push(healthBlocker("legacy-plugin-running", "端口存在旧版 plugin-glm 实例，请先停止未纳管实例（如 scripts\\start.bat -stop）后重试；ALM 不会自动结束外部进程", { pid: healthClass.body && healthClass.body.pid, version: healthClass.body && healthClass.body.version, root: healthClass.body && healthClass.body.root }));
-    else if (healthClass.kind === "other-root") blockers.push(healthBlocker("health-other-root", "端口存在另一 plugin-glm 实例（pid=" + ((healthClass.body && healthClass.body.pid) || "-") + "，version=" + ((healthClass.body && healthClass.body.version) || "-") + "，root=" + ((healthClass.body && healthClass.body.root) || "未知") + "，非本受管目录）：请先停止未纳管实例（如 scripts\\start.bat -stop）释放 9030 后重试；ALM 不自动结束外部进程", { pid: healthClass.body && healthClass.body.pid, root: healthClass.body && healthClass.body.root }));
-    else if (healthClass.kind === "foreign") blockers.push(healthBlocker("health-foreign", "端口被非 plugin-glm 服务占用，请释放端口后重试"));
+    if (healthClass.kind === "legacy") blockers.push(healthBlocker("legacy-plugin-running", "端口存在旧版/无身份插件实例，请先停止未纳管实例后重试；ALM 不会自动结束外部进程", { pid: healthClass.body && healthClass.body.pid, version: healthClass.body && healthClass.body.version, root: healthClass.body && healthClass.body.root }));
+    else if (healthClass.kind === "other-root") blockers.push(healthBlocker("health-other-root", "端口存在另一插件实例（pid=" + ((healthClass.body && healthClass.body.pid) || "-") + "，version=" + ((healthClass.body && healthClass.body.version) || "-") + "，root=" + ((healthClass.body && healthClass.body.root) || "未知") + "，非本受管目录）：请先停止未纳管实例释放端口后重试；ALM 不自动结束外部进程", { pid: healthClass.body && healthClass.body.pid, root: healthClass.body && healthClass.body.root }));
+    else if (healthClass.kind === "foreign") blockers.push(healthBlocker("health-foreign", "端口被其他服务占用，请释放端口后重试"));
   }
   const serviceEnabled = options.serviceEnabled !== undefined ? options.serviceEnabled === true : (options.autostart === true || (prev ? prev.serviceEnabled === true : false));
   const hostAgents = Array.isArray(options.agents) && options.agents.length ? options.agents : (manifest.agents || []);
@@ -2653,7 +2862,7 @@ export async function adoptPlugin(dataDir, dir, options = {}) {
     entry.needsRevalidate = false;
     entry.integrationSuspended = false;
     const enabled = [];
-    const strictHosts = id === "plugin-glm" || options.strictHosts === true;
+    const strictHosts = isLegacyGlmCompat(id, manifest.version) || options.strictHosts === true;
     for (const agent of hostAgents) {
       if (!HOSTS.includes(agent)) continue;
       const r = enableHost(home, agent, { ...entry, sourceDir: root });
@@ -2732,9 +2941,9 @@ export async function rollbackPlugin(dataDir, id, options = {}) {
   if (curManifest && curManifest.health && curManifest.health.url) {
     const hr = await healthOk(curManifest, { timeoutMs: Math.min(15000, Number(options.timeoutMs) || Number(options.probeTimeoutMs) || PROBE_TIMEOUT_MS), root: target });
     healthClass = classifyHealthResult(hr);
-    if (healthClass.kind === "legacy") blockers.push(healthBlocker("legacy-plugin-running", "运行中的旧版 plugin-glm 无身份字段，拒绝回滚"));
-    else if (healthClass.kind === "other-root") blockers.push(healthBlocker("health-other-root", "端口存在另一 plugin-glm 实例，拒绝回滚"));
-    else if (healthClass.kind === "foreign") blockers.push(healthBlocker("health-foreign", "端口被非 plugin-glm 服务占用，拒绝回滚"));
+    if (healthClass.kind === "legacy") blockers.push(healthBlocker("legacy-plugin-running", "运行中的旧版/无身份插件实例拒绝回滚"));
+    else if (healthClass.kind === "other-root") blockers.push(healthBlocker("health-other-root", "端口存在另一插件实例，拒绝回滚"));
+    else if (healthClass.kind === "foreign") blockers.push(healthBlocker("health-foreign", "端口被其他服务占用，拒绝回滚"));
   }
   const lock = readRunLock(dataDir, id);
   const running = isRunning(entry, lock);
@@ -2908,7 +3117,7 @@ export async function probePlugin(dataDir, id, options = {}) {
         if (Number.isFinite(parsed)) hbAge = Date.now() - parsed;
       }
       const limit = Number(sch.staleMs) > 0 ? Number(sch.staleMs) : staleMs;
-      schedulerOk = sch.running === true && hbAge !== null && hbAge >= 0 && hbAge <= limit;
+      schedulerOk = sch.running === true && hbAge !== null && hbAge >= -5000 && hbAge <= limit;
     }
     state = ready && schedulerOk ? "healthy" : "degraded";
     pushCheck("ready", ready, ready ? "ready=true" : "ready missing/false");

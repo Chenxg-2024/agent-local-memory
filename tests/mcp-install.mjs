@@ -72,20 +72,20 @@ try {
   // 真实本地 zip：首次安装 → 自定义 config → force 重装保留 config
   const data = join(base, "data");
   const home = join(base, "home");
-  const first = await installPlugin(data, localZip, { home, agents: ["opencode"], runInstaller: false, confirmed: true });
+  const first = await installPlugin(data, localZip, { profile: "local", home, agents: ["opencode"], runInstaller: false, confirmed: true });
   check("本地 zip 首次安装", first.ok === true, first.error || "");
   const cfgPath = join(data, "mcp-plugins", "plugin-glm", "config.json");
   const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
   cfg.mcpPort = 19099;
   writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n", "utf8");
-  const second = await installPlugin(data, localZip, { home, agents: ["opencode"], runInstaller: false, confirmed: true, force: true });
+  const second = await installPlugin(data, localZip, { profile: "local", home, agents: ["opencode"], runInstaller: false, confirmed: true, force: true });
   const cfg2 = JSON.parse(readFileSync(cfgPath, "utf8"));
   check("升级保留自定义 config", second.ok === true && cfg2.mcpPort === 19099, JSON.stringify({ ok: second.ok, port: cfg2.mcpPort }));
 
   // commit 失败回滚
   const cdata = join(base, "cdata");
   const chome = join(base, "chome");
-  const commitFail = await installPlugin(cdata, localZip, {
+  const commitFail = await installPlugin(cdata, localZip, { profile: "local",
     home: chome, agents: ["opencode"], runInstaller: false, confirmed: true,
     commitRegistryImpl: async () => { throw new Error("commit-fail"); },
   });
@@ -96,7 +96,7 @@ try {
   const ldata = join(base, "ldata");
   mkdirSync(ldata, { recursive: true });
   writeFileSync(join(ldata, "mcp-install.lock"), JSON.stringify({ pid: process.pid, at: new Date().toISOString(), heartbeat: Date.now() }) + "\n", "utf8");
-  const busy = await installPlugin(ldata, localZip, { home: join(base, "lhome"), agents: [], runInstaller: false, confirmed: true });
+  const busy = await installPlugin(ldata, localZip, { profile: "local", home: join(base, "lhome"), agents: [], runInstaller: false, confirmed: true });
   try { rmSync(join(ldata, "mcp-install.lock"), { force: true }); } catch {}
   check("install mutex 拒绝并发", busy.ok === false && busy.busy === true, JSON.stringify(busy));
 
@@ -104,7 +104,7 @@ try {
     const fdata = join(base, "fdata");
     const fhome = join(base, "fhome");
     const bad = makeGlm(join(base, "bad-installer"), "0.0.1", { failInstaller: true, port: 19003 });
-    const fr = await installPlugin(fdata, bad, { home: fhome, agents: ["opencode"], runInstaller: true, confirmed: true, github: true, githubTag: "v0.0.1" });
+    const fr = await installPlugin(fdata, bad, { profile: "local", home: fhome, agents: ["opencode"], runInstaller: true, confirmed: true, github: true, githubTag: "v0.0.1" });
     check("installer 失败回滚", fr.ok === false && fr.rolledBack && fr.rolledBack.dir === true && !existsSync(join(fdata, "mcp-plugins", "plugin-glm")) && !readRegistry(fdata).plugins["plugin-glm"], JSON.stringify({ ok: fr.ok, rb: fr.rolledBack, err: fr.error }));
   } else {
     check("installer 失败回滚（非 Windows 跳过）", true, "skip");

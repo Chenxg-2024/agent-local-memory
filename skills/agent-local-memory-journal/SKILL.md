@@ -1,7 +1,7 @@
 ---
 name: agent-local-memory-journal
 description: 本机跨 agent 持久记忆：项目/全局分域、记忆分级 P0–P6（P0 铁律置顶注入；P1–P4 每轮有资格按需相关性召回；P5/P6 不自动注入）、蒸馏阶梯 P4 明细→P3 要点→P2 专题→P1 规律→P0 铁律（蒸馏产物只落项目域，P0 仅候选/用户确认）、相似记忆合并蒸馏（GUI 勾选/CLI merge）、事实层不衰减、关键词+向量混合召回、结构化版本与两跳实体、Web GUI、autoGui 自启动、MEMORY.md 摘要、备份与自愈、Hindsight bank 发现。适用于 OpenCode / WorkBuddy / Codex / Hermes / Pi / Loomy 及任何支持 MCP 或 shell 的 agent。需要跨会话记住事情、沉淀长期事实、检索历史上下文、迁移 Hindsight 记忆或排查记忆问题时使用。
-version: 1.5.13
+version: 1.5.14
 platforms: [windows, linux, macos]
 metadata:
   hermes:
@@ -273,7 +273,7 @@ memory recover --yes          # 从最新备份恢复
 
 ## 10. 排障
 
-- alm-mcp-v1 v1.4 准入/票据/测试通道：`memory mcp validate/admit/tools/ticket/pause/resume/upgrade`、`test-token/test/reconcile/revalidate/ops`；`GET /api/mcp-plugins/capabilities` 握手（standardVersion 1.4/productVersion 1.5.13/features.pauseResume/apiTestChannel）；清单 `pauseMode`/`pauseLevel`；`legacy_degraded` 仅保证不再派发新任务、在途任务可能丢失；API 测试通道 `api-test-channel` 走一次性 HMAC testToken：`POST /api/mcp-admission/test`、`GET /api/mcp-admission/test/{testId}`（六套件、fail-closed）；票据存 `dataDir/mcp-admissions.json`，审计 `logs/mcp-audit.jsonl`，升级/回滚 journal `logs/mcp-ops.jsonl`；准入阻断退出码 8、确认缺失 7、运行期 9、策略/占用 6。
+- alm-mcp-v1 v1.5 准入/票据/测试通道（2026-12-21）：`memory mcp validate/admit/tools/ticket/pause/resume/upgrade`、`test-token/test/reconcile/revalidate/ops`；`GET /api/mcp-plugins/capabilities` 握手（`standardVersion:"1.5"`/`productVersion:"1.5.14"`/`standardFeatures` 含 `standard-compliance-admission`/`features.pauseResume`/`apiTestChannel`）；`official` 改为标准合规自动准入：校验通过即自动签发 HMAC 票据（`admissionBasis:"standard-compliance"`），L0–L2 自动、L3 仍显式确认；allowlist 仅可选信任提示、不再阻断；`validate/admit` 默认 `official`，`admit` 对 official L0–L2 无需 `--yes`；清单 `pauseMode`/`pauseLevel` 等 v1.4 字段保持兼容；`legacy_degraded` 仅保证不再派发新任务、在途任务可能丢失；API 测试通道 `api-test-channel` 走一次性 HMAC testToken：`POST /api/mcp-admission/test`、`GET /api/mcp-admission/test/{testId}`（六套件、fail-closed）；票据存 `dataDir/mcp-admissions.json`，审计 `logs/mcp-audit.jsonl`，升级/回滚 journal `logs/mcp-ops.jsonl`；准入阻断退出码 8、确认缺失 7、运行期 9、策略/占用 6；`source-not-allowlisted` 不再产生。
 - Rust 回归/自检/版本一致性：`tools/alm-fastcheck/alm-fastcheck.exe`（`selfcheck/consistency/regress/fix/clean/bench`）；自检不通过按实际退出码处理，不用 fix 改历史记录/测试期望。
 - Rust 网关/Node 根因治理排障：`/health` 与 `/api/runtime` 看 `nodeGuard{rssMB,heapUsedMB,softMB,hardMB,memoryState,restarts,restartMode,eventLoopLagMs}` 与 `backend.stateAgeMs`（从快照 `computedAt` 起算，>200ms 陈旧、>2000ms 不可达）；`nodeMemoryRestartMode` 默认 `warn-only`（`hard-warn` 只审计 `node.memory.hard`），切 `restart` 前须真机稳态 RSS<512MB 且沙箱硬重启用例通过；`restart-blocked` 为重启风暴只读降级（写 503 `backend-restarting`，读与热快照可用）；换代/取消审计 `node.restart.recovered`/`node.restart.canceled`/`node.restart.pid-restored`，插件跨重启用 `reconcilePlugins` 对账不重拉；`/api/gateway/snapshot` 仅本机直连，经网关访问 404。
 

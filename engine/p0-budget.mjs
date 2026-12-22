@@ -1,6 +1,8 @@
 // 1.5.0：P0 铁律 token 预算。纯函数，不依赖 tokenizer。
 // 口径：CJK 1 token/字；非 CJK 4 字符/token；每条规则另加 8 token 结构开销。
 export const P0_BUDGET_TOKENS = 2400;
+export const P0_BUDGET_MIN = 200;
+export const P0_BUDGET_MAX = 20000;
 
 const CJK_RANGES = [
   [0x3400, 0x4dbf],

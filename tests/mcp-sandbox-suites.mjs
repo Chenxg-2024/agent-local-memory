@@ -30,9 +30,11 @@ function makeFixture(base, id, port, opts = {}) {
   write(join(src, "scripts", "pause.mjs"), httpScript("/__pause"));
   write(join(src, "scripts", "resume.mjs"), httpScript("/__resume"));
   write(join(src, "scripts", "stop.mjs"), `import { readFileSync, writeFileSync, mkdirSync, unlinkSync, existsSync } from "node:fs"; import { fileURLToPath } from "node:url"; import { dirname } from "node:path"; const ROOT=dirname(dirname(fileURLToPath(import.meta.url))); ${queue ? 'try{mkdirSync(ROOT+"/output",{recursive:true}); writeFileSync(ROOT+"/output/queue.json", JSON.stringify({version:1,tasks:[]}), "utf8");}catch{}' : ""} let pid=0; try{pid=Number(readFileSync(ROOT+"/server.pid","utf8"))}catch{} if(pid>0){try{process.kill(pid)}catch{}} try{if(existsSync(ROOT+"/server.pid")) unlinkSync(ROOT+"/server.pid")}catch{} process.exit(0);\n`);
+  const startRel = failStart ? "scripts/missing-start.mjs" : "scripts/server.mjs";
+  if (failStart) write(join(src, startRel), "process.exit(1);\n");
   const lc = {
-    start: { command: process.execPath, args: [failStart ? "scripts/missing-start.mjs" : "scripts/server.mjs"], cwd: ".", timeoutMs: 5000 },
-    stop: { command: process.execPath, args: ["scripts/stop.mjs"], cwd: ".", timeoutMs: 4000 },
+    start: { command: process.execPath, args: [startRel], cwd: ".", timeoutMs: 5000, sha256: sha256File(join(src, startRel)) },
+    stop: { command: process.execPath, args: ["scripts/stop.mjs"], cwd: ".", timeoutMs: 4000, sha256: sha256File(join(src, "scripts", "stop.mjs")) },
   };
   const manifest = {
     schema: 1, id, name: id, version: "1.0.0", transport: "remote",

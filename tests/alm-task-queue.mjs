@@ -66,8 +66,8 @@ function makeNativeFixture(base, id, port) {
     url: `http://127.0.0.1:${port}/mcp`,
     health: { type: "http", url: `http://127.0.0.1:${port}/health`, expect: 200, sameOrigin: true, expectBody: { plugin: id } },
     lifecycle: {
-      start: { command: process.execPath, args: ["scripts/server.mjs"], cwd: ".", timeoutMs: 8000 },
-      stop: { command: process.execPath, args: ["scripts/stop.mjs"], cwd: ".", timeoutMs: 5000 },
+      start: { command: process.execPath, args: ["scripts/server.mjs"], cwd: ".", timeoutMs: 8000, sha256: sha256File(join(src, "scripts", "server.mjs")) },
+      stop: { command: process.execPath, args: ["scripts/stop.mjs"], cwd: ".", timeoutMs: 5000, sha256: sha256File(join(src, "scripts", "stop.mjs")) },
       pause: { command: process.execPath, args: ["scripts/pause.mjs"], cwd: ".", timeoutMs: 5000, sha256: sha256File(join(src, "scripts", "pause.mjs")) },
       resume: { command: process.execPath, args: ["scripts/resume.mjs"], cwd: ".", timeoutMs: 5000, sha256: sha256File(join(src, "scripts", "resume.mjs")) },
     },

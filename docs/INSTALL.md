@@ -45,6 +45,11 @@ Common flags:
 
 To switch back to the bundled runtime: rerun the installer with `-UseBundledNode`.
 
+### Upgrading to 1.5.14
+
+- After upgrade, `memory --version` reports `1.5.14`; `memory doctor --json` and `memory logs status --json` should pass.
+- 1.5.14 adds alm-mcp-v1 v1.5 standard-compliance auto admission (including the v1.5.1 errata tightening), generic installer contract hardening, P0 merge preview and parameter classification; 1.5.13 defaults remain (`autoConclusion=off`, global scope keeps P0 only, non-P0 global writes require explicit confirmation).
+
 ### Upgrading to 1.5.13
 
 - The installer backs up the previous runtime before replacing it and keeps all existing memory data in `~/.agent-memory`.

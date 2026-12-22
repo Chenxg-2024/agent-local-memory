@@ -3,7 +3,8 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { detectPlugin, installPlugin, listPlugins, setAgents, setAutostart, setGlobalEnabled, autostartPlugins, startPlugin, uninstallPlugin, readRegistry } from "../engine/mcp-plugins.mjs";
+import { detectPlugin, installPlugin, listPlugins, setAgents, setAutostart, setGlobalEnabled, autostartPlugins, startPlugin, uninstallPlugin, readRegistry, verifyAdmission } from "../engine/mcp-plugins.mjs";
+import { verifyTicketRecord } from "../engine/mcp-admission.mjs";
 import { getSkill } from "../engine/skill-registry.mjs";
 
 let fail = 0;
@@ -33,8 +34,18 @@ try {
   const d = detectPlugin(src);
   check("识别 id/version/transport", d.manifest.id === "mcp-demo" && d.manifest.version === "9.9.9" && d.manifest.transport === "remote", JSON.stringify({ id: d.manifest.id, v: d.manifest.version, t: d.manifest.transport }));
   check("识别 skill", !!d.manifest.skill && d.manifest.skill.path.includes("SKILL.md"), JSON.stringify(d.manifest.skill));
-  const ins = await installPlugin(data, src, { home, agents: ["opencode", "pi"], autostart: false, confirmed: true });
+  const ins = await installPlugin(data, src, { profile: "local", home, agents: ["opencode", "pi"], autostart: false, confirmed: true });
   check("安装成功", ins.ok && ins.id === "mcp-demo", JSON.stringify(ins).slice(0, 160));
+  const adm0 = (readRegistry(data).plugins["mcp-demo"] || {}).admission || {};
+  const audit0 = existsSync(join(data, "logs", "mcp-audit.jsonl")) ? readFileSync(join(data, "logs", "mcp-audit.jsonl"), "utf8") : "";
+  const store0 = existsSync(join(data, "mcp-admissions.json")) ? JSON.parse(readFileSync(join(data, "mcp-admissions.json"), "utf8")) : { tickets: {} };
+  check("自动准入票据含 profile/tier/自动 actor，持久化并写审计", !!adm0.ticketId && adm0.profile === "local" && adm0.tier === "L2" && adm0.admissionBasis === "legacy-compat" && adm0.decidedBy === "alm-standard-auto" && !!store0.tickets[adm0.ticketId] && audit0.includes(adm0.ticketId) && readRegistry(data).plugins["mcp-demo"].desired === undefined, JSON.stringify({ ticketId: adm0.ticketId, profile: adm0.profile, tier: adm0.tier, basis: adm0.admissionBasis, stored: !!store0.tickets[adm0.ticketId], audit: audit0.includes(adm0.ticketId), desired: readRegistry(data).plugins["mcp-demo"].desired }));
+  const regEntry0 = readRegistry(data).plugins["mcp-demo"];
+  let vt0 = { ok: false, code: "not-run" };
+  try { vt0 = verifyTicketRecord(data, regEntry0.admission, { manifest: JSON.parse(readFileSync(join(ins.sourceDir, "mcp-plugin.json"), "utf8")), sourceDir: ins.sourceDir }); } catch (e) { vt0 = { ok: false, code: String(e && e.message || e) }; }
+  const va0 = verifyAdmission(data, regEntry0);
+  const vaFuture = verifyAdmission(data, regEntry0, { now: Date.now() + 10 * 365 * 24 * 3600 * 1000 });
+  check("makeAdmission 与 verifyTicketRecord 统一 HMAC/哈希口径并可过 verifyAdmission（不过期）", /^[a-f0-9]{64}$/.test(String(adm0.hmac || "")) && /^[a-f0-9]{64}$/.test(String(adm0.mac || "")) && adm0.allowlistRequired === false && adm0.expiresAt === 0 && vt0.ok === true && va0.ok === true && va0.profile === "local" && va0.tier === "L2" && vaFuture.ok === true, JSON.stringify({ hmac: !!adm0.hmac, mac: !!adm0.mac, exp: adm0.expiresAt, vt: vt0.ok, vtc: vt0.code || vt0.error || "", va: va0.ok, vac: va0.code || va0.error || "", vf: vaFuture.ok }));
   const oc = readFileSync(join(home, ".config", "opencode", "opencode.json"), "utf8");
   check("OpenCode 写入", oc.includes("mcp-demo") && oc.includes("remote"), oc.slice(0, 200));
   check("JSONC 注释保留", oc.includes("keep this comment"), oc.slice(0, 200));
@@ -65,7 +76,7 @@ try {
   writeFileSync(skillFile, readFileSync(skillFile, "utf8") + "\ntampered\n", "utf8");
   const start = await startPlugin(data, "mcp-demo");
   check("篡改哈希拒绝启动", start.ok === false && start.tampered === true, JSON.stringify(start));
-  const un = await uninstallPlugin(data, "mcp-demo", { home });
+  const un = await uninstallPlugin(data, "mcp-demo", { profile: "local", home });
   check("卸载归档", un.ok === true, JSON.stringify(un));
   check("注册表已移除", !readRegistry(data).plugins["mcp-demo"]);
 
@@ -75,7 +86,7 @@ try {
   if (zr.status === 0 && existsSync(zip)) {
     const zdata = join(base, "zipdata");
     const zhome = join(base, "ziphome");
-    const zi = await installPlugin(zdata, zip, { home: zhome, agents: [], confirmed: true });
+    const zi = await installPlugin(zdata, zip, { profile: "local", home: zhome, agents: [], confirmed: true });
     const zreg = readRegistry(zdata);
     const zentry = zreg.plugins["mcp-demo"];
     check("ZIP 自动解压安装", zi.ok && zi.fromZip === zip && !!zentry, JSON.stringify({ ok: zi.ok, fromZip: zi.fromZip, id: zi.id }));
@@ -83,9 +94,9 @@ try {
     check("ZIP 原件归档", !!zentry && !!zentry.sourceArchive && existsSync(zentry.sourceArchive), zentry && zentry.sourceArchive || "");
     const { createHash } = await import("node:crypto");
     const zipHash = createHash("sha256").update(readFileSync(zip)).digest("hex");
-    const zi2 = await installPlugin(join(base, "zipdata2"), zip, { home: join(base, "ziphome2"), agents: [], confirmed: true, expectedHash: zipHash });
+    const zi2 = await installPlugin(join(base, "zipdata2"), zip, { profile: "local", home: join(base, "ziphome2"), agents: [], confirmed: true, expectedHash: zipHash });
     check("ZIP 正确 expectedHash 放行", zi2.ok === true && zi2.sourceHash === zipHash, JSON.stringify({ ok: zi2.ok, hash: zi2.sourceHash }));
-    const bad = await installPlugin(join(base, "zipdata3"), zip, { home: join(base, "ziphome3"), agents: [], confirmed: true, expectedHash: "deadbeef" });
+    const bad = await installPlugin(join(base, "zipdata3"), zip, { profile: "local", home: join(base, "ziphome3"), agents: [], confirmed: true, expectedHash: "deadbeef" });
     check("ZIP 错误 expectedHash 拒绝", bad.ok === false, JSON.stringify(bad));
     const staging3 = join(base, "zipdata3", "mcp-plugins", "_staging");
     check("失败后 staging 无残留", !existsSync(staging3) || readdirSync(staging3).length === 0, staging3);

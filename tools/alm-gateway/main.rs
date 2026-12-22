@@ -472,7 +472,7 @@ fn handle(mut stream: TcpStream, cfg: Config, snap: Arc<RwLock<Snapshot>>, curre
             let age = if has { snapshot_age_ms(&s) } else { 999999 };
             (age, has && age <= 2000)
         };
-        let body = format!("{{\"ok\":true,\"name\":\"agent-memory\",\"version\":\"1.5.13\",\"server\":\"rust\",\"executor\":\"rust\",\"auth\":{},\"port\":{},\"pid\":{},\"backend\":{{\"reachable\":{},\"stateAgeMs\":{}}}}}",
+        let body = format!("{{\"ok\":true,\"name\":\"agent-memory\",\"version\":\"1.5.14\",\"server\":\"rust\",\"executor\":\"rust\",\"auth\":{},\"port\":{},\"pid\":{},\"backend\":{{\"reachable\":{},\"stateAgeMs\":{}}}}}",
             if cfg.no_auth { "false" } else { "true" }, listen_port, std::process::id(), if backend_ok { "true" } else { "false" }, age);
         RESP_KEEP.with(|c| c.set(client_keep));
         respond(&mut stream, 200, "application/json; charset=utf-8", body.as_bytes(), "");
@@ -494,7 +494,7 @@ fn handle(mut stream: TcpStream, cfg: Config, snap: Arc<RwLock<Snapshot>>, curre
         return;
     }
     if method == "GET" && path == "/api/runtime" {
-        let (body, age, cta) = { let s = snap.read().unwrap(); (if s.runtime.is_empty() { r#"{"ok":true,"version":"1.5.13","server":"rust"}"#.to_string() } else { s.runtime.clone() }, snapshot_age_ms(&s), s.computed_at_ms) };
+        let (body, age, cta) = { let s = snap.read().unwrap(); (if s.runtime.is_empty() { r#"{"ok":true,"version":"1.5.14","server":"rust"}"#.to_string() } else { s.runtime.clone() }, snapshot_age_ms(&s), s.computed_at_ms) };
         RESP_KEEP.with(|c| c.set(client_keep));
         respond(&mut stream, 200, "application/json; charset=utf-8", body.as_bytes(), &age_headers(age, cta));
         if client_keep { continue; }

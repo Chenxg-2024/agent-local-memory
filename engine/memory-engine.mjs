@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { JournalStore } from "./shard.mjs";
 import { isIronRule, IRON_RULE_TAGS, ruleNorm, ruleSimilarity, rulePolarity } from "./iron-rule.mjs";
-import { P0_BUDGET_TOKENS, estimateTokens } from "./p0-budget.mjs";
+import { P0_BUDGET_TOKENS, P0_BUDGET_MIN, P0_BUDGET_MAX, estimateTokens } from "./p0-budget.mjs";
 import { resolveDataDir } from "./paths.mjs";
 import { redactText, normalizeRedactMode } from "./redact.mjs";
 import { dedupeTextLinesDetailed } from "./text-dedupe.mjs";
@@ -82,6 +82,8 @@ export const DEFAULTS = {
   contextMaxItems: 5,
   // 1.4.4：铁律独立预算，不占历史召回额度（评审 P1-3）。
   rulesBudget: 600,
+  // P0 预算（tokens，可编辑；CLI/GUI 同一参数 key，默认 2400）。
+  p0BudgetTokens: P0_BUDGET_TOKENS,
   // 1.4.6（唯一记忆前提）：默认每轮注入；N>1 才是低频降级模式。
   // 记忆是模型唯一的历史上下文来源，不能 8 轮里只看 1 轮。
   hookInjectEvery: 1,
@@ -137,6 +139,7 @@ export const OPTION_KEYS = [
   "contextBudget",
   "contextMaxItems",
   "rulesBudget",
+  "p0BudgetTokens",
   "hookInjectEvery",
   "cacheTtlMs",
   "trimBatch",
@@ -203,6 +206,7 @@ function normalizeOptions(raw, agent) {
     contextBudget: num(merged.contextBudget, DEFAULTS.contextBudget, 1000, 20000),
     contextMaxItems: num(merged.contextMaxItems, DEFAULTS.contextMaxItems, 1, 24),
     rulesBudget: num(merged.rulesBudget, DEFAULTS.rulesBudget, 200, 4000),
+    p0BudgetTokens: num(merged.p0BudgetTokens, DEFAULTS.p0BudgetTokens, P0_BUDGET_MIN, P0_BUDGET_MAX),
     hookInjectEvery: num(merged.hookInjectEvery, DEFAULTS.hookInjectEvery, 1, 30),
     cacheTtlMs: num(merged.cacheTtlMs, DEFAULTS.cacheTtlMs, 5000, 300000),
     trimBatch: num(merged.trimBatch, DEFAULTS.trimBatch, 1, 128),
@@ -1922,8 +1926,9 @@ export function openMemory(options = {}) {
       merged.mergeDropped = autoMerge.dropped.slice(0, 20).map((line) => line.slice(0, 500));
     }
 
+    const sources = records.map((r) => ({ id: r.id, title: clamp(String(r.title || firstLine(r.text || "")), 160), scope: scopeOf(r), priority: clampPriority(r.priority, 4), kind: r.kind === FACT_KIND ? FACT_KIND : "note", tags: Array.isArray(r.tags) ? r.tags.slice(0, 12) : [] }));
     if (options.dryRun === true) {
-      return { ok: true, dry: true, id: mergedId, record: merged, remove: wanted.slice(), removed: 0 };
+      return { ok: true, dry: true, id: mergedId, record: merged, remove: wanted.slice(), removed: 0, sources };
     }
 
     const outcome = await store.transaction((tx) => {
@@ -2325,14 +2330,16 @@ export function openMemory(options = {}) {
     // 1.4.7（用户裁定）：resolved 行是「已整流」记录，不再算冲突；旧格式行（无 resolved）仍算未决。
     const conflictList = allConf.filter((r) => r && r.resolved !== true).slice(-10);
     const resolvedList = allConf.filter((r) => r && r.resolved === true).slice(-10);
-    // 1.5.0：P0 预算 2400 tokens。这里做保守估算（标题+正文整行），超限即失败，
-    // 不在渲染阶段静默截断。
+    // P0 预算（tokens，可编辑；CLI/GUI 共用 p0BudgetTokens）。这里按当前配置预算估算（标题+正文整行），
+    // 超限即失败，不在渲染阶段静默截断。
+    const opts = await readOptions();
+    const p0Budget = Number.isFinite(Number(opts.p0BudgetTokens)) && Number(opts.p0BudgetTokens) > 0 ? Number(opts.p0BudgetTokens) : P0_BUDGET_TOKENS;
     let p0Tokens = 0;
     for (const r of scoped) {
       const line = `- [铁律] ${String(r.title || "")}${r.text ? " :: " + String(r.text) : ""}`;
       p0Tokens += estimateTokens(line) + 8;
     }
-    const p0Over = p0Tokens > P0_BUDGET_TOKENS;
+    const p0Over = p0Tokens > p0Budget;
     const taskRule = scoped.find((r) => String(r.text || "").startsWith("任务与方案："));
     const warnings = [];
     if (taskRule && !String(taskRule.text || "").includes("开工许可闸门")) {
@@ -2349,7 +2356,7 @@ export function openMemory(options = {}) {
       conflicts: conflictList,
       resolvedConflicts: resolvedList,
       p0Tokens,
-      p0Budget: P0_BUDGET_TOKENS,
+      p0Budget,
       p0Over,
       warnings,
       ids,

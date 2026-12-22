@@ -1,8 +1,3 @@
-import { existsSync as __pubExists } from "node:fs";
-if (!__pubExists(new URL("../runtime/win32-x64/node.exe", import.meta.url))) {
-  console.log("SKIP install-smoke 依赖安装包内置 runtime/win32-x64/node.exe（公开源码仓不含运行时）");
-  process.exit(77);
-}
 // 安装器双模式 / 版本单一来源 / 向导默认值 smoke（不写真实磁盘，仅 DryRun）。
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, mkdirSync, writeFileSync, readdirSync, statSync } from "node:fs";

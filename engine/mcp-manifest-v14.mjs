@@ -1,12 +1,12 @@
 // alm-mcp-v1 v1.4 Manifest 完整校验与哈希（A06；规范 §3/§5/§6 H1–H5/H11/H12）
 // 纯函数/只读：不写盘、不启动进程、不访问网络；treeHash 只读 sourceDir。
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync, lstatSync } from "node:fs";
+import { readFileSync, readdirSync, lstatSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 export const STANDARD = "alm-mcp-v1";
-export const STANDARD_VERSION = "1.4";
-export const PRODUCT_VERSION = "1.5.13";
+export const STANDARD_VERSION = "1.5";
+export const PRODUCT_VERSION = "1.5.14";
 export const RESERVED_IDS = new Set(["memory", "memory_handoff", "alm", "system"]);
 export const HOSTS = ["opencode", "codex", "workbuddy", "pi", "loomy", "hermes"];
 export const PERMISSIONS = ["network.loopback", "fs.plugin_root", "skill.manage", "agents.manage", "network.external"];
@@ -87,6 +87,49 @@ function shellWrapped(step) {
   }
   return "";
 }
+const SCRIPT_EXT_RE = /\.(?:ps1|bat|cmd|sh|js|mjs|cjs|py|exe)$/i;
+const SCRIPT_ONLY_EXT_RE = /\.(?:ps1|bat|cmd|sh|js|mjs|cjs|py|exe)$/i;
+const RUNTIME_NAMES = new Set([...SHELL_NAMES, "node", "node.exe", "python", "python3", "sh", "bash"]);
+/** 定位步骤/安装器引用的受控件内脚本相对路径候选（支持 node/powershell 直接入口 .js/.mjs/.cjs/.ps1/.sh/.bat/.cmd/.exe）；
+ *  仅用于文件存在与 sha256 校验，不改变 argv。 */
+export function scriptCandidates(step) {
+  const out = [];
+  const cmd = normSep(step && step.command).trim();
+  const cb = cmd.split("/").pop().toLowerCase();
+  if (cmd && !RUNTIME_NAMES.has(cb) && safeRel(cmd) && SCRIPT_ONLY_EXT_RE.test(cmd)) out.push(cmd);
+  const args = Array.isArray(step && step.args) ? step.args.map(String) : [];
+  for (const raw of args) {
+    const s = normSep(raw).trim();
+    if (!s || s.startsWith("-") || s.startsWith("/")) continue;
+    if (/[;&|<>]/.test(s) || !safeRel(s) || !SCRIPT_EXT_RE.test(s)) continue;
+    out.push(s);
+  }
+  return [...new Set(out)];
+}
+function fileShaIfInside(root, rel) {
+  try {
+    if (!root || !safeRel(rel)) return "";
+    const abs = resolve(root, rel);
+    const rr = resolve(root);
+    const inside = abs === rr || abs.startsWith(rr + "\\") || abs.startsWith(rr + "/");
+    if (!inside || !existsSync(abs)) return "";
+    const st = lstatSync(abs);
+    if (!st.isFile()) return "";
+    return sha256Hex(readFileSync(abs));
+  } catch { return ""; }
+}
+function checkDeclaredSha(add, root, step, field) {
+  if (typeof step.sha256 !== "string" || !SHA_RE.test(step.sha256) || !root) return;
+  const cands = scriptCandidates(step);
+  let found = "";
+  let actual = "";
+  for (const c of cands) {
+    const h = fileShaIfInside(root, c);
+    if (h) { found = c; actual = h; break; }
+  }
+  if (!found) { add("manifest-invalid", field + ".sha256", "无法定位脚本文件以校验 sha256"); return; }
+  if (actual !== String(step.sha256).toLowerCase()) add("digest-mismatch", field + ".sha256", "sha256 与实际脚本文件哈希不一致");
+}
 
 function scanSecrets(value, field, out, depth = 0) {
   if (depth > 12 || out.length >= 8) return;
@@ -130,9 +173,10 @@ export function computeTreeHash(sourceDir, options = {}) {
       if (st.isSymbolicLink()) { blockers.push({ code: "path-unsafe", field: r, message: "发现符号链接/重解析点" }); return; }
       if (st.isDirectory()) { walk(abs, r, false); if (blockers.length) return; continue; }
       if (!st.isFile()) continue;
-      // 规范 H3：treeHash 跳过 .preseed.json/.lock（运行期锁文件不参与源码树哈希）。
+      // 规范 H3：treeHash 跳过 .preseed.json/.lock（运行期锁文件不参与源码树哈希）；
+      // v1.5.1 R7：仅跳过精确形态 ALM run-lock 原子临时文件 .lock.<pid>.<rand>.tmp（不跳过任意 .lock.*）。
       const baseName = ent.name.toLowerCase();
-      if (baseName === ".lock" || baseName === ".preseed.json") continue;
+      if (baseName === ".lock" || baseName === ".preseed.json" || /^\.lock\.\d+\.[a-z0-9]+\.tmp$/i.test(ent.name)) continue;
       files++; bytes += st.size;
       if (files > H2_MAX_FILES || bytes > H2_MAX_BYTES) { blockers.push({ code: "extract-limit-exceeded", field: r, message: "超出文件数/字节上限（" + H2_MAX_FILES + "/" + H2_MAX_BYTES + "）" }); return; }
       const h = sha256Hex(readFileSync(abs));
@@ -239,6 +283,7 @@ export function validateManifestFull(manifest, options = {}) {
     if (!Array.isArray(step.args) || step.args.some((a) => typeof a !== "string")) { add("manifest-invalid", field + ".args", "args 必须字符串数组"); ok = false; }
     if (typeof step.cwd !== "string" || !(step.cwd === "." || safeRel(step.cwd))) { add("path-unsafe", field + ".cwd", "cwd 仅 '.' 或插件根内安全相对路径"); ok = false; }
     if (!isInt(step.timeoutMs, 1, 600000)) { add("manifest-invalid", field + ".timeoutMs", "timeoutMs 非法"); ok = false; }
+    if (step.sha256 !== undefined && !(typeof step.sha256 === "string" && SHA_RE.test(step.sha256))) { add("manifest-invalid", field + ".sha256", "sha256 必须为 64 位十六进制"); ok = false; }
     if (requireSha && !(typeof step.sha256 === "string" && SHA_RE.test(step.sha256))) { add("manifest-invalid", field + ".sha256", "必须声明 64 位 sha256"); ok = false; }
     if (!loose) {
       const sw = shellWrapped(step);
@@ -246,12 +291,14 @@ export function validateManifestFull(manifest, options = {}) {
       for (const a of (Array.isArray(step.args) ? step.args.map(String) : [])) {
         if (/[;&|<>]/.test(a) || /^(?:[A-Za-z]:|[\\/]|~)/.test(a) || /(^|[\\/])\.\.([\\/]|$)/.test(a)) { add("path-unsafe", field + ".args", "参数含 shell 元字符或越界路径"); ok = false; break; }
       }
+      if (scriptCandidates(step).length > 1) { add("manifest-invalid", field + ".args", "必须恰好一个脚本 token（发现多个候选脚本）"); ok = false; }
+      checkDeclaredSha(add, options.sourceDir || "", step, field);
     }
     return ok;
   };
   const needPause = !loose && pauseMode === "native";
-  if (!loose || lc.start !== undefined) { if (!checkStep("start", lc.start, false)) pathsOk = false; }
-  if (!loose || lc.stop !== undefined) { if (!checkStep("stop", lc.stop, false)) pathsOk = false; }
+  if (!loose || lc.start !== undefined) { if (!checkStep("start", lc.start, !loose)) pathsOk = false; }
+  if (!loose || lc.stop !== undefined) { if (!checkStep("stop", lc.stop, !loose)) pathsOk = false; }
   if (needPause) {
     checkStep("pause", lc.pause, true);
     checkStep("resume", lc.resume, true);
@@ -271,11 +318,31 @@ export function validateManifestFull(manifest, options = {}) {
     if (!queueOk) add("path-unsafe", "queue.persistence", "queue.persistence 非法");
   }
   mark("queue", queueOk);
-  // installer
+  // installer（v1.5.1：一次性 installer 允许平台安装器宿主；不再套用运行期 lifecycle 的 shell 包装禁令）
   if (m.installer !== undefined && !loose) {
     const inst = m.installer;
-    if (!isObj(inst) || !Array.isArray(inst.args) || inst.args.some((a) => /[;&|<>]/.test(String(a)))) add("manifest-invalid", "installer", "installer 非法");
-    else { const sw = shellWrapped(inst); if (sw) add("shell-wrapper-forbidden", "installer", "installer 禁止 shell 包装：" + sw); }
+    if (!isObj(inst) || !Array.isArray(inst.args) || inst.args.some((a) => typeof a !== "string" || /[;&|<>]/.test(String(a)))) add("manifest-invalid", "installer", "installer 非法");
+    else {
+      if (typeof inst.command !== "string" || !inst.command.trim()) add("manifest-invalid", "installer.command", "installer 缺少 command");
+      if (inst.cwd !== undefined && (typeof inst.cwd !== "string" || !(inst.cwd === "." || safeRel(inst.cwd)))) add("path-unsafe", "installer.cwd", "installer.cwd 仅 '.' 或插件根内安全相对路径");
+      if (inst.timeoutMs !== undefined && !isInt(inst.timeoutMs, 1, 600000)) add("manifest-invalid", "installer.timeoutMs", "installer.timeoutMs 非法");
+      for (const raw of inst.args) {
+        const s = normSep(raw).trim();
+        if (!s || s.startsWith("-") || /^\/[A-Za-z]$/.test(s)) continue;
+        if (/^(?:[A-Za-z]:|[\\/]|~)/.test(s) || /(^|[\\/])\.\.([\\/]|$)/.test(s)) { add("path-unsafe", "installer.args", "installer 参数含越界路径"); break; }
+      }
+      if (inst.sha256 !== undefined && !(typeof inst.sha256 === "string" && SHA_RE.test(inst.sha256))) add("manifest-invalid", "installer.sha256", "installer.sha256 必须为 64 位十六进制");
+      if (profile === "official" && !(typeof inst.sha256 === "string" && SHA_RE.test(inst.sha256))) add("manifest-invalid", "installer.sha256", "official 新准入声明 installer 必须提供 64 位 sha256");
+      if (scriptCandidates(inst).length > 1) add("manifest-invalid", "installer.args", "必须恰好一个脚本 token（发现多个候选脚本）");
+      const baseCmd = normSep(inst.command).trim().split("/").pop().toLowerCase();
+      if (SHELL_NAMES.has(baseCmd) && !/^cmd(\.exe)?$/.test(baseCmd)) {
+        const hostFlags = new Set(["-noprofile", "-noninteractive", "-executionpolicy", "bypass", "-file", "-yes", "-writemcp", "-managed"]);
+        const lcArgs = inst.args.map((a) => String(a).trim().toLowerCase());
+        const badFlags = lcArgs.filter((a) => a.startsWith("-") && !hostFlags.has(a));
+        if (badFlags.length) add("manifest-invalid", "installer.args", "平台安装器宿主仅允许 -File 脚本形态与固定非内联参数；不允许内联执行/额外开关：" + badFlags.slice(0, 4).join(","));
+      }
+      checkDeclaredSha(add, options.sourceDir || "", inst, "installer");
+    }
   }
   // skill / agents / env / limits / timeouts / capabilities / admission
   if (m.skill !== undefined && m.skill !== null) {
@@ -320,7 +387,7 @@ export function validateManifestFull(manifest, options = {}) {
   }
   // profile × tier × permissions
   const reqTier = TIERS.includes(options.tier) ? options.tier : (minTier || "");
-  const maxTier = profile === "dev" ? "L1" : (profile === "official" ? "L3" : (options.confirmL3 === true ? "L3" : "L2"));
+  const maxTier = profile === "dev" ? "L1" : (profile === "official" ? "L3" : "L2");
   const tierRank = (t) => TIERS.indexOf(t);
   let effTier = TIERS.includes(reqTier) ? reqTier : (profile === "dev" ? "L1" : "L2");
   if (reqTier && tierRank(reqTier) > tierRank(maxTier)) {

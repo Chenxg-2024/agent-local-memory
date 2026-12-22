@@ -15,6 +15,8 @@ if (!existsSync(fileURLToPath(new URL("../tools/alm-gateway/alm-gateway.exe", im
   process.exit(77);
 }
 
+
+
 let fail = 0;
 const check = (name, ok, detail = "") => { console.log((ok ? "PASS" : "FAIL") + "  " + name + (detail ? "  :: " + detail : "")); if (!ok) fail++; };
 const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.once("error", rej); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => res(p)); }); });
@@ -278,7 +280,7 @@ try {
   }, null, 2));
   let fxPid0 = 0, fxStarts0 = 0;
   const fxStartsFile = join(d5, "mcp-plugins", fxId, "output", "starts.log");
-  const ins5 = await mcp.installPlugin(d5, fxSrc, { home: home5, agents: [], confirmed: true, runInstaller: false, autostart: false });
+  const ins5 = await mcp.installPlugin(d5, fxSrc, { profile: "local", home: home5, agents: [], confirmed: true, runInstaller: false, autostart: false });
   check("换代夹具：fixture 插件安装成功", ins5.ok === true, String(ins5.error || ""));
   if (ins5.ok) {
     await mcp.setAutostart(d5, fxId, true);

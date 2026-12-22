@@ -1,7 +1,7 @@
 ---
 name: project-file-governance
 description: 项目文件与临时资产治理：根目录只放 AGENTS.md/progress.md 与六目录、资产归位登记台账、旧版本进 history、临时文件统一 tmp- 前缀放统一临时根、trash 3/7 天自动清理；在新建/移动/删除文件、写脚本/日志、整理根目录时使用。
-version: 1.5.13
+version: 1.5.14
 priority: 0
 category: "项目治理"
 ---

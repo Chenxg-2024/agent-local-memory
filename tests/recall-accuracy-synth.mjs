@@ -1,8 +1,3 @@
-import { existsSync as __pubExists } from "node:fs";
-if (!__pubExists(new URL("../models/bge-small-zh-v1.5/onnx/model_quantized.onnx", import.meta.url))) {
-  console.log("SKIP recall-accuracy-synth 需要可选向量模型 models/bge-small-zh-v1.5（公开源码仓不含模型）");
-  process.exit(77);
-}
 // 召回准确率评测（合成库，按模型参数化）：
 // 用法：node tests/recall-accuracy-synth.mjs [deepseek|qwen]
 // 注入候选直接调用插件的 filterRecallCandidates（与线上路径同一份逻辑）。

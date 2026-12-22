@@ -1,7 +1,7 @@
 ---
 name: "local-memory"
 description: "本机持久记忆（local-memory 1.5.1 插件）全攻略：如何调用（memory 工具参数全表 + 自动注入机制）、如何安装（全新机器 5 步）、模型如何下载（bge-small-zh-v1.5 三件套脚本）、如何避坑（guard 误报/Bun 解析/Windows 路径/白名单边界）、如何运用（项目域/全局域/事实层/备份回灌）、原始脚本附录（POC/测试/导入导出）。凡涉及跨会话记忆、长期事实沉淀、记忆检索、插件安装排障时使用。"
-version: 1.5.13
+version: 1.5.14
 priority: 1
 priority_locked: true
 category: "记忆与蒸馏"
@@ -256,7 +256,7 @@ memory mcp log [--lines 120] [--json]
 - `tools/alm-fastcheck/alm-fastcheck.exe`：`inventory/selfcheck/consistency/regress/fix/clean/bench/selftest`；只读默认、`fix/clean` 需 `--apply`；只改当前版本白名单字段；不写宿主/真实库/项目根。
 - `memory mcp validate <dir|id> --profile official|local|dev [--json]`、`admit <dir|id> --profile ... --yes [--dry-run]`、`tools <id>`、`ticket list|show|revoke`、`pause|resume <id> --yes`、`upgrade <dir|id> --yes`；帮助列全 `test-token/test/reconcile/revalidate/ops`。
 - 错误/退出码：确认缺失 7；准入/票据/auth 阻断 8；运行期健康/协议/试运行 9；暂停/占用/冲突 6；网络 3；完整性 4；安装/回滚失败 5。
-- **alm-mcp-v1 v1.4 契约要点**：标准 `alm-mcp-v1`（规范 1.0、manifest `schema:1`、`standardVersion:1.4`、`productVersion:1.5.13`）；清单 v1.4 可选字段 `pauseMode`（`stop-only`/`native`）、`pauseLevel`（`A`/`B`）、`queue.persistence`、`lifecycle.pause`/`resume`、`health.state`/`paused`（缺省按 legacy）；`GET /api/mcp-plugins/capabilities` 握手（`standard`/`standardVersion`/`productVersion`/`features.pauseResume`/`apiTestChannel`）；`legacy_degraded` 仅保证不再派发新任务、在途任务可能丢失，放行既有启停/刷新/切换/回滚/复检、禁止扩权；`integrationSuspended` 熔断后需显式恢复。
+- **alm-mcp-v1 v1.5 契约要点（2026-12-21）**：标准 `alm-mcp-v1`（规范 1.5、manifest `schema:1`、`standardVersion:"1.5"`、`productVersion:"1.5.14"`）；`official` 为标准合规自动准入（默认 profile；校验通过自动签发 HMAC 票据、`admissionBasis:"standard-compliance"`，L0–L2 自动、L3 显式确认）；allowlist 仅可选信任提示、不再阻断合规插件，`source-not-allowlisted` 不再产生；`memory mcp validate/admit` 默认 `official`，`admit` 对 official L0–L2 无需 `--yes`；清单 v1.4 字段 `pauseMode`（`stop-only`/`native`）、`pauseLevel`（`A`/`B`）、`queue.persistence`、`lifecycle.pause`/`resume`、`health.state`/`paused` 保持兼容；`GET /api/mcp-plugins/capabilities` 握手（`standard`/`standardVersion`/`productVersion`/`standardFeatures`/`features.pauseResume`/`apiTestChannel`/`standardComplianceAdmission`）；`legacy_degraded` 仅保证不再派发新任务、在途任务可能丢失，放行既有启停/刷新/切换/回滚/复检、禁止扩权；`integrationSuspended` 熔断后需显式恢复。
 - **API 测试通道（api-test-channel）**：`POST /api/mcp-admission/test`（一次性 HMAC `testToken`，绑定用途/pluginId/path，回环 + Origin + confirm）与 `GET /api/mcp-admission/test/{testId}` 读脱敏报告；`memory mcp test-token --path <dir> --id <id>` 签发、`memory mcp test <dir|id> --yes` 走同一闸门；六套件 manifest/static/admission/protocol/lifecycle/sandbox，缺票据 401、缺 confirm 409、沙箱未实现 422（不伪造通过）。
 - **Rust 网关与 Node 根因治理**：`memory gui` 默认启动 Rust 网关 `alm-gateway.exe`（`/health` `server=rust`/`executor=rust`、热快照、SSE、参数化端口）+ Node `--backend-only` 后端；插件生命周期走 `alm-lifecycle.exe`（无黑框/Job Object/命名互斥量）。Node 侧 `/api/gateway/snapshot` 仅本机回环（经网关 404），worker_threads 80ms 主动刷新，网关 80ms 组合轮询+写后 1s 20ms 加速，`x-state-age-ms`/`stateAgeMs` 从 `computedAt` 起算。配置：`nodeMemorySoftMB`（512）/`nodeMemoryHardMB`（1024，128–8192，soft<hard）、`nodeMemCacheMax`（4，1–8，淘汰前 flush）、`nodeMemoryRestartMode`（默认 `warn-only` 仅告警不重启；真机稳态<512MB 且沙箱硬重启通过后才切 `restart`）。硬重启：写+插件操作排水 10s、新写 503 `backend-restarting`、超时 503+`node.op.aborted`、settled 后才同端口换代（旧进程等新后端 `/health` 20s、写 `node.restart.recovered`、失败重绑并写 `node.restart.canceled`+`node.restart.pid-restored`）、10 分钟 3 次风暴保护 `restart-blocked` 只读降级；`/health` 与 `/api/runtime` 读 `nodeGuard{...}` 与 `eventLoopLagMs`。
 

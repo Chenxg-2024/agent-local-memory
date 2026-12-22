@@ -305,7 +305,9 @@ export async function installLatestPlugin(dataDir, repoInput, options = {}) {
       githubTag: view.tag,
       source,
       runInstaller: options.runInstaller,
+      noRunInstaller: options.noRunInstaller === true,
       strictHosts: true,
+      profile: typeof options.profile === "string" ? options.profile : undefined,
     });
     return { ...r, warnings, github: { repo: view.repo, tag: view.tag, sourceKind: view.source.kind, size: dl.bytes, sha256: dl.sha256, digestKind: effectiveDigestKind } };
   } finally {
@@ -320,6 +322,7 @@ export function clearGithubCache() {
 export function cliExitCode(r) {
   if (!r || r.ok) return 0;
   const c = String(r.code || "");
+  if (c === "installer-failed") return 5;
   if (["network", "timeout", "rate-limit", "http-status", "download-status"].includes(c)) return 3;
   if (["digest-mismatch", "hash-mismatch", "repo-invalid", "identity"].includes(c)) return 4;
   if (c === "installer" || r.installer || r.rolledBack) return 5;

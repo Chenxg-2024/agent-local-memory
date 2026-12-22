@@ -15,8 +15,8 @@ import { isAlmPaused } from "./alm-task-queue.mjs";
 import { validateManifestFull } from "./mcp-manifest-v14.mjs";
 
 export const STANDARD = "alm-mcp-v1";
-export const STANDARD_VERSION = "1.4";
-export const STANDARD_FEATURES = ["manifest.schema:1", "profile-tier", "pause-resume", "api-test-channel", "queue-persistence", "integration-suspended"];
+export const STANDARD_VERSION = "1.5";
+export const STANDARD_FEATURES = ["manifest.schema:1", "profile-tier", "pause-resume", "api-test-channel", "queue-persistence", "integration-suspended", "standard-compliance-admission"];
 export const V14_SUITES = ["manifest", "error-envelope", "protocol", "identity", "health", "pause-resume"];
 const SHELL_NAMES = new Set(["cmd.exe", "cmd", "powershell.exe", "powershell", "pwsh.exe", "pwsh"]);
 const SHELL_EXT = /\.(cmd|bat|ps1)$/i;

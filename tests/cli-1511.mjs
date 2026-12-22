@@ -1,8 +1,3 @@
-import { existsSync as __pubExists } from "node:fs";
-if (!__pubExists(new URL("../models/bge-small-zh-v1.5/onnx/model_quantized.onnx", import.meta.url))) {
-  console.log("SKIP cli-1511 需要可选向量模型 models/bge-small-zh-v1.5（公开源码仓不含模型）");
-  process.exit(77);
-}
 // 1.5.11：CLI 日志治理 / MCP 全管理 / 自检 / 运行时参数命令矩阵。
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

@@ -35,7 +35,7 @@ try {
   };
   write(join(src, "mcp-plugin.json"), JSON.stringify(manifest, null, 2));
   check("Core 导出 pausePlugin/resumePlugin", typeof mcp.pausePlugin === "function" && typeof mcp.resumePlugin === "function");
-  const ins = await mcp.installPlugin(dd, src, { home, agents: [], confirmed: true, runInstaller: false, autostart: false });
+  const ins = await mcp.installPlugin(dd, src, { profile: "local", home, agents: [], confirmed: true, runInstaller: false, autostart: false });
   check("fixture 安装成功", ins.ok === true, String(ins.error || ""));
   if (ins.ok) {
     await mcp.setAutostart(dd, id, true);

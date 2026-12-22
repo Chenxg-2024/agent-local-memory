@@ -8,11 +8,6 @@ import http from "node:http";
 import { spawnSync } from "node:child_process";
 import * as mcp from "../engine/mcp-plugins.mjs";
 
-if (!existsSync(new URL("../tools/alm-gateway/alm-lifecycle.exe", import.meta.url))) {
-  console.log("SKIP mcp-native-pause 依赖 Rust 生命周期执行器 tools/alm-gateway/alm-lifecycle.exe（公开源码仓不含二进制，需安装包或自行构建）");
-  process.exit(77);
-}
-
 let fail = 0;
 const check = (name, ok, detail = "") => { console.log((ok ? "PASS" : "FAIL") + "  " + name + (detail ? "  :: " + detail : "")); if (!ok) fail++; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -32,6 +27,8 @@ function makeFixture(base, id, port, opts = {}) {
     : `import http from "node:http"; const r=http.get({host:"127.0.0.1",port:${port},path:"/__pause",timeout:3000},(res)=>{res.resume(); process.exit(res.statusCode===200?0:1);}); r.on("error",()=>process.exit(1)); r.on("timeout",()=>{try{r.destroy();}catch{} process.exit(1);});\n`);
   write(join(src, "scripts", "resume.mjs"), `import http from "node:http"; const r=http.get({host:"127.0.0.1",port:${port},path:"/__resume",timeout:3000},(res)=>{res.resume(); process.exit(res.statusCode===200?0:1);}); r.on("error",()=>process.exit(1)); r.on("timeout",()=>{try{r.destroy();}catch{} process.exit(1);});\n`);
   write(join(src, "scripts", "stop.mjs"), `import { readFileSync, unlinkSync, existsSync } from "node:fs"; import { fileURLToPath } from "node:url"; import { dirname } from "node:path"; const ROOT=dirname(dirname(fileURLToPath(import.meta.url))); const f=ROOT + "/server.pid"; let pid=0; try{pid=Number(readFileSync(f,"utf8"))}catch{} if(pid>0){try{process.kill(pid)}catch{}} try{if(existsSync(f))unlinkSync(f)}catch{} process.exit(0);\n`);
+  const hashStart = sha256File(join(src, "scripts", "server.mjs"));
+  const hashStop = sha256File(join(src, "scripts", "stop.mjs"));
   const hashPause = sha256File(join(src, "scripts", "pause.mjs"));
   const hashResume = sha256File(join(src, "scripts", "resume.mjs"));
   write(join(src, "mcp-plugin.json"), JSON.stringify({
@@ -39,8 +36,8 @@ function makeFixture(base, id, port, opts = {}) {
     url: `http://127.0.0.1:${port}/mcp`,
     health: { type: "http", url: `http://127.0.0.1:${port}/health`, expect: 200, sameOrigin: true, expectBody: { plugin: id } },
     lifecycle: {
-      start: { command: process.execPath, args: ["scripts/server.mjs"], cwd: ".", timeoutMs: 8000 },
-      stop: { command: process.execPath, args: ["scripts/stop.mjs"], cwd: ".", timeoutMs: 5000 },
+      start: { command: process.execPath, args: ["scripts/server.mjs"], cwd: ".", timeoutMs: 8000, sha256: hashStart },
+      stop: { command: process.execPath, args: ["scripts/stop.mjs"], cwd: ".", timeoutMs: 5000, sha256: hashStop },
       pause: { command: process.execPath, args: ["scripts/pause.mjs"], cwd: ".", timeoutMs: 5000, sha256: hashPause },
       resume: { command: process.execPath, args: ["scripts/resume.mjs"], cwd: ".", timeoutMs: 5000, sha256: hashResume },
     },

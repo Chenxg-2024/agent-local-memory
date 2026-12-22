@@ -209,6 +209,7 @@ function fmtParams(p) {
     " halfLifeDays=" + p.halfLifeDays +
     " contextBudget=" + p.contextBudget +
     " contextMaxItems=" + p.contextMaxItems +
+    " p0BudgetTokens=" + p.p0BudgetTokens +
     " cacheTtlMs=" + p.cacheTtlMs +
     " trimBatch=" + p.trimBatch +
     " suggestRepeats=" + p.suggestRepeats +
@@ -1319,20 +1320,19 @@ try {
         const adm = await import("./mcp-admission.mjs");
         const target = typeof flags.dir === "string" ? flags.dir : (typeof flags.path === "string" ? flags.path : (flags.id ? String(flags.id) : positional[0] || ""));
         const asPath = flags.dir !== undefined || flags.path !== undefined || (!!target && existsSync(target));
-        if (!flags.profile) r = { ok: false, code: "param", error: "admit 需要 --profile official|local|dev" };
-        else {
-          r = adm.admitPlugin(dd, {
-            ...(asPath ? { path: target } : { id: target }),
-            profile: flags.profile, tier: flags.tier,
-            confirm: flags.yes === true || flags.confirm === true,
-            dryRun: flags["dry-run"] === true || flags.dryRun === true,
-            legacyIdentity: flags["legacy-identity"] === true,
-            legacy: flags.legacy === true,
-            ttlMs: flags.ttl !== undefined ? Number(flags.ttl) * 1000 : undefined,
-            sourceDigest: typeof flags["source-digest"] === "string" ? flags["source-digest"] : undefined,
-            actor: "cli-user",
-          });
-        }
+        const profile = flags.profile || "official";
+        r = adm.admitPlugin(dd, {
+          ...(asPath ? { path: target } : { id: target }),
+          profile, tier: flags.tier,
+          confirm: flags.yes === true || flags.confirm === true,
+          confirmL3: flags["confirm-l3"] === true,
+          dryRun: flags["dry-run"] === true || flags.dryRun === true,
+          legacyIdentity: flags["legacy-identity"] === true,
+          legacy: flags.legacy === true,
+          ttlMs: flags.ttl !== undefined ? Number(flags.ttl) * 1000 : undefined,
+          sourceDigest: typeof flags["source-digest"] === "string" ? flags["source-digest"] : undefined,
+          actor: process.stdin && process.stdin.isTTY ? "cli-user" : "cli-api",
+        });
       } catch (e) { r = { ok: false, code: "admit-failed", error: String((e && e.message) || e) }; }
     } else if (sub === "tools") {
       try {
@@ -1363,7 +1363,7 @@ try {
       const dryRun = flags["dry-run"] === true;
       if (!target) r = { ok: false, code: "param", error: "upgrade 需要目标目录或插件 id" };
       else if (!dryRun && flags.yes !== true) r = { ok: false, code: "confirm-required", error: "升级需要 --yes" };
-      else r = await installPlugin(dd, target, { home: homedir(), dryRun, confirmed: flags.yes === true, force: flags.force === true });
+      else r = await installPlugin(dd, target, { home: homedir(), dryRun, confirmed: flags.yes === true, force: true, actor: process.stdin && process.stdin.isTTY ? "cli-user" : "cli-api", confirmL3: flags["confirm-l3"] === true, runInstaller: flags["no-run-installer"] === true ? false : true, noRunInstaller: flags["no-run-installer"] === true, profile: typeof flags.profile === "string" ? flags.profile : undefined });
     } else if (sub === "ops") {
       try {
         const mod = await import("./mcp-plugins.mjs");
@@ -1510,6 +1510,11 @@ try {
               force: flags.force === true,
               confirmed: flags.yes === true,
               expectedHash: typeof flags.sha256 === "string" ? flags.sha256 : "",
+              actor: process.stdin && process.stdin.isTTY ? "cli-user" : "cli-api",
+              confirmL3: flags["confirm-l3"] === true,
+              runInstaller: flags["no-run-installer"] === true ? false : true,
+              noRunInstaller: flags["no-run-installer"] === true,
+              profile: typeof flags.profile === "string" ? flags.profile : undefined,
             });
           }
         } catch (e) { r = { ok: false, error: String((e && e.message) || e) }; }
@@ -1659,7 +1664,8 @@ try {
     const list = await mem.rules({ limit: Number(flags.limit) || 20 });
     if (flags.render === true) {
       const { renderP0Lines } = await import("./p0-render.mjs");
-      const rendered = renderP0Lines(list, { p0BudgetTokens: Number(flags.budget) || undefined });
+      const cfg = await mem.config({});
+      const rendered = renderP0Lines(list, { p0BudgetTokens: Number(flags.budget) || cfg.params.p0BudgetTokens });
       if (flags.json) out(JSON.stringify(rendered, null, 2));
       else out(rendered.text);
       if (rendered.skipped > 0) process.exitCode = 1;
@@ -1678,7 +1684,7 @@ try {
     const r = await mem.p0Check();
     try {
       const { renderP0Lines } = await import("./p0-render.mjs");
-      const rendered = renderP0Lines(await mem.rules({ limit: 200 }), {});
+      const rendered = renderP0Lines(await mem.rules({ limit: 200 }), { p0BudgetTokens: r.p0Budget });
       r.renderIncluded = rendered.included;
       r.renderSkipped = rendered.skipped;
       r.renderTokens = rendered.tokens;
@@ -2869,7 +2875,7 @@ try {
       "  memory mcp toggle <id> --on|--off | edit <id> --name N --description D --agents a,b --autostart on|off\n" +
       "  memory mcp latest [--repo Chenxg-2024/plugin-glm] [--refresh] [--json]\n" +
       "  memory mcp install --github Chenxg-2024/plugin-glm --agents opencode,codex --yes [--force] [--autostart] [--sha256 H] [--no-run-installer] [--allow-downgrade] [--allow-zipball] [--dry-run] [--json]\n" +
-      "  memory mcp install --dir <zip|dir> --agents opencode --yes [--force] [--autostart] [--dry-run] [--json]\n" +
+      "  memory mcp install --dir <zip|dir> --agents opencode --yes [--force] [--autostart] [--confirm-l3] [--no-run-installer] [--dry-run] [--json]\n" +
       "  memory mcp capabilities [--json]\n" +
       "  memory mcp log [--lines N] [--json]\n" +
       "  memory mcp probe <id> [--deep] [--json]\n" +
@@ -2877,11 +2883,11 @@ try {
       "  memory mcp adopt --dir <预留target> --agents opencode [--yes] [--autostart] [--dry-run] [--json]\n" +
       "  memory mcp rollback <id> --yes [--dry-run] [--restore-config] [--json]\n" +
       "  memory mcp delete|uninstall <id> --yes [--keep-skill] | refresh | start <id> | stop <id> | toggle <id> --on|--off | global --on|--off\n" +
-  "  memory mcp validate <dir|id> [--profile official|local|dev] [--tier L0-L3] [--json]\n" +
-  "  memory mcp admit <dir|id> --profile official|local|dev [--tier L0-L3] [--yes] [--dry-run] [--legacy-identity] [--json]\n" +
+  "  memory mcp validate <dir|id> [--profile official|local|dev] [--tier L0-L3] [--json]（默认 official 标准合规）\n" +
+  "  memory mcp admit <dir|id> [--profile official|local|dev] [--tier L0-L3] [--yes] [--confirm-l3] [--dry-run] [--legacy-identity] [--json]（official 标准合规自动准入；allowlist 仅可选信任提示；L3 需 --yes + --confirm-l3）\n" +
   "  memory mcp tools <id> [--json]\n" +
   "  memory mcp ticket list|show|revoke [<id>] [--yes] [--json]\n" +
-  "  memory mcp pause <id> --yes [--json] | resume <id> --yes [--json] | upgrade <dir|id> --yes [--dry-run] [--json]\n" +
+  "  memory mcp pause <id> --yes [--json] | resume <id> --yes [--json] | upgrade <dir|id> --yes [--confirm-l3] [--no-run-installer] [--dry-run] [--json]\n" +
   "  memory mcp test-token [<id>|--path <dir>] [--ttl N] [--json] | test [<id>|<path>] [--suites manifest,error-envelope,...] [--yes] [--dry-run] [--json]\n" +
   "  memory mcp reconcile | revalidate <id> --yes | ops [--limit N] | capabilities [--json]\n" +
       "  memory tune [--apply] [--if-empty] [--profile cache|balanced|quality|auto] [--agent codex|opencode|pi|workbuddy|loomy] [--json]\n" +

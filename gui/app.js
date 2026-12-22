@@ -1400,11 +1400,34 @@ async function bulkAction() {
   if (!act) return toast("先选择批量操作", true);
   if (act === "merge") {
     if (ids.length < 2) return toast("至少勾选 2 条记忆", true);
+    // P0 修复：先只读预览（dryRun），展示合并后标题/正文/属性/refs/将删除旧记录，确认后才执行合并并删除。
+    modal("合并蒸馏预览", `<p>正在生成合并蒸馏预览…</p>`, { wide: true });
+    let pv = null;
+    try {
+      pv = await api("/api/memories/merge", { method: "POST", body: JSON.stringify({ ids, dryRun: true }) });
+    } catch (err) {
+      modal("合并蒸馏预览", `<p>预览生成失败：${esc(String((err && err.message) || err))}</p><div class="alm-modal-ft" style="padding:12px 0 0"><button class="btn" data-act="close">关闭</button></div>`, { wide: true });
+      return;
+    }
+    const rec = (pv && pv.record) || {};
+    const prioText = (n) => (Number(n) === 0 ? "P0 铁律" : "P" + Number(n));
+    const kindText = (k) => ({ fact: "事实", note: "笔记", user: "用户", tool: "工具" }[k] || String(k || "笔记"));
+    const scopeText = (s) => ({ global: "全局", project: "项目", session: "会话" }[s] || String(s || "项目"));
+    const tagText = Array.isArray(rec.tags) && rec.tags.length ? rec.tags.map(esc).join("、") : "无";
+    const sources = Array.isArray(pv && pv.sources) ? pv.sources : [];
+    const sourceRows = sources.length
+      ? sources.map((x) => `<li><b>${esc(x.title || x.id || "")}</b> <span class="mono">${esc(x.id || "")}</span> · ${esc(prioText(x.priority))} · ${esc(kindText(x.kind))} · ${esc(scopeText(x.scope))}</li>`).join("")
+      : `<li>${esc((pv && pv.remove || ids).join("、"))}</li>`;
     modal(
-      "自动合并蒸馏",
-      `<p>已选 ${ids.length} 条；将自动合并蒸馏为 1 条新记忆，旧记录全部删除。</p>
+      "合并蒸馏预览",
+      `<p>已选 ${ids.length} 条 → 将自动合并蒸馏为 <b>1 条新记忆</b>，旧记录全部删除。以下为合并后预览（只读）：</p>
+       <div class="alm-item" style="background:#f8fafc"><b>合并后标题：</b>${esc(rec.title || "")}</div>
+       <div class="alm-item" style="background:#f8fafc"><b>合并后正文（去重合并）</b><div id="mgPreviewText" style="white-space:pre-wrap;max-height:220px;overflow:auto;margin-top:6px">${esc(rec.text || "")}</div></div>
+       <div class="alm-item" style="background:#f8fafc"><b>保留属性：</b>优先级 ${esc(prioText(rec.priority))} · 类型 ${esc(kindText(rec.kind))} · 标签 ${tagText} · 作用域 ${esc(scopeText(rec.scope))}<br><b>refs 指回旧记录：</b><span class="mono">${esc((rec.refs || []).join(", "))}</span></div>
+       <div class="alm-item" style="background:#fff7ed"><b>将删除的旧记录（${sources.length || ids.length} 条）</b><ul style="margin:6px 0 0 18px">${sourceRows}</ul></div>
        <div class="alm-item" style="background:#f8fafc"><b>自动规则</b><br>取最完整标题 · 正文去重合并 · 保留最高优先级/类型/标签 · 新记录 refs 指回旧记录</div>
-       <div class="alm-modal-ft" style="padding:12px 0 0"><button class="btn" data-act="close">取消</button><button class="btn primary" id="mgGo">自动合并并删除旧记录</button></div>`,
+       <div class="alm-modal-ft" style="padding:12px 0 0"><button class="btn" data-act="close">取消</button><button class="btn primary" id="mgGo">确认合并并删除旧记录</button></div>`,
+      { wide: true },
     );
     $("#mgGo").onclick = async () => {
       const r = await api("/api/memories/merge", {
@@ -3390,6 +3413,16 @@ async function showPanel(name) {
       const defaults = metaRes.defaults || {};
       const keys = metaRes.keys || Object.keys(meta);
       const metaFor = (k) => Object.assign({ label: k, type: "number" }, meta[k] || {});
+      const groups = Array.isArray(metaRes.groups) && metaRes.groups.length ? metaRes.groups : [{ id: "ops", name: "全部参数", desc: "" }];
+      const groupOf = (k) => metaFor(k).group || "ops";
+      const groupLabel = (id) => (groups.find((g) => g.id === id) || {}).name || id;
+      const groupOrder = Object.fromEntries(groups.map((g, i) => [g.id, i]));
+      const p0Info = metaRes.p0Budget || { label: "P0 预算", tokens: 2400, editable: true, desc: "每轮注入的 P0 铁律/条款总预算（tokens，可编辑；默认 2400，范围 200–20000）" };
+      const p0Key = "p0BudgetTokens";
+      const p0Meta = metaFor(p0Key);
+      const p0Cur = initial[p0Key] !== undefined ? initial[p0Key] : (p0Info.tokens == null ? 2400 : p0Info.tokens);
+      const p0Card = `<div class="alm-item" style="margin-bottom:10px;background:#eff6ff"><b>${esc(p0Info.label || "P0 预算")}（可编辑）</b>：<b>${esc(String(p0Cur))} tokens</b><br><span class="alm-hint">${esc(p0Info.desc || "每轮注入的 P0 铁律/条款总预算（tokens，可编辑）")} 可在参数配置页或 CLI 修改。</span></div>`;
+      const p0CardConfig = `<div class="alm-item" style="margin-bottom:10px;background:#eff6ff"><b>${esc(p0Info.label || "P0 预算")}（可编辑）</b>：<input type="number" id="cfg_p0BudgetTokens" value="${esc(String(p0Cur))}" min="${esc(String(p0Meta.min))}" max="${esc(String(p0Meta.max))}" step="${esc(String(p0Meta.step || 1))}" required style="width:110px"><br><span class="alm-hint">${esc(p0Info.desc || "每轮注入的 P0 铁律/条款总预算（tokens，可编辑）")} 保存后立即生效。</span></div>`;
       const typeLabel = (t) => (t === "bool" ? "布尔 true/false" : t === "select" ? "枚举" : "数字");
       const rangeText = (k) => {
         const d = metaFor(k);
@@ -3405,34 +3438,39 @@ async function showPanel(name) {
       const paintRows = () => {
         const kw = (($("#qKey") || {}).value || "").trim().toLowerCase();
         const ty = (($("#qType") || {}).value || "");
+        const gp = (($("#qGroup") || {}).value || "");
         const list = keys.filter((k) => {
           const d = metaFor(k);
-          if (kw && !(k.toLowerCase().includes(kw) || String(d.label || "").toLowerCase().includes(kw))) return false;
+          if (gp && groupOf(k) !== gp) return false;
+          if (kw && !(k.toLowerCase().includes(kw) || String(d.label || "").toLowerCase().includes(kw) || String(d.desc || "").toLowerCase().includes(kw) || groupLabel(groupOf(k)).toLowerCase().includes(kw))) return false;
           if (ty && d.type !== ty) return false;
           return true;
-        });
+        }).sort((a, b) => ((groupOrder[groupOf(a)] ?? 9) - (groupOrder[groupOf(b)] ?? 9)) || (keys.indexOf(a) - keys.indexOf(b)));
         const rowsEl = $("#qRows");
         if (!rowsEl) return;
         rowsEl.innerHTML = list.length
           ? list.map((k) => {
               const d = metaFor(k);
               const v = qParams[k];
-              return `<tr><td class="mono" style="color:#0f172a">${esc(k)}</td><td>${esc(d.label || "")}</td><td>${esc(v === undefined || v === null ? "" : String(v))}</td><td>${esc(String(defaults[k] === undefined ? "" : defaults[k]))}</td><td>${esc(typeLabel(d.type))}</td><td>${esc(rangeText(k))}</td><td class="wrap">${esc(d.desc || "")}</td></tr>`;
+              return `<tr><td class="mono" style="color:#0f172a">${esc(k)}</td><td>${esc(d.label || "")}</td><td>${esc(groupLabel(groupOf(k)))}</td><td>${esc(v === undefined || v === null ? "" : String(v))}</td><td>${esc(String(defaults[k] === undefined ? "" : defaults[k]))}</td><td>${esc(typeLabel(d.type))}</td><td>${esc(rangeText(k))}</td><td class="wrap">${esc(d.desc || "")}</td></tr>`;
             }).join("")
-          : `<tr><td colspan="7" style="color:#94a3b8;padding:20px;text-align:center">没有匹配的参数</td></tr>`;
+          : `<tr><td colspan="8" style="color:#94a3b8;padding:20px;text-align:center">没有匹配的参数</td></tr>`;
       };
       const paintQuery = () => {
-        pane.innerHTML = `<div class="alm-item" style="margin-bottom:10px;background:#f8fafc"><b>CLI 查询 / 执行说明</b><p class="mono" style="line-height:1.9">查询：memory config --json　|　按 agent 查询：memory config --agent codex --json<br>执行：memory config --apply '{"hotWindow":5000}'　|　恢复默认：memory config --clear<br>自动调参：memory tune --apply --profile cache　|　命中率审计：memory cache-audit --agent all</p></div>
+        pane.innerHTML = `${p0Card}
+          <div class="alm-item" style="margin-bottom:10px;background:#f8fafc"><b>CLI 查询 / 执行说明</b><p class="mono" style="line-height:1.9">查询：memory config --json　|　按 agent 查询：memory config --agent codex --json<br>执行：memory config --apply '{"hotWindow":5000}'　|　恢复默认：memory config --clear<br>自动调参：memory tune --apply --profile cache　|　命中率审计：memory cache-audit --agent all</p></div>
           <div class="alm-toolbar">
-            <input id="qKey" placeholder="参数名 / 说明关键字" style="width:190px">
+            <input id="qKey" placeholder="参数名 / 名称 / 分类 / 说明关键字" style="width:200px">
+            <select id="qGroup"><option value="">全部分类</option>${groups.map((g) => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join("")}</select>
             <select id="qType"><option value="">全部类型</option><option value="number">数字</option><option value="bool">布尔</option><option value="select">枚举</option></select>
             <select id="qAgent"><option value="">全局参数</option>${agentOpts.filter(Boolean).map((a) => `<option value="${a}">${a} 覆盖</option>`).join("")}</select>
             <button class="btn primary" id="qRun">查询</button>
             <button class="btn" id="qReset">重置</button>
           </div>
-          <table class="alm-table"><thead><tr><th style="width:150px">参数</th><th style="width:130px">名称</th><th style="width:90px">当前值</th><th style="width:90px">默认值</th><th style="width:96px">类型</th><th style="width:150px">取值范围</th><th>说明</th></tr></thead><tbody id="qRows"></tbody></table>`;
+          <table class="alm-table"><thead><tr><th style="width:150px">参数</th><th style="width:140px">名称（用户口径）</th><th style="width:100px">分类</th><th style="width:90px">当前值</th><th style="width:90px">默认值</th><th style="width:96px">类型</th><th style="width:150px">取值范围</th><th>说明</th></tr></thead><tbody id="qRows"></tbody></table>`;
         $("#qKey").oninput = paintRows;
         $("#qType").onchange = paintRows;
+        $("#qGroup").onchange = paintRows;
         $("#qRun").onclick = async () => {
           const ag = $("#qAgent").value;
           if (ag !== qAgent) {
@@ -3443,6 +3481,7 @@ async function showPanel(name) {
         };
         $("#qReset").onclick = () => {
           $("#qKey").value = "";
+          $("#qGroup").value = "";
           $("#qType").value = "";
           $("#qAgent").value = "";
           qAgent = "";
@@ -3452,16 +3491,23 @@ async function showPanel(name) {
         paintRows();
       };
       const paintConfig = () => {
-        pane.innerHTML = `<div class="alm-item" style="margin-bottom:10px;background:#f8fafc"><b>填写规则</b><p>类型与范围由后端定义，超出范围或留空会被拒绝保存；布尔项用勾选，脱敏强度只能选 balanced / strict / off。</p></div>
-          <div class="alm-form">${keys.map((k) => {
-            const d = metaFor(k);
-            const v = initial[k];
-            let control = "";
-            if (d.type === "bool") control = `<input type="checkbox" id="cfg_${k}" ${v !== false ? "checked" : ""}>`;
-            else if (d.type === "select") control = `<select id="cfg_${k}">${(d.options || []).map((o) => `<option ${v === o ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
-            else control = `<input type="number" id="cfg_${k}" value="${esc(v === undefined || v === null ? "" : v)}" min="${d.min}" max="${d.max}" step="${d.step || 1}" required>`;
-            return `<label><span class="cfg-name">${esc(d.label || k)}<br><code style="font-size:10px;color:#94a3b8">${esc(k)}</code></span>${control}<span class="cfg-meta">默认 ${esc(String(defaults[k] === undefined ? "" : defaults[k]))} · 类型 ${esc(typeLabel(d.type))} · 范围 ${esc(rangeText(k))}</span><span class="cfg-desc">${esc(d.desc || "")}</span></label>`;
-          }).join("")}</div>
+        const entries = keys.map((k) => ({ k, d: metaFor(k) })).filter((e) => e.k !== p0Key);
+        const labelHtml = (k) => {
+          const d = metaFor(k);
+          const v = initial[k];
+          let control = "";
+          if (d.type === "bool") control = `<input type="checkbox" id="cfg_${k}" ${v !== false ? "checked" : ""}>`;
+          else if (d.type === "select") control = `<select id="cfg_${k}">${(d.options || []).map((o) => `<option ${v === o ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
+          else control = `<input type="number" id="cfg_${k}" value="${esc(v === undefined || v === null ? "" : v)}" min="${d.min}" max="${d.max}" step="${d.step || 1}" required>`;
+          return `<label><span class="cfg-name">${esc(d.label || k)}<br><code style="font-size:10px;color:#94a3b8">${esc(k)}</code><br><span class="alm-hint">分类：${esc(groupLabel(groupOf(k)))}</span></span>${control}<span class="cfg-meta">默认 ${esc(String(defaults[k] === undefined ? "" : defaults[k]))} · 类型 ${esc(typeLabel(d.type))} · 范围 ${esc(rangeText(k))}</span><span class="cfg-desc">${esc(d.desc || "")}</span></label>`;
+        };
+        const groupedHtml = groups.map((g) => {
+          const gs = entries.filter((e) => groupOf(e.k) === g.id);
+          if (!gs.length) return "";
+          return `<div class="alm-item" style="margin:4px 0 8px;background:#f1f5f9"><b>${esc(g.name)}</b> <span class="alm-hint">${esc(g.desc || "")}</span></div><div class="alm-form">${gs.map((e) => labelHtml(e.k)).join("")}</div>`;
+        }).join("");
+        pane.innerHTML = `${p0CardConfig}<div class="alm-item" style="margin-bottom:10px;background:#f8fafc"><b>填写规则</b><p>类型与范围由后端定义，超出范围或留空会被拒绝保存；布尔项用勾选，脱敏强度只能选 balanced / strict / off。参数已按分类归纳；名称按用户口径显示。</p></div>
+          ${groupedHtml}
           <div class="alm-actions" style="margin-top:14px"><button class="btn primary" id="saveCfg">保存参数</button><button class="btn" id="resetCfg">恢复默认</button></div>`;
         $("#saveCfg").onclick = async () => {
           const apply = {};

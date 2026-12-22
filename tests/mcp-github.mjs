@@ -116,7 +116,7 @@ try {
 
   const data = join(base, "data");
   const home = join(base, "home");
-  const r = await installLatestPlugin(data, "Chenxg-2024/plugin-glm", { fetchImpl: good, home, agents: ["opencode"], runInstaller: false, confirmed: true });
+  const r = await installLatestPlugin(data, "Chenxg-2024/plugin-glm", { fetchImpl: good, home, agents: ["opencode"], runInstaller: false, confirmed: true, profile: "local" });
   const e = readRegistry(data).plugins["plugin-glm"];
   check("zipball 安装身份/来源", r.ok && e && e.manifest.transport === "remote" && e.source.kind === "zipball" && e.source.tag === "v0.8.10-fixed-v5", JSON.stringify({ ok: r.ok, source: e && e.source }));
 

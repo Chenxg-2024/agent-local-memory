@@ -1,7 +1,7 @@
 ---
 name: grill-me
 description: 重大决策、方案、风险事项的结构化反方质询（grill-me + 七要素）；在改代码、定方向、批准资源、接受风险、发布交付前使用。
-version: 1.5.13
+version: 1.5.14
 priority: 0
 category: "决策咨询"
 ---

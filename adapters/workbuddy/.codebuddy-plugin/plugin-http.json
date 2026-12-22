@@ -1,6 +1,6 @@
 {
   "name": "agent-memory-http",
-  "version": "1.5.13",
+  "version": "1.5.14",
   "description": "跨 agent 持久记忆（HTTP MCP 变体：先运行 start-mcp-http.cmd，多 agent 共用一个常驻进程）",
   "skills": "./skills",
   "mcpServers": {

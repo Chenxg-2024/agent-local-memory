@@ -169,6 +169,7 @@ const LOCAL = [
   "mcp-plugin-protocol",
   "mcp-pause-resume",
   "mcp-native-pause",
+  "mcp-generic-e2e",
   "mcp-reconcile",
   "mcp-lifecycle-executor",
   "mcp-sandbox-suites",

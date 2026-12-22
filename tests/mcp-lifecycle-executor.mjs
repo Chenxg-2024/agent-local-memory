@@ -14,10 +14,6 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const write = (p, s) => { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, s, "utf8"); };
 const EXE = fileURLToPath(new URL("../tools/alm-gateway/alm-lifecycle.exe", import.meta.url));
 const hasExe = existsSync(EXE);
-if (!hasExe) {
-  console.log("SKIP mcp-lifecycle-executor 依赖 Rust 生命周期执行器 tools/alm-gateway/alm-lifecycle.exe（公开源码仓不含二进制，需安装包或自行构建）");
-  process.exit(77);
-}
 function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch { return false; } }
 function freePort() { return new Promise((res, rej) => { const s = net.createServer(); s.once("error", rej); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => res(p)); }); }); }
 function httpHealth(port) { return new Promise((resolve) => { const req = http.get({ host: "127.0.0.1", port, path: "/health", timeout: 800 }, (r) => { let t = ""; r.on("data", (c) => t += c); r.on("end", () => resolve({ status: r.statusCode, body: t })); }); req.on("error", () => resolve({ status: 0, body: "" })); req.on("timeout", () => { req.destroy(); resolve({ status: 0, body: "" }); }); }); }
@@ -136,7 +132,7 @@ try {
       lifecycle: { start: { command: process.execPath, args: ["scripts/server.mjs"], cwd: ".", timeoutMs: 7000 }, stop: { command: process.execPath, args: ["scripts/stop.mjs"], cwd: ".", timeoutMs: 5000 } },
       agents: [], autostartDefault: false, runtimePaths: ["config.json", "output"],
     }, null, 2));
-    const ins = await mcp.installPlugin(dd, src, { home, agents: [], confirmed: true, runInstaller: false, autostart: false });
+    const ins = await mcp.installPlugin(dd, src, { profile: "local", home, agents: [], confirmed: true, runInstaller: false, autostart: false });
     check("Core fixture 安装成功", ins.ok === true, String(ins.error || ""));
     if (ins.ok) {
       await mcp.setAutostart(dd, id, true);

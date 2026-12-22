@@ -1,4 +1,4 @@
-# agent-local-memory 1.5.13
+# agent-local-memory 1.5.14
 
 [简体中文](README.md) | English
 
@@ -6,10 +6,17 @@
 
 A local memory and skill infrastructure: it stores project conventions, facts, preferences, decisions and reusable workflows on your own machine, recalls the relevant context for the next request, keeps P0 rules stable in context, and turns repeated experience into reusable skills.
 
-> Current version: **1.5.13** · See [CHANGELOG.md](CHANGELOG.md)
+> Current version: **1.5.14** · See [CHANGELOG.md](CHANGELOG.md)
 
 ## Features
 
+### New in 1.5.14
+
+- **alm-mcp-v1 v1.5 standard-compliance auto admission and v1.5.1 errata (compatibility tightening + implementation alignment)**: `standardVersion:"1.5"` and manifest `schema:1` stay unchanged. New `official` admissions are automatically admitted with an HMAC ticket once H1–H12 standard compliance passes (L0–L2 automatic; L3 still requires explicit `confirm + confirmL3` plus an authorized actor). Declared `installer` and `lifecycle.start|stop|pause|resume` require a 64-hex `sha256` matching the actual script bytes; a declared installer must have exactly one script candidate token (`.exe/.ps1/.bat/.cmd/.sh/.py/.js/.mjs/.cjs` at root or subdirectory, runtime names such as node/cmd/powershell excluded); platform hosts are allowed only in fixed non-inline form for one-time installers while runtime lifecycle still forbids shell wrapping; `local` profile is capped at L2 and rejects L3 / `skill.manage` / `agents.manage`; legacy admission requires explicit `--profile local` (`legacy_degraded + carryOverOnly`); `runtimePaths` defaults to `["config.json","output"]` when omitted.
+- **Genericity and admission stability**: generic logic no longer special-cases a plugin id (only legacy plugin-glm compatibility remains, removed at version 0.12 or 2027-03-31); `computeTreeHash` skips only `.lock`, `.preseed.json` and exact `.lock.<pid>.<rand>.tmp`; run-lock atomic temp files are written under `mcp-plugins/_staging`, dead-pid residue is cleaned while live locks and user files are kept; the admission gate clears a stale legacy `needsRevalidate` flag only when ticket HMAC, manifestHash and treeHash all verify, and keeps needs-revalidate on real tampering or mismatches.
+- **Installer contract**: a whitelist-minimal environment (required OS variables + `AGENT_MEMORY_*` + `AGENT_MEMORY_NODE`/PATH injection, no host credentials or other plugin contexts); installer output is redacted before storing the last ≤4000 characters; timeouts terminate the full process tree; `--no-run-installer` records log/audit diagnostics without silent execution; installer failures roll back and map to CLI exit 5; installers run by default and `runtimePaths` preservation is verified.
+- **P0 "merge & distill" read-only preview**: the bulk-action merge flow first shows a `dryRun` preview with merged title, deduplicated merged body, priority/type/tags/scope, source refs and the exact list of records to delete; confirmation then performs the merge/delete, cancel writes nothing.
+- **Parameter naming and four groups**: the GUI parameters page uses the established names (P0 rules, P0 budget, P0 candidates, priorities P0–P6, type, tags, scope, distillation ladder, merge/distill, bulk operations, etc.) and adds a category filter, category column and four groups (rules & injection / memory organization & distillation / auto capture & conversation conclusions / UI, logs, backup & runtime); the P0 budget is an editable parameter p0BudgetTokens (default 2400, range 200–20000), editable from CLI memory config --apply and the GUI parameter editor; backend config keys remain compatible.
 ### New in 1.5.13
 
 - **Cross-agent conversation conclusion sharing** (`autoConclusion` defaults to `off`; opt in with `on`): before recall, each turn reads local host session stores (OpenCode/Loomy SQLite; Codex/WorkBuddy/Pi JSONL) read-only for the current project and stores the final assistant-visible text per turn as project-scope P4 ephemeral `auto-conclusion` notes (tags include `auto-conclusion`/`auto-capture`; TTL follows `autoCaptureTtlDays`; separate daily cap `autoConclusionDailyMax=20`; `autoConclusionMaxChars=1200`; redacted). Fingerprint dedupe and echo protection; kept out of ordinary automatic recall — visible only via the first-turn/continue handoff block (≤1 item / ≤400 chars, with an unverified notice) or explicit `memory search` / `memory handoff`; `memory conversations sync|status` and MCP `memory_handoff`. Test/isolation modes never read real session stores (`conversationRoots="none"` / `AGENT_MEMORY_TEST`).

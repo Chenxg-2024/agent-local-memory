@@ -1,3 +1,19 @@
+## 1.5.14（2026-12-22）
+
+### alm-mcp-v1 v1.5 标准合规自动准入与 v1.5.1 勘误
+- 发布 `alm-mcp-v1 v1.5`：`standardVersion:"1.5"`、manifest `schema:1` 不变；`official` 新准入改为标准合规校验通过即自动准入并自动签发 HMAC 票据（L0–L2 自动，L3 仍需 `confirm + confirmL3` 与授权操作者）；allowlist 仅作为可选信任提示。
+- v1.5.1 勘误（兼容性收紧 + 实现对齐）：`official` 新准入对已声明 `installer` 与 `lifecycle.start|stop|pause|resume` 强制 `sha256` 并校验实际脚本原始字节；安装脚本恰好一个脚本候选 token（支持 `.exe` 根级/子目录直接入口并排除运行时名）；一次性 installer 平台宿主仅允许固定非内联参数形态；`local` 最高 L2 并拒绝 L3/`skill.manage`/`agents.manage`；legacy 仅显式 `--profile local`；`runtimePaths` 默认 `["config.json","output"]`；plugin-glm 旧版兼容收拢并带版本上限/失效日期。
+
+### installer 执行契约与准入稳定性
+- 受控白名单最小环境、安装输出先脱敏再保留尾部 ≤4000、超时终止整个进程树、`--no-run-installer` 日志/审计诊断标注、安装器失败回滚并映射 CLI exit 5、默认执行 installer 与 runtimePaths 保留校验。
+- run-lock 原子临时文件写入 `mcp-plugins/_staging`；`computeTreeHash` 仅跳过 `.lock`、`.preseed.json` 与精确 `.lock.<pid>.<rand>.tmp`；清理死 pid 残留并保留活锁/用户文件；准入写闸门在票据/HMAC/manifestHash/treeHash 全通过时自动清除旧遗留 `needsRevalidate` 标记（真实篡改/失配保持拒绝）。
+
+### 界面与功能
+- **P0「合并蒸馏」只读预览**：批量操作合并蒸馏先展示合并后标题、正文、优先级/类型/标签/作用域、来源 refs 与将删除旧记录清单，确认后才执行合并删除。
+- **参数命名与四类归纳**：GUI 参数页统一按既定口径命名并增加分类筛选/分类列/四类分组；P0 预算改为可编辑参数 p0BudgetTokens（默认 2400，范围 200–20000；CLI memory config --apply 与 GUI 参数页共用同一 key，可编辑并即时生效）；后端 key 兼容。
+
+### 验证与兼容性
+- 需要 Node.js >= 22.5.0；既有 1.5.x 数据布局兼容；`autoCapture=prompt`、`autoConclusion=off` 默认保持不变；全局只保留 P0；公开源码仓不含运行时、模型、Rust 二进制、私有技能和内部文档。
 ## 1.5.13（2026-12-19）
 
 ### 2026-12-21：提请拍板 P0 / 新装首启自动闸门 / plugin-glm 隔离传播补测

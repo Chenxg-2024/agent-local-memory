@@ -1,6 +1,7 @@
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import net from "node:net";
 import http from "node:http";
 import { spawn, spawnSync } from "node:child_process";
@@ -9,16 +10,17 @@ import * as conf from "../engine/mcp-conformance.mjs";
 import { pluginCapabilities } from "../engine/mcp-plugins.mjs";
 let fail = 0;
 const check = (name, ok, detail = "") => { console.log((ok ? "PASS" : "FAIL") + "  " + name + (detail ? "  :: " + detail : "")); if (!ok) fail++; };
-const sha = "a".repeat(64);
+const sha = createHash("sha256").update("process.exit(0);\n").digest("hex");
 const base = mkdtempSync(join(tmpdir(), "am-v14-"));
 const pluginDir = join(base, "plugin"); mkdirSync(pluginDir, { recursive: true });
 writeFileSync(join(pluginDir, "package.json"), JSON.stringify({ name: "mcp-v14-demo", version: "1.0.0" }, null, 2));
+for (const n of ["s.mjs", "t.mjs", "p.mjs", "r.mjs"]) writeFileSync(join(pluginDir, n), "process.exit(0);\n");
 const manifest = {
   schema: 1, id: "mcp-v14-demo", name: "mcp-v14-demo", version: "1.0.0", transport: "remote",
   url: "http://127.0.0.1:19994/mcp", health: { type: "http", url: "http://127.0.0.1:19994/health", expect: 200, sameOrigin: true, expectBody: { plugin: "mcp-v14-demo" } },
   lifecycle: {
-    start: { command: "node", args: ["s.mjs"], cwd: ".", timeoutMs: 5000 },
-    stop: { command: "node", args: ["t.mjs"], cwd: ".", timeoutMs: 5000 },
+    start: { command: "node", args: ["s.mjs"], cwd: ".", timeoutMs: 5000, sha256: sha },
+    stop: { command: "node", args: ["t.mjs"], cwd: ".", timeoutMs: 5000, sha256: sha },
     pause: { command: "node", args: ["p.mjs"], cwd: ".", timeoutMs: 5000, sha256: sha },
     resume: { command: "node", args: ["r.mjs"], cwd: ".", timeoutMs: 5000, sha256: sha },
   },
@@ -40,9 +42,9 @@ const legacyManifest = { ...manifest, pauseMode: undefined, pauseLevel: undefine
 const lg = conf.validateManifestV14(legacyManifest, { legacy: true });
 check("legacy 0.10.x 豁免仅 warning 可通过", lg.ok === true && lg.warnings.some((w) => w.code === "legacy-v14-exempt"), JSON.stringify({ b: lg.blockers, w: lg.warnings }));
 const cap = pluginCapabilities(join(base, "data"));
-check("capabilities 暴露 v1.4/productVersion/测试通道/暂停恢复", cap.standard === "alm-mcp-v1" && cap.standardVersion === "1.4" && cap.productVersion === "1.5.13" && Array.isArray(cap.standardFeatures) && cap.standardFeatures.length === 6 && cap.standardFeatures.includes("pause-resume") && cap.standardFeatures.includes("api-test-channel") && cap.features.pauseResume === true && cap.features.apiTestChannel === true);
+check("capabilities 暴露 v1.5/productVersion/测试通道/暂停恢复/标准自动准入", cap.standard === "alm-mcp-v1" && cap.standardVersion === "1.5" && cap.productVersion === "1.5.14" && Array.isArray(cap.standardFeatures) && cap.standardFeatures.length === 7 && cap.standardFeatures.includes("pause-resume") && cap.standardFeatures.includes("api-test-channel") && cap.standardFeatures.includes("standard-compliance-admission") && cap.features.pauseResume === true && cap.features.apiTestChannel === true && cap.features.standardComplianceAdmission === true);
 const r1 = await conf.runMcpTest({ dataDir: join(base, "data"), path: pluginDir, suites: ["manifest", "error-envelope"], confirm: true, dryRun: true });
-check("测试通道静态套件通过", r1.ok === true && r1.standardVersion === "1.4" && r1.suites.length === 2, JSON.stringify(r1.blockers));
+check("测试通道静态套件通过", r1.ok === true && r1.standardVersion === "1.5" && r1.suites.length === 2, JSON.stringify(r1.blockers));
 const r2 = await conf.runMcpTest({ dataDir: join(base, "data"), path: pluginDir, confirm: false });
 check("测试通道缺 confirm 被拒", r2.ok === false && r2.blockers[0].code === "confirm-required");
 const r3 = await conf.runMcpTest({ dataDir: join(base, "data"), path: pluginDir, suites: ["manifest", "pause-resume"], confirm: true, dryRun: true });
@@ -51,7 +53,7 @@ check("沙箱套件真实执行：缺可运行脚本返回 sandbox-start-failed 
 const dd = join(base, "data");
 const port = await new Promise((res, rej) => { const s = net.createServer(); s.once("error", rej); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => res(p)); }); });
 const child = spawn(process.execPath, [new URL("../engine/gui-server.mjs", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"), "--port", String(port), "--data-dir", dd, "--project", join(base, "proj"), "--no-auth"], { cwd: join(process.cwd()), stdio: "ignore", windowsHide: true });
-function req(path, method = "GET", body = "", extra = {}) { return new Promise((resolve) => { const r = http.request({ host: "127.0.0.1", port, path, method, headers: Object.assign({ host: "127.0.0.1:" + port }, body ? { "content-type": "application/json", "content-length": Buffer.byteLength(body) } : {}, extra || {}), timeout: 5000 }, (res) => { let t = ""; res.on("data", (c) => t += c); res.on("end", () => resolve({ status: res.statusCode, text: t, json: (() => { try { return JSON.parse(t); } catch { return null; } })() })); }); r.on("error", () => resolve({ status: 0, text: "" })); r.on("timeout", () => { try { r.destroy(); } catch {} resolve({ status: 0, text: "" }); }); if (body) r.write(body); r.end(); }); }
+function req(path, method = "GET", body = "", extra = {}) { return new Promise((resolve) => { const r = http.request({ host: "127.0.0.1", port, path, method, headers: Object.assign({ host: "127.0.0.1:" + port }, body ? { "content-type": "application/json", "content-length": Buffer.byteLength(body) } : {}, extra || {}), timeout: 15000 }, (res) => { let t = ""; res.on("data", (c) => t += c); res.on("end", () => resolve({ status: res.statusCode, text: t, json: (() => { try { return JSON.parse(t); } catch { return null; } })() })); }); r.on("error", () => resolve({ status: 0, text: "" })); r.on("timeout", () => { try { r.destroy(); } catch {} resolve({ status: 0, text: "" }); }); if (body) r.write(body); r.end(); }); }
 const originH = { origin: "http://127.0.0.1:" + port };
 const postTest = (token, body, extra = {}) => req("/api/mcp-admission/test", "POST", JSON.stringify(body), Object.assign({}, originH, token ? { authorization: "Bearer " + token } : {}, extra || {}));
 try {
@@ -59,7 +61,7 @@ try {
   for (let i = 0; i < 40; i++) { const h = await req("/health"); if (h.status === 200) { ready = true; break; } await new Promise((r) => setTimeout(r, 150)); }
   check("临时 GUI 后端启动", ready === true);
   const c = await req("/api/mcp-plugins/capabilities");
-  check("HTTP capabilities 返回 v1.4/productVersion", c.status === 200 && c.json && c.json.standard === "alm-mcp-v1" && c.json.standardVersion === "1.4" && c.json.productVersion === "1.5.13" && c.json.standardFeatures.includes("api-test-channel") && c.json.features && c.json.features.pauseResume === true && c.json.features.apiTestChannel === true);
+  check("HTTP capabilities 返回 v1.5/productVersion 1.5.14", c.status === 200 && c.json && c.json.standard === "alm-mcp-v1" && c.json.standardVersion === "1.5" && c.json.productVersion === "1.5.14" && c.json.standardFeatures.includes("api-test-channel") && c.json.standardFeatures.includes("standard-compliance-admission") && c.json.features && c.json.features.pauseResume === true && c.json.features.apiTestChannel === true);
   const noTok = await postTest("", { path: pluginDir, confirm: true, dryRun: true });
   check("HTTP 测试通道无票据返回 401 test-token-required", noTok.status === 401 && noTok.json && noTok.json.code === "test-token-required", JSON.stringify({ s: noTok.status, c: noTok.json && noTok.json.code }));
   const tok1 = conf.issueTestToken(dd, { path: pluginDir });
@@ -70,7 +72,7 @@ try {
   check("HTTP 测试通道缺 confirm 返回 409 且票据未消费", nf.status === 409 && nf.json && nf.json.code === "confirm-required" && conf.verifyTestToken(dd, tok1.testToken).ok === true, JSON.stringify({ s: nf.status, c: nf.json && nf.json.code }));
   const t = await postTest(tok1.testToken, { path: pluginDir, suites: ["manifest", "error-envelope"], confirm: true, dryRun: true });
   const reportId = t.json && t.json.testId;
-  check("HTTP /api/mcp-admission/test 带票据返回报告与 reportUrl", t.status === 200 && t.json && t.json.ok === true && t.json.standardVersion === "1.4" && t.json.redacted === true && t.json.reportUrl === "/api/mcp-admission/test/" + reportId && typeof t.json.expiresAt === "string", JSON.stringify({ s: t.status, b: t.json && t.json.blockers, url: t.json && t.json.reportUrl }));
+  check("HTTP /api/mcp-admission/test 带票据返回报告与 reportUrl", t.status === 200 && t.json && t.json.ok === true && t.json.standardVersion === "1.5" && t.json.redacted === true && t.json.reportUrl === "/api/mcp-admission/test/" + reportId && typeof t.json.expiresAt === "string", JSON.stringify({ s: t.status, b: t.json && t.json.blockers, url: t.json && t.json.reportUrl }));
   const reused = await postTest(tok1.testToken, { path: pluginDir, confirm: true, dryRun: true });
   check("同一测试票据二次提交被拒（一次性）", reused.status === 401 && reused.json && reused.json.code === "test-token-used", JSON.stringify({ s: reused.status, c: reused.json && reused.json.code }));
   const rep = await req(t.json.reportUrl, "GET", "", { authorization: "Bearer " + tok1.testToken });
@@ -107,7 +109,7 @@ try {
   const cTok = spawnSync(process.execPath, [cli, "mcp", "test-token", "--data-dir", dd, "--path", pluginDir, "--json"], { encoding: "utf8", windowsHide: true, timeout: 20000 });
   check("CLI memory mcp test-token 签发一次性票据", cTok.status === 0 && /almtest\.v1\.[a-f0-9]{32}\.[a-f0-9]{64}/.test(String(cTok.stdout || "")), JSON.stringify({ code: cTok.status, out: String(cTok.stdout || "").slice(0, 90) }));
   const cTest = spawnSync(process.execPath, [cli, "mcp", "test", "--data-dir", dd, "--path", pluginDir, "--suites", "manifest,error-envelope", "--yes", "--json"], { encoding: "utf8", windowsHide: true, timeout: 20000 });
-  check("CLI memory mcp test 经票据闸门通过", cTest.status === 0 && /"ok":\s*true/.test(String(cTest.stdout || "")) && /"standardVersion":\s*"1\.4"/.test(String(cTest.stdout || "")), JSON.stringify({ code: cTest.status, out: String(cTest.stdout || "").slice(0, 120), err: String(cTest.stderr || "").slice(0, 80) }));
+  check("CLI memory mcp test 经票据闸门通过", cTest.status === 0 && /"ok":\s*true/.test(String(cTest.stdout || "")) && /"standardVersion":\s*"1\.5"/.test(String(cTest.stdout || "")), JSON.stringify({ code: cTest.status, out: String(cTest.stdout || "").slice(0, 120), err: String(cTest.stderr || "").slice(0, 80) }));
   const cNoConfirm = spawnSync(process.execPath, [cli, "mcp", "test", "--data-dir", dd, "--path", pluginDir, "--suites", "manifest", "--json"], { encoding: "utf8", windowsHide: true, timeout: 20000 });
   check("CLI memory mcp test 缺 --yes 返回 confirm-required", /"code":\s*"confirm-required"/.test(String(cNoConfirm.stdout || "")) || /"code":\s*"confirm-required"/.test(String(cNoConfirm.stderr || "")), JSON.stringify({ code: cNoConfirm.status, out: String(cNoConfirm.stdout || "").slice(0, 100) }));
 } finally { try { child.kill(); } catch {} }

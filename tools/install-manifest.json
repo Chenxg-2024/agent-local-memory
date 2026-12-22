@@ -1,5 +1,5 @@
 {
-  "version": "1.5.13",
+  "version": "1.5.14",
   "note": "安装器复制清单的唯一事实源。install.ps1、selfcheck-package.mjs、change-gate.mjs、delivery-sandbox.mjs 共用；新增/删除运行时要复制的项，先改本文件。",
   "dirs": [
     "engine",

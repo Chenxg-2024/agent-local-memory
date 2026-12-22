@@ -1,4 +1,4 @@
-# agent-local-memory 1.5.13
+# agent-local-memory 1.5.14
 
 中文 | [English](README.en.md)
 
@@ -6,10 +6,17 @@
 
 它是本机运行的一套记忆与技能基础设施：把对话里的项目约定、事实、偏好、决策和可复用流程保存下来，下次自动召回；把 P0 铁律稳定放进上下文；用 Skill 把重复经验沉淀成可复用能力。
 
-> 当前版本：**1.5.13** · 见 [CHANGELOG.md](CHANGELOG.md)
+> 当前版本：**1.5.14** · 见 [CHANGELOG.md](CHANGELOG.md)
 
 ## 功能特性
 
+### 1.5.14 新增
+
+- **alm-mcp-v1 v1.5 标准合规自动准入与 v1.5.1 勘误（兼容性收紧 + 实现对齐）**：`standardVersion:"1.5"`、`manifest schema:1` 不变；`official` 新准入在标准合规静态校验（H1–H12）通过后自动准入并签发 HMAC 票据（L0–L2 自动，L3 仍需显式 `confirm + confirmL3` 与授权操作者）；`official` 新准入对已声明的 `installer` / `lifecycle.start|stop|pause|resume` 强制 64 位 `sha256` 并与实际脚本原始字节一致；安装脚本必须恰好一个脚本候选 token（支持 `.exe/.ps1/.bat/.cmd/.sh/.py/.js/.mjs/.cjs` 根级或子目录入口，并排除 node/cmd/powershell 等运行时名）；一次性 installer 允许固定非内联参数形态的平台宿主，运行期 lifecycle 继续禁止 shell 包装；`local` 最高 L2 并拒绝 L3 / `skill.manage` / `agents.manage`；legacy 仅显式 `--profile local` 走 `legacy_degraded + carryOverOnly`；`runtimePaths` 未声明时默认 `["config.json","output"]`。
+- **通用化与准入稳定性**：去除通用逻辑中的 plugin id 特判（仅保留 plugin-glm 旧版本兼容，版本上限 0.12 或 2027-03-31 起移除）；`computeTreeHash` 仅跳过 `.lock`、`.preseed.json` 与精确 `.lock.<pid>.<rand>.tmp`；run-lock 原子临时文件写入数据目录下 `mcp-plugins/_staging`，清理死 pid 残留并保留活锁与用户文件；准入写闸门仅在票据 HMAC、manifestHash、treeHash 全部通过时自动清除旧遗留 `needsRevalidate` 标记，真实篡改或哈希失配仍保持 needs-revalidate。
+- **installer 执行契约**：受控白名单最小环境（系统必需变量 + `AGENT_MEMORY_*` + `AGENT_MEMORY_NODE`/PATH 注入，不继承宿主凭据或其他插件上下文）；安装输出先脱敏再保留尾部 ≤4000 字符；超时终止整个进程树；`--no-run-installer` 写日志/审计诊断标记且不静默执行；安装器失败回滚并映射 CLI exit 5；默认执行 installer 并校验 `runtimePaths` 保留。
+- **P0「合并蒸馏」只读预览**：批量操作中的「合并蒸馏」先以 `dryRun` 展示合并后标题、去重合并正文、优先级/类型/标签/作用域、来源 refs 与将删除的旧记录清单；确认后才执行合并删除；取消不写库。
+- **参数命名与四类归纳**：GUI 参数页采用既定口径名称（P0 铁律 / P0 预算 / P0 候选 / 优先级 P0–P6 / 类型 / 标签 / 作用域 / 蒸馏阶梯 / 合并蒸馏 / 批量操作等），新增分类筛选、分类列与四类分组（规则与注入 / 记忆整理与蒸馏 / 自动记录与对话结论 / 界面、日志、备份与运行）；P0 预算改为可编辑参数 p0BudgetTokens（默认 2400，范围 200–20000）：CLI 用 memory config --apply 修改，GUI 顶部可编辑卡片/参数配置输入框均可编辑；后端配置 key 兼容不变。
 ### 1.5.13 新增
 
 - **跨 agent 对话结论共享**（`autoConclusion` 默认 `off`，需显式 `on`）：每轮同步前只读取本机各宿主会话库（OpenCode/Loomy SQLite；Codex/WorkBuddy/Pi JSONL），按项目范围提取每轮最终 assistant 可见文本，裁剪为项目域 P4 临时 `auto-conclusion` 笔记（标签含 `auto-conclusion`/`auto-capture`、TTL 沿用 `autoCaptureTtlDays`、独立每日上限 `autoConclusionDailyMax=20`、最大 `autoConclusionMaxChars=1200`、脱敏）；指纹去重与回声防护；不进入普通自动召回池，仅新会话首轮/继续前文 handoff 块（≤1 条 / ≤400 字符，带未核实提示）或显式 `memory search` / `memory handoff` 可见；`memory conversations sync|status` 与 MCP `memory_handoff`。测试/隔离模式不读真实会话库（`conversationRoots="none"` / `AGENT_MEMORY_TEST`）。

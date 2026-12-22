@@ -55,7 +55,7 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { JournalStore } from "./engine/shard.mjs";
-import { P0_BUDGET_TOKENS, estimateTokens } from "./engine/p0-budget.mjs";
+import { P0_BUDGET_TOKENS, P0_BUDGET_MIN, P0_BUDGET_MAX, estimateTokens } from "./engine/p0-budget.mjs";
 import { renderP0Lines } from "./engine/p0-render.mjs";
 import { maybeSweep } from "./engine/sweep-schedule.mjs";
 import { skillIndexSnapshot, recallWithGate, renderSkillCard, auditSkillEvent } from "./engine/skill-recall.mjs";
@@ -1089,6 +1089,7 @@ function applyOptionDefaults(o) {
     contextBudget: num(src.contextBudget, CONTEXT_BUDGET, 1000, 20000),
     contextMaxItems: num(src.contextMaxItems, CONTEXT_MAX_ITEMS, 1, 24),
     rulesBudget: num(src.rulesBudget, 600, 200, 4000),
+    p0BudgetTokens: num(src.p0BudgetTokens, P0_BUDGET_TOKENS, P0_BUDGET_MIN, P0_BUDGET_MAX),
     // 1.4.8：长上下文冻结阈值（0=关闭）。prompt ≥ 阈值且已有注入基线时，本轮不改写历史块；
     // 过渡保护：代理把动态记忆块搬出 system 后，可放开此阈值提高召回覆盖。
     freezeAfterTokens: num(src.freezeAfterTokens, 64000, 0, 196608),
@@ -1119,7 +1120,7 @@ function applyOptionDefaults(o) {
 /** 可配置参数名单（config 动作校验用）。 */
 const OPTION_KEYS = [
   "isolate", "hotWindow", "factMax", "globalMax", "globalPriorityMax", "globalWeight",
-  "halfLifeDays", "contextBudget", "contextMaxItems", "rulesBudget", "freezeAfterTokens", "contextGate", "cacheTtlMs", "trimBatch", "redact",
+  "halfLifeDays", "contextBudget", "contextMaxItems", "rulesBudget", "p0BudgetTokens", "freezeAfterTokens", "contextGate", "cacheTtlMs", "trimBatch", "redact",
   "suggestRepeats", "habitMin", "autoGui", "autoCapture", "autoCaptureDailyMax", "autoCaptureTtlDays",
   "autoConclusion", "autoConclusionDailyMax", "autoConclusionMaxChars", "autoConclusionFirstTurn", "autoConclusionFirstTurnMax", "conversationSyncStaleSec", "conversationSyncBudgetMs", "conversationRoots",
 ];
@@ -1142,7 +1143,7 @@ async function memoryOptions(ctx) {
 
 /** 一行式参数摘要（stats / config 共用）。 */
 function formatOptsLine(o) {
-  return `参数 isolate=${o.isolate} hotWindow=${o.hotWindow} factMax=${o.factMax} globalMax=${o.globalMax} globalPriorityMax=${o.globalPriorityMax} globalWeight=${o.globalWeight} halfLifeDays=${o.halfLifeDays} contextBudget=${o.contextBudget} contextMaxItems=${o.contextMaxItems} rulesBudget=${o.rulesBudget} freezeAfterTokens=${o.freezeAfterTokens} cacheTtlMs=${o.cacheTtlMs} trimBatch=${o.trimBatch} redact=${o.redact} suggestRepeats=${o.suggestRepeats} habitMin=${o.habitMin} autoGui=${o.autoGui} autoCapture=${o.autoCapture} autoCaptureDailyMax=${o.autoCaptureDailyMax} autoCaptureTtlDays=${o.autoCaptureTtlDays} autoConclusion=${o.autoConclusion} autoConclusionDailyMax=${o.autoConclusionDailyMax} autoConclusionMaxChars=${o.autoConclusionMaxChars} autoConclusionFirstTurn=${o.autoConclusionFirstTurn} autoConclusionFirstTurnMax=${o.autoConclusionFirstTurnMax}`;
+  return `参数 isolate=${o.isolate} hotWindow=${o.hotWindow} factMax=${o.factMax} globalMax=${o.globalMax} globalPriorityMax=${o.globalPriorityMax} globalWeight=${o.globalWeight} halfLifeDays=${o.halfLifeDays} contextBudget=${o.contextBudget} contextMaxItems=${o.contextMaxItems} rulesBudget=${o.rulesBudget} p0BudgetTokens=${o.p0BudgetTokens} freezeAfterTokens=${o.freezeAfterTokens} cacheTtlMs=${o.cacheTtlMs} trimBatch=${o.trimBatch} redact=${o.redact} suggestRepeats=${o.suggestRepeats} habitMin=${o.habitMin} autoGui=${o.autoGui} autoCapture=${o.autoCapture} autoCaptureDailyMax=${o.autoCaptureDailyMax} autoCaptureTtlDays=${o.autoCaptureTtlDays} autoConclusion=${o.autoConclusion} autoConclusionDailyMax=${o.autoConclusionDailyMax} autoConclusionMaxChars=${o.autoConclusionMaxChars} autoConclusionFirstTurn=${o.autoConclusionFirstTurn} autoConclusionFirstTurnMax=${o.autoConclusionFirstTurnMax}`;
 }
 
 /** 记录的域：v2 读 scope 字段；v1 老记录按 projectID 推断（unknown → 全局）。 */
@@ -5071,7 +5072,7 @@ function buildMemoryTool(ctx) {
           type: "object",
           description:
             "config 用：要覆盖的参数键值对（isolate/hotWindow/factMax/globalMax/globalPriorityMax/globalWeight/" +
-            "halfLifeDays/contextBudget/contextMaxItems/rulesBudget/hookInjectEvery/cacheTtlMs/trimBatch/redact/" +
+            "halfLifeDays/contextBudget/contextMaxItems/rulesBudget/p0BudgetTokens/hookInjectEvery/cacheTtlMs/trimBatch/redact/" +
             "suggestRepeats/habitMin/autoGui/autoCapture/contextGate），持久保存立即生效",
         },
         clear: { type: "boolean", description: "config 用：true=清除全部运行时覆盖，恢复默认/配置文件值" },

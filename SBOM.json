@@ -7,7 +7,7 @@
     "component": {
       "type": "application",
       "name": "agent-local-memory",
-      "version": "1.5.13",
+      "version": "1.5.14",
       "licenses": [{ "license": { "id": "MIT" } }]
     }
   },

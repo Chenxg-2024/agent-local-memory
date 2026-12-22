@@ -24,7 +24,7 @@ import { isGlobalNonP0, GLOBAL_NON_P0_ERROR, p0LowValueReason, lowValueOf } from
 import { collectBody } from "./http-body.mjs";
 import { openMemory, DEFAULTS, OPTION_KEYS } from "./memory-engine.mjs";
 import { readBoundRoots, resolveProjectIdentity } from "./project-identity.mjs";
-import { estimateTokens } from "./p0-budget.mjs";
+import { estimateTokens, P0_BUDGET_TOKENS, P0_BUDGET_MIN, P0_BUDGET_MAX } from "./p0-budget.mjs";
 import { doctor } from "./health.mjs";
 import { createBackup, readPartialBackup, writePartialBackup } from "./backup.mjs";
 import { auditLog, auditQuery, auditFacets } from "./audit.mjs";
@@ -191,6 +191,15 @@ const SESSION_TTL_MS = 12 * 3600 * 1000;
 function cleanupAuth() {
   const now = Date.now();
   for (const [k, v] of sessionTokens) if (!v || v.expiresAt <= now) sessionTokens.delete(k);
+}
+// 1.5.14：L3 操作者由 ALM 控制面通道派生，不采信请求体自报；GUI 页面会话下发 HttpOnly 会话 Cookie。
+const UI_SESSION_TOKEN = randomBytes(24).toString("hex");
+function hasUiSession(req) {
+  const c = String((req && req.headers && req.headers.cookie) || "");
+  return c.split(/;\s*/).some((x) => x === "alm_ui_session=" + UI_SESSION_TOKEN);
+}
+function actorFromRequest(req) {
+  return hasUiSession(req) ? "gui-user" : "api";
 }
 if (requireToken) {
   tokenFile = tokenFileArg || join(resolveDataDir(dataDir), "http.token");
@@ -1263,17 +1272,18 @@ function projectLabel(id, meta) {
 
 // ── 1.4.3 GUI 辅助：参数元数据 / 自检缓存 / skill 聚合 ──
 const PARAM_META = {
-  autoGui: { label: "插件自动启用 Host", type: "bool", desc: "宿主启动时自动拉起 GUI" },
+  autoGui: { label: "自动启用 GUI（宿主启动时）", type: "bool", desc: "宿主启动时自动拉起 GUI" },
   isolate: { label: "项目隔离", type: "bool", desc: "开启后项目域互相隔离；关闭等价全区共享" },
   hotWindow: { label: "片段窗口条数", type: "number", min: 500, max: 10000, desc: "最近片段窗口保留条数" },
   factMax: { label: "事实层条数", type: "number", min: 100, max: 10000, desc: "事实层（kind=fact）独立容量" },
   globalMax: { label: "每轮全局条数", type: "number", min: 0, max: 12, desc: "每轮注入的全局域条数上限" },
-  globalPriorityMax: { label: "全局注入优先级门槛", type: "number", min: 0, max: 6, desc: "只有 ≤ 该优先级的全局条目可跨项目动态注入；默认 0=只共享 P0 铁律（全局只留 P0）" },
+  globalPriorityMax: { label: "全局共享优先级门槛（默认只共享 P0 铁律）", type: "number", min: 0, max: 6, desc: "只有 ≤ 该优先级的全局条目可跨项目动态注入；默认 0=只共享 P0 铁律（全局只留 P0）" },
   globalWeight: { label: "全局权重", type: "number", min: 0.1, max: 1, step: 0.01, desc: "全局条目在召回打分中的权重" },
   halfLifeDays: { label: "片段半衰期(天)", type: "number", min: 1, max: 365, desc: "片段窗口时间衰减半衰期" },
-  contextBudget: { label: "注入字符预算", type: "number", min: 1000, max: 20000, desc: "每轮注入的字符预算上限" },
+  contextBudget: { label: "每轮注入字符预算", type: "number", min: 1000, max: 20000, desc: "每轮注入的字符预算上限" },
   contextMaxItems: { label: "每轮注入条数", type: "number", min: 1, max: 24, desc: "每轮最多注入几条记忆" },
-  rulesBudget: { label: "铁律独立预算", type: "number", min: 200, max: 4000, desc: "P0 铁律单独使用的字符预算，不占历史召回额度" },
+  rulesBudget: { label: "P0 铁律独立字符预算", type: "number", min: 200, max: 4000, desc: "P0 铁律单独使用的字符预算（与“P0 预算 2400 tokens”是两回事），不占历史召回额度" },
+  p0BudgetTokens: { label: "P0 预算", type: "number", min: P0_BUDGET_MIN, max: P0_BUDGET_MAX, desc: "每轮注入的 P0 铁律/条款总预算（tokens，可编辑；默认 2400，范围 200–20000）；当前用量/条数见 p0Tokens/p0Budget/p0Over，不占历史召回额度；P0 铁律独立字符预算另见 rulesBudget" },
   hookInjectEvery: { label: "Hook 注入间隔", type: "number", min: 1, max: 30, desc: "默认 1=每轮注入（唯一记忆前提）；>1 为低频降级模式" },
   autoCapture: { label: "自动捕获提问", type: "select", options: ["off", "prompt", "all"], desc: "off=不记录提问；prompt=记录长提问（默认；项目域 P4、有效期 autoCaptureTtlDays 默认7天/可配1–30、每日上限30）；all=短提问也记录" },
   autoCaptureDailyMax: { label: "每日自动捕获上限", type: "number", min: 1, max: 500, desc: "每个项目每天最多自动捕获条数（默认 30；超限停止捕获）" },
@@ -1300,7 +1310,27 @@ const PARAM_META = {
   backupPartialDays: { label: "部分备份保留天数", type: "number", min: 1, max: 365, desc: "删除前快照（tar.gz）保留天数" },
   backupGlobalDays: { label: "全局备份保留天数", type: "number", min: 1, max: 365, desc: "每日全局备份保留天数" },
   guiPort: { label: "GUI 端口", type: "number", min: 1024, max: 65535, desc: "Web 管理端口（配合插件管理页切换）" },
+  nodeMemorySoftMB: { label: "Node 后端内存软线(MB)", type: "number", min: 128, max: 8192, desc: "Node 后端 RSS 软线（默认 512MB）；达到软线按重启模式处理" },
+  nodeMemoryHardMB: { label: "Node 后端内存硬线(MB)", type: "number", min: 128, max: 8192, desc: "Node 后端 RSS 硬线（默认 1024MB）；达到硬线进入告警/排水保护" },
+  nodeMemCacheMax: { label: "openMemory 缓存实例上限", type: "number", min: 1, max: 16, desc: "GUI 同时缓存的项目 openMemory 实例上限（默认 4）" },
+  nodeMemoryRestartMode: { label: "Node 后端内存重启模式", type: "select", options: ["warn-only", "restart"], desc: "warn-only=仅告警不自动重启（默认）；restart=达到软线按闸门重启" },
 };
+// 参数归纳分类（用户口径：只用“P0 铁律 / P0 预算 / 蒸馏 / 自动记录 / 运行”等既有叫法，不再另造名词）
+const PARAM_GROUPS = [
+  { id: "rules", name: "规则与注入", desc: "P0 铁律、P0 预算与每轮注入相关" },
+  { id: "memory", name: "记忆整理与蒸馏", desc: "片段/事实容量、衰减、合并去重与召回权重" },
+  { id: "capture", name: "自动记录与对话结论", desc: "自动捕获提问、跨 agent 对话结论共享与同步" },
+  { id: "ops", name: "界面、日志、备份与运行", desc: "GUI 端口、日志轮转、备份保留、Node 后端内存治理" },
+];
+const PARAM_GROUP_OF = {
+  globalMax: "rules", globalPriorityMax: "rules", contextBudget: "rules", contextMaxItems: "rules", rulesBudget: "rules", p0BudgetTokens: "rules", hookInjectEvery: "rules", contextGate: "rules", contextBudgetRatio: "rules", contextRefreshRatio: "rules", contextPromptBaseline: "rules",
+  isolate: "memory", hotWindow: "memory", factMax: "memory", globalWeight: "memory", halfLifeDays: "memory", cacheTtlMs: "memory", trimBatch: "memory", habitMin: "memory", suggestRepeats: "memory", redact: "memory",
+  autoCapture: "capture", autoCaptureDailyMax: "capture", autoCaptureTtlDays: "capture", autoConclusion: "capture", autoConclusionDailyMax: "capture", autoConclusionMaxChars: "capture", autoConclusionFirstTurn: "capture", autoConclusionFirstTurnMax: "capture", conversationSyncStaleSec: "capture", conversationSyncBudgetMs: "capture", conversationRoots: "capture",
+  autoGui: "ops", guiPort: "ops", logMaxBytes: "ops", logKeep: "ops", backupPartialDays: "ops", backupGlobalDays: "ops", nodeMemorySoftMB: "ops", nodeMemoryHardMB: "ops", nodeMemCacheMax: "ops", nodeMemoryRestartMode: "ops",
+};
+for (const k of Object.keys(PARAM_META)) PARAM_META[k].group = PARAM_GROUP_OF[k] || "ops";
+// 用户口径标注：P0 预算可编辑参数（key=p0BudgetTokens；CLI/GUI 同一参数），供 GUI 明确展示与编辑；与 rulesBudget（P0 铁律独立字符预算）区分。
+const P0_BUDGET_INFO = { label: "P0 预算", key: "p0BudgetTokens", tokens: P0_BUDGET_TOKENS, editable: true, desc: "每轮注入的 P0 铁律/条款总预算（tokens，可编辑；默认 2400，范围 200–20000）；当前用量/条数见 p0Tokens/p0Budget/p0Over，不占历史召回额度；P0 铁律独立字符预算另见 rulesBudget" };
 
 function selfcheckFile() {
   return join(resolveDataDir(dataDir), "logs", "selfcheck-last.json");
@@ -2098,6 +2128,10 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
         confirmed: b.confirm === true,
         dryRun,
         expectedHash: typeof b.hash === "string" ? b.hash : "",
+        runInstaller: b.runInstaller !== false,
+        confirmL3: b.confirmL3 === true,
+        actor: actorFromRequest(req),
+        profile: typeof b.profile === "string" ? b.profile : undefined,
       });
       if (!dryRun) auditLog(dd, { type: "mcp.install", action: "gui", agent: "gui", ok: !!r.ok, detail: String(r.id || b.dir || "") });
       reply(res, dryRun ? 200 : (r.ok ? 200 : 400), r, origin);
@@ -2196,16 +2230,12 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
     const dd = resolveDataDir(dataDir);
     let b;
     try { b = JSON.parse((await readBody(req)) || "{}"); } catch { reply(res, 400, { ok: false, code: "bad-json", error: "请求体不是合法 JSON" }, origin); return true; }
-    if (b.confirm !== true) {
-      reply(res, 400, { ok: false, code: "confirm-required", error: "准入需要 confirm:true", detail: { blockerKind: "policy" }, blockers: [{ code: "confirm-required", message: "准入需要 confirm:true", blockerKind: "policy" }], warnings: [] }, origin);
-      return true;
-    }
     const r = await admitPlugin(dd, {
       id: b.id ? String(b.id) : "", path: b.path ? String(b.path) : "", profile: b.profile, tier: b.tier,
-      confirm: true, dryRun: b.dryRun === true, migrate: b.migrate === true, legacyIdentity: b.legacyIdentity === true,
-      actor: "gui-user",
+      confirm: b.confirm === true, confirmL3: b.confirmL3 === true, dryRun: b.dryRun === true, migrate: b.migrate === true, legacyIdentity: b.legacyIdentity === true,
+      actor: actorFromRequest(req),
     });
-    const status = r.ok ? 200 : r.code === "not-installed" ? 404 : r.code === "approval-required" || r.code === "source-not-allowlisted" ? 403 : 409;
+    const status = r.ok ? 200 : r.code === "not-installed" ? 404 : r.code === "approval-required" ? 403 : r.code === "confirm-required" ? 400 : 409;
     reply(res, status, r, origin);
     return true;
   }
@@ -3664,7 +3694,7 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
     }
   }
   if (p === "/api/config/meta") {
-    reply(res, 200, { ok: true, defaults: DEFAULTS, keys: OPTION_KEYS, meta: PARAM_META }, origin);
+    reply(res, 200, { ok: true, defaults: DEFAULTS, keys: OPTION_KEYS, meta: PARAM_META, groups: PARAM_GROUPS, p0Budget: P0_BUDGET_INFO }, origin);
     return true;
   }
   if (p === "/api/config") {
@@ -4448,6 +4478,8 @@ async function handleRequest(req, res) {
     // 版本唯一来源：project-meta.json（engine/version.mjs）。页面用占位符，服务端注入。
     if (entry[0] === "index.html") {
       body = body.replace(/__ALM_VERSION__/g, VERSION);
+      // 1.5.14：GUI 交互页面会话 Cookie（L3 操作者来源；裸 HTTP API 无该 Cookie → actor=api）。
+      res.setHeader("set-cookie", "alm_ui_session=" + UI_SESSION_TOKEN + "; Path=/; HttpOnly; SameSite=Strict");
       // 1.4.6（P0-1）：只声明是否需要鉴权，绝不下发凭据。
       body = body.replace(
         "</head>",

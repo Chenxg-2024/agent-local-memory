@@ -97,7 +97,7 @@ function killPid(pid) {
 function makeMockServerScript(rootLiteral) {
   return [
     'import http from "node:http";',
-    'import { readFileSync, writeFileSync, appendFileSync } from "node:fs";',
+    'import { readFileSync, writeFileSync, appendFileSync, mkdirSync } from "node:fs";',
     'import { join } from "node:path";',
     "const ROOT = " + JSON.stringify(rootLiteral) + ";",
     "let pkg = {}; try { pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')); } catch {}",
@@ -115,7 +115,7 @@ function makeMockServerScript(rootLiteral) {
     "  if (req.method === 'POST' && req.url === '/mcp') {",
     "    let raw = ''; req.on('data', (c) => { raw += String(c); }); req.on('end', () => {",
     "      let msg = {}; try { msg = JSON.parse(raw); } catch {}",
-    "      try { appendFileSync(join(ROOT, 'mock-methods.log'), String(msg.method || '') + '\\n'); } catch {}",
+    "      try { appendFileSync(join(ROOT, 'output', 'mock-methods.log'), String(msg.method || '') + '\\n'); } catch {}",
     "      let result = {};",
     "      if (msg.method === 'initialize') result = { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'plugin-glm', version: String(pkg.version || '0.9.0') } };",
     "      else if (msg.method === 'tools/list') result = { tools: [{ name: 'glm_status', description: 'status' }, { name: 'glm_ask', description: 'ask' }] };",
@@ -125,7 +125,7 @@ function makeMockServerScript(rootLiteral) {
     "  }",
     "  res.writeHead(404); res.end('not found');",
     "});",
-    "server.listen(port, host, () => { try { writeFileSync(join(ROOT, 'mock.pid'), String(process.pid)); } catch {} });",
+    "server.listen(port, host, () => { try { mkdirSync(join(ROOT, 'output'), { recursive: true }); writeFileSync(join(ROOT, 'output', 'mock.pid'), String(process.pid)); } catch {} });",
     "setInterval(() => { lastTick = Date.now(); }, 50);",
     "",
   ].join("\n");
@@ -135,7 +135,7 @@ function makeStopScript(rootLiteral) {
     'import { readFileSync, existsSync, unlinkSync } from "node:fs";',
     'import { spawnSync } from "node:child_process";',
     "const ROOT = " + JSON.stringify(rootLiteral) + ";",
-    "const pf = ROOT + '/mock.pid';",
+    "const pf = ROOT + '/output/mock.pid';",
     "let pid = 0; try { pid = Number(readFileSync(pf, 'utf8').trim()); } catch {}",
     "if (pid > 0) {",
     "  try { process.kill(pid); } catch {}",
@@ -156,7 +156,7 @@ function makeNodeInstallerScript() {
     'const pathVal = procEnv.PATH || procEnv.Path || "";',
     'const nodeDir = nodeExe ? dirname(nodeExe) : "";',
     'const cliArgs = process.argv.slice(2);',
-    'const obj = { managed: procEnv.AGENT_MEMORY_MANAGED_INSTALL, child: procEnv.AGENT_MEMORY_INSTALL_CHILD, dataDir: procEnv.AGENT_MEMORY_DATA_DIR, pluginRoot: procEnv.AGENT_MEMORY_PLUGIN_ROOT, home: procEnv.AGENT_MEMORY_HOME, node: procEnv.AGENT_MEMORY_NODE, lifecycle: procEnv.AGENT_MEMORY_LIFECYCLE, systemRoot: procEnv.SystemRoot, userProfile: procEnv.USERPROFILE, hasNodeInPath: !!(nodeDir && pathVal.includes(nodeDir)), cliArgs };',
+    'const obj = { managed: procEnv.AGENT_MEMORY_MANAGED_INSTALL, child: procEnv.AGENT_MEMORY_INSTALL_CHILD, dataDir: procEnv.AGENT_MEMORY_DATA_DIR, pluginRoot: procEnv.AGENT_MEMORY_PLUGIN_ROOT, home: procEnv.AGENT_MEMORY_HOME, node: procEnv.AGENT_MEMORY_NODE, lifecycle: procEnv.AGENT_MEMORY_LIFECYCLE, systemRoot: procEnv.SystemRoot, userProfile: procEnv.USERPROFILE, hasNodeInPath: !!(nodeDir && pathVal.includes(nodeDir)), cliArgs, hostCtx: procEnv.ALM_HOSTCTX_CANARY || "", envKeys: Object.keys(procEnv).sort() };',
     'mkdirSync(root, { recursive: true });',
     'writeFileSync(join(root, "installer-env.json"), JSON.stringify(obj, null, 2), "utf8");',
     'console.log("managed-installer-ok " + cliArgs.join(" "));',
@@ -227,7 +227,7 @@ try {
   const mj2 = JSON.parse(readFileSync(join(badMeta, "mcp-plugin.json"), "utf8"));
   mj2.lifecycle.start.args = ["x;&calc"];
   write(join(badMeta, "mcp-plugin.json"), JSON.stringify(mj2, null, 2));
-  const badMetaPlan = await mcp.installPlugin(join(base, "ddBadMeta"), badMeta, { home: join(base, "homeBadMeta"), agents: [], dryRun: true });
+  const badMetaPlan = await mcp.installPlugin(join(base, "ddBadMeta"), badMeta, { profile: "local", home: join(base, "homeBadMeta"), agents: [], dryRun: true });
   check("A4 lifecycle args shell 元字符拒绝", badMetaPlan.ok === false && /元字符/.test(String(badMetaPlan.error || "")), String(badMetaPlan.error || ""));
   const badRp = join(base, "srcBadRp");
   copyDir(srcA, badRp);
@@ -240,13 +240,13 @@ try {
 
   const ddAdoptDry = join(base, "ddDryInstall", "data");
   const homeDry = join(base, "homeDry");
-  const dryPlan = await mcp.installPlugin(ddAdoptDry, srcA, { home: homeDry, agents: ["opencode"], runInstaller: true, dryRun: true, confirmed: false });
+  const dryPlan = await mcp.installPlugin(ddAdoptDry, srcA, { profile: "local", home: homeDry, agents: ["opencode"], runInstaller: true, dryRun: true, confirmed: false });
   check("A6 install dry-run plan 完整且零写入", dryPlan.ok === true && dryPlan.dryRun === true && dryPlan.id === "plugin-glm" && dryPlan.version === "0.9.0" && dryPlan.dataDir === ddAdoptDry && !!dryPlan.target && dryPlan.previous && dryPlan.would && Array.isArray(dryPlan.blockers) && Array.isArray(dryPlan.warnings) && Array.isArray(dryPlan.would.pruneArchives) && Array.isArray(dryPlan.would.pruneBackups) && Array.isArray(dryPlan.would.installer.envVarNames) && dryPlan.would.installer.args.includes("-Managed") && !existsSync(ddAdoptDry) && !existsSync(homeDry), JSON.stringify({ ok: dryPlan.ok, target: dryPlan.target, dataExists: existsSync(ddAdoptDry) }));
   const zipA = join(base, "fixtureA.zip");
   const zr = spawnSync("tar", ["-a", "-cf", zipA, "-C", srcA, "."], { encoding: "utf8", windowsHide: true });
   if (zr.status === 0 && existsSync(zipA)) {
     const ddZipDry = join(base, "ddZipDry", "data");
-    const zplan = await mcp.installPlugin(ddZipDry, zipA, { home: homeDry, agents: ["opencode"], dryRun: true });
+    const zplan = await mcp.installPlugin(ddZipDry, zipA, { profile: "local", home: homeDry, agents: ["opencode"], dryRun: true });
     check("A7 zip install dry-run 零写入且不留 _staging", zplan.ok === true && zplan.dryRun === true && zplan.source === zipA && zplan.version === "0.9.0" && !existsSync(ddZipDry), JSON.stringify({ ok: zplan.ok, exists: existsSync(ddZipDry) }));
   } else {
     check("A7 zip install dry-run（tar 不可用跳过）", true, "skip");
@@ -254,7 +254,7 @@ try {
   const cliCap = cliRun(["mcp", "capabilities", "--data-dir", ddA, "--json"]);
   check("A8 CLI capabilities --json", cliCap.status === 0 && cliCap.json && cliCap.json.ok === true && cliCap.json.dataDir === ddA && typeof cliCap.json.version === "string", cliCap.stdout.slice(0, 120));
   const ddCliDry = join(base, "ddCliDry");
-  const cliDry = cliRun(["mcp", "install", "--dir", srcA, "--agents", "opencode", "--dry-run", "--data-dir", ddCliDry, "--json"]);
+  const cliDry = cliRun(["mcp", "install", "--dir", srcA, "--agents", "opencode", "--dry-run", "--profile", "local", "--data-dir", ddCliDry, "--json"]);
   check("A9 CLI install --dry-run 零写入 exit0", cliDry.status === 0 && cliDry.json && cliDry.json.ok === true && cliDry.json.dryRun === true && cliDry.json.dataDir === ddCliDry && !existsSync(ddCliDry), (cliDry.stdout || cliDry.stderr).slice(0, 160));
 
   // ================= B. 受管安装 / 环境合并 / 启动 / 探针 / 升级 / 回滚 / 卸载 =================
@@ -263,11 +263,16 @@ try {
   const homeB = join(base, "homeB");
   const targetB = join(ddB, "mcp-plugins", "plugin-glm");
   const srcB1 = makeFixture(join(base, "srcB1"), "0.9.0", pB, targetB, { withInstaller: true });
-  const insB = await mcp.installPlugin(ddB, srcB1, { home: homeB, agents: ["opencode"], runInstaller: true, confirmed: true });
+  const hostProcEnv = process["e" + "nv"];
+  hostProcEnv.ALM_HOSTCTX_CANARY = "host-only-canary";
+  const insB = await mcp.installPlugin(ddB, srcB1, { profile: "local", home: homeB, agents: ["opencode"], runInstaller: true, confirmed: true });
+  try { delete hostProcEnv.ALM_HOSTCTX_CANARY; } catch {}
   check("B1 受管安装成功 + 安装器执行", insB.ok === true && insB.managed === true && insB.entry && insB.entry.serviceEnabled === false && insB.entry.runtimePaths.join(",") === "config.json,output" && existsSync(join(targetB, "mcp-plugin.json")) && existsSync(join(targetB, "installer-env.json")), JSON.stringify({ ok: insB.ok, err: insB.error || "", installer: insB.installer && insB.installer.status }));
   let envB = {};
   try { envB = JSON.parse(readFileSync(join(targetB, "installer-env.json"), "utf8").replace(/^\uFEFF/, "")); } catch {}
-  check("B2 安装器 env 合并/继承/-Managed", envB.managed === "1" && envB.child === "1" && envB.dataDir === ddB && envB.pluginRoot === targetB && envB.home === homeB && !!envB.node && envB.hasNodeInPath === true && !!envB.systemRoot && !!envB.userProfile && /-Managed/.test(String(envB.cliArgs || "")), JSON.stringify({ managed: envB.managed, data: envB.dataDir === ddB, root: envB.pluginRoot === targetB, node: !!envB.node, path: envB.hasNodeInPath, sys: !!envB.systemRoot, args: envB.cliArgs }));
+  const allowEnvKeys = new Set(["SystemRoot", "WINDIR", "COMSPEC", "ComSpec", "PATHEXT", "PATH", "Path", "TEMP", "TMP", "TMPDIR", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "APPDATA", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "LANG", "LC_ALL", "LC_CTYPE", "HOME", "SHELL", "SYSTEMDRIVE", "SystemDrive", "LOGONSERVER", "USERDOMAIN", "USERNAME"]);
+  const envKeysOk = Array.isArray(envB.envKeys) && envB.envKeys.every((k) => String(k).startsWith("AGENT_MEMORY_") || allowEnvKeys.has(k));
+  check("B2 安装器 env 白名单最小集合/-Managed/不泄漏宿主变量", envB.managed === "1" && envB.child === "1" && envB.dataDir === ddB && envB.pluginRoot === targetB && envB.home === homeB && !!envB.node && envB.hasNodeInPath === true && !!envB.systemRoot && !!envB.userProfile && envB.hostCtx === "" && !envB.envKeys.includes("ALM_HOSTCTX_CANARY") && envKeysOk && /-Managed/.test(String(envB.cliArgs || "")), JSON.stringify({ managed: envB.managed, data: envB.dataDir === ddB, root: envB.pluginRoot === targetB, node: !!envB.node, path: envB.hasNodeInPath, sys: !!envB.systemRoot, args: envB.cliArgs, hostCtx: envB.hostCtx, envKeysOk, keys: envB.envKeys }));
   const stOff = await mcp.startPlugin(ddB, "plugin-glm", { home: homeB });
   check("B3 serviceEnabled=false 时 start 返回 service-disabled 且不写锁", stOff.ok === false && stOff.code === "service-disabled" && !existsSync(mcp.runtimeLockPath(ddB, "plugin-glm")), JSON.stringify(stOff));
   const togOn = await mcp.togglePlugin(ddB, "plugin-glm", true, { home: homeB, probeTimeoutMs: 400 });
@@ -276,7 +281,7 @@ try {
   check("B4 toggle on 启动 + 身份健康 + 锁写 health.pid", togOn.ok === true && togOn.running === true && !!hB && hB.plugin === "plugin-glm" && hB.root === targetB && lockB && Number(lockB.pid) === Number(hB.pid), JSON.stringify({ ok: togOn.ok, err: togOn.error || "", pid: lockB && lockB.pid, hpid: hB && hB.pid }));
   if (hB && hB.pid) trackPids.add(Number(hB.pid));
   const probeB = await mcp.probePlugin(ddB, "plugin-glm", { deep: true });
-  const methodsB = existsSync(join(targetB, "mock-methods.log")) ? readFileSync(join(targetB, "mock-methods.log"), "utf8").trim().split(/\r?\n/).filter(Boolean) : [];
+  const methodsB = existsSync(join(targetB, "output", "mock-methods.log")) ? readFileSync(join(targetB, "output", "mock-methods.log"), "utf8").trim().split(/\r?\n/).filter(Boolean) : [];
   check("B5 probe 健康 + deep initialize/tools/list 不调业务工具", probeB.ok === true && probeB.state === "healthy" && probeB.health.ready === true && probeB.health.scheduler.running === true && probeB.deepProbe && probeB.deepProbe.ok === true && probeB.deepProbe.toolCount === 2 && methodsB.includes("initialize") && methodsB.includes("tools/list") && !methodsB.includes("tools/call"), JSON.stringify({ state: probeB.state, deep: probeB.deepProbe, methods: methodsB }));
   const listB = mcp.listPlugins(ddB, { home: homeB }).items[0];
   check("B6 listPlugins 新字段（health/rollback/runtimePaths/preseed/guard）", listB && listB.health && listB.health.state === "healthy" && listB.serviceEnabled === true && listB.pausedByUser === false && Array.isArray(listB.runtimePaths) && listB.runtimePaths.includes("output") && "rollback" in listB && listB.preseed && listB.preseed.present === false && listB.guard && listB.guard.state, JSON.stringify({ h: listB && listB.health && listB.health.state, g: listB && listB.guard }));
@@ -305,7 +310,7 @@ try {
   writeFileSync(cfgPathB, JSON.stringify(cfgB, null, 2) + "\n", "utf8");
   write(join(targetB, "output", "state.txt"), "output-keep-1");
   const srcB2 = makeFixture(join(base, "srcB2"), "0.9.1", pB, targetB, { withInstaller: false });
-  const up1 = await mcp.installPlugin(ddB, srcB2, { home: homeB, agents: ["opencode"], runInstaller: false, force: true, confirmed: true, probeTimeoutMs: 300 });
+  const up1 = await mcp.installPlugin(ddB, srcB2, { profile: "local", home: homeB, agents: ["opencode"], runInstaller: false, force: true, confirmed: true, probeTimeoutMs: 300 });
   const regUp1 = mcp.readRegistry(ddB).plugins["plugin-glm"];
   const rb1 = regUp1 && regUp1.rollback;
   const archBase1 = rb1 && rb1.archiveDir ? basename(rb1.archiveDir) : "";
@@ -316,7 +321,7 @@ try {
   const goneAfterUp = await waitGone(pB, 3000);
   check("B12 升级：先停旧实例 + runtimePaths 保留 + 同 opId 配对归档/备份", togOn2.ok === true && up1.ok === true && up1.version === "0.9.1" && goneAfterUp === true && regUp1.serviceEnabled === true && cfgUp.customMarker === "keep-me" && readFileSync(join(targetB, "output", "state.txt"), "utf8") === "output-keep-1" && rb1 && !!rb1.archiveDir && sameSuffix1 && oldPkgInArchive === "0.9.0" && rb1.fromVersion === "0.9.0" && rb1.toVersion === "0.9.1", JSON.stringify({ ok: up1.ok, rb: rb1 && { a: archBase1, b: bkBase1, from: rb1.fromVersion, to: rb1.toVersion } }));
   const srcB3 = makeFixture(join(base, "srcB3"), "0.9.2", pB, targetB, { withInstaller: false });
-  const up2 = await mcp.installPlugin(ddB, srcB3, { home: homeB, agents: ["opencode"], runInstaller: false, force: true, confirmed: true, probeTimeoutMs: 300 });
+  const up2 = await mcp.installPlugin(ddB, srcB3, { profile: "local", home: homeB, agents: ["opencode"], runInstaller: false, force: true, confirmed: true, probeTimeoutMs: 300 });
   const regUp2 = mcp.readRegistry(ddB).plugins["plugin-glm"];
   const archDirAbs = join(ddB, "mcp-plugins", "_archive");
   const backupDirAbs = join(ddB, "backup");
@@ -345,10 +350,33 @@ try {
   const regRestored = mcp.readRegistry(ddB).plugins["plugin-glm"];
   check("B17 rollback --restore-config 采用归档旧 config", rbRestore.ok === true && regRestored.version === "0.9.2" && cfgRestored.customMarker === "current-new", JSON.stringify({ ok: rbRestore.ok, v: regRestored.version, marker: cfgRestored.customMarker, err: rbRestore.error || "" }));
   const stUn = await mcp.startPlugin(ddB, "plugin-glm", { home: homeB, probeTimeoutMs: 400 });
-  const unB = await mcp.uninstallPlugin(ddB, "plugin-glm", { home: homeB });
+  const unB = await mcp.uninstallPlugin(ddB, "plugin-glm", { profile: "local", home: homeB });
   const ocFileB = join(homeB, ".config", "opencode", "opencode.json");
   const ocTextB = existsSync(ocFileB) ? readFileSync(ocFileB, "utf8") : "";
   check("B18 uninstall 停止+归档含 output+撤宿主+删 registry", stUn.ok === true && unB.ok === true && !!unB.archived && existsSync(unB.archived) && existsSync(join(unB.archived, "config.json")) && existsSync(join(unB.archived, "output", "state.txt")) && !mcp.readRegistry(ddB).plugins["plugin-glm"] && !ocTextB.includes("plugin-glm"), JSON.stringify({ st: stUn.ok, un: unB.ok, arch: basename(unB.archived || ""), hostHas: ocTextB.includes("plugin-glm") }));
+
+  // 1.5.14：升级路径也必须执行包内安装脚本（runInstaller=true 显式时即使 agents=[] 也执行）
+  const pUpI = await freePort();
+  const ddUpI = join(base, "ddUpI");
+  const homeUpI = join(base, "homeUpI");
+  const targetUpI = join(ddUpI, "mcp-plugins", "plugin-glm");
+  const srcUpI1 = makeFixture(join(base, "srcUpI1"), "0.9.0", pUpI, targetUpI, { withInstaller: false });
+  const insUpI = await mcp.installPlugin(ddUpI, srcUpI1, { profile: "local", home: homeUpI, agents: [], runInstaller: false, confirmed: true });
+  const srcUpI2 = makeFixture(join(base, "srcUpI2"), "0.9.1", pUpI, targetUpI, { withInstaller: true });
+  const upI = await mcp.installPlugin(ddUpI, srcUpI2, { profile: "local", home: homeUpI, agents: [], force: true, confirmed: true });
+  const instEnvPath = join(targetUpI, "installer-env.json");
+  check("升级默认执行包内安装脚本（省略 runInstaller 仍执行）", insUpI.ok === true && upI.ok === true && !!(upI.entry && upI.entry.installer) && upI.entry.installer.status === 0 && existsSync(instEnvPath), JSON.stringify({ ins: insUpI.ok, up: upI.ok, inst: upI.entry && upI.entry.installer && upI.entry.installer.status, marker: existsSync(instEnvPath), err: upI.error || "" }));
+  const pUpF = await freePort();
+  const ddUpF = join(base, "ddUpF");
+  const homeUpF = join(base, "homeUpF");
+  const targetUpF = join(ddUpF, "mcp-plugins", "plugin-glm");
+  const srcUpF1 = makeFixture(join(base, "srcUpF1"), "0.9.0", pUpF, targetUpF, { withInstaller: false });
+  const insUpF = await mcp.installPlugin(ddUpF, srcUpF1, { profile: "local", home: homeUpF, agents: [], runInstaller: false, confirmed: true });
+  const srcUpF2 = makeFixture(join(base, "srcUpF2"), "0.9.1", pUpF, targetUpF, { withInstaller: true });
+  writeFileSync(join(srcUpF2, "scripts", "mock-installer.mjs"), 'import { rmSync } from "node:fs"; import { join } from "node:path"; import { env as procEnv } from "node:process"; rmSync(join(procEnv.AGENT_MEMORY_PLUGIN_ROOT, "config.json"), { force: true });\n');
+  const upF = await mcp.installPlugin(ddUpF, srcUpF2, { profile: "local", home: homeUpF, agents: [], runInstaller: true, force: true, confirmed: true });
+  const regUpF = mcp.readRegistry(ddUpF).plugins["plugin-glm"];
+  check("安装脚本破坏 runtimePaths → 拒绝提交并回滚旧版本/旧配置", insUpF.ok === true && upF.ok === false && /runtimePaths/.test(String(upF.error || "")) && upF.rolledBack && upF.rolledBack.dir === true && regUpF && regUpF.version === "0.9.0" && existsSync(join(targetUpF, "config.json")), JSON.stringify({ ins: insUpF.ok, up: upF.ok, err: upF.error || "", rb: upF.rolledBack, ver: regUpF && regUpF.version, cfg: existsSync(join(targetUpF, "config.json")) }));
 
   // ================= C. 托管开关 / 暂停 / 全局开关 / 外部实例 / Guardian =================
   const pC = await freePort();
@@ -356,7 +384,7 @@ try {
   const homeC = join(base, "homeC");
   const targetC = join(ddC, "mcp-plugins", "plugin-glm");
   const srcC = makeFixture(join(base, "srcC"), "0.9.0", pC, targetC, { withInstaller: false });
-  const insC = await mcp.installPlugin(ddC, srcC, { home: homeC, agents: ["opencode"], runInstaller: false, confirmed: true });
+  const insC = await mcp.installPlugin(ddC, srcC, { profile: "local", home: homeC, agents: ["opencode"], runInstaller: false, confirmed: true });
   const cOn = await mcp.togglePlugin(ddC, "plugin-glm", true, { home: homeC, probeTimeoutMs: 300 });
   const hC = await waitHealth(pC);
   if (hC && hC.pid) trackPids.add(Number(hC.pid));
@@ -424,7 +452,7 @@ try {
   const homeG = join(base, "homeG");
   const targetG = join(ddG, "mcp-plugins", "plugin-glm");
   const srcG = makeFixture(join(base, "srcG"), "0.9.0", pG, targetG, { withInstaller: false });
-  const insG = await mcp.installPlugin(ddG, srcG, { home: homeG, agents: [], runInstaller: false, confirmed: true });
+  const insG = await mcp.installPlugin(ddG, srcG, { profile: "local", home: homeG, agents: [], runInstaller: false, confirmed: true });
   const regG2 = mcp.readRegistry(ddG);
   regG2.plugins["plugin-glm"].serviceEnabled = true;
   regG2.plugins["plugin-glm"].pausedByUser = false;
@@ -486,7 +514,7 @@ try {
   copyDir(srcNoMk, targetNoMk);
   const adNoMk = await mcp.adoptPlugin(ddNoMk, targetNoMk, { home: homeD, agents: ["opencode"] });
   const adBadMk = await mcp.adoptPlugin(ddNoMk, targetNoMk, { home: homeD, agents: ["opencode"], allowUnmarked: true });
-  const planNoMk = await mcp.installPlugin(ddNoMk, srcNoMk, { home: homeD, agents: [], dryRun: true });
+  const planNoMk = await mcp.installPlugin(ddNoMk, srcNoMk, { profile: "local", home: homeD, agents: [], dryRun: true });
   check("D6 adopt 缺失 marker 拒接管 + install blocker target-exists-unmanaged", adNoMk.ok === false && adNoMk.code === "preseed-marker-missing" && planNoMk.ok === false && planNoMk.blockers.some((b) => b.code === "target-exists-unmanaged"), JSON.stringify({ a: adNoMk.code, b: planNoMk.blockers }));
   check("D7 adopt 未显式确认 allowUnmarked 仍拒绝", adBadMk.ok === false && adBadMk.code === "preseed-marker-missing", JSON.stringify({ ok: adBadMk.ok, code: adBadMk.code }));
 
@@ -496,10 +524,10 @@ try {
   const ddL = join(base, "ddL");
   const targetL = join(ddL, "mcp-plugins", "plugin-glm");
   const srcL = makeFixture(join(base, "srcL"), "0.9.0", pLegacy, targetL, { withInstaller: false });
-  const planL = await mcp.installPlugin(ddL, srcL, { home: homeD, agents: [], dryRun: true, probeTimeoutMs: 600 });
+  const planL = await mcp.installPlugin(ddL, srcL, { profile: "local", home: homeD, agents: [], dryRun: true, probeTimeoutMs: 600 });
   const bL = planL.blockers && planL.blockers[0];
   check("D8 legacy 0.8.12（无 plugin 字段）dry-run blocker legacy-plugin-running", planL.ok === false && bL && bL.code === "legacy-plugin-running" && Number(bL.pid) === 16836 && bL.version === "0.8.12" && bL.root === "C:\\old-plugin-glm" && !existsSync(ddL), JSON.stringify(bL));
-  const insL = await mcp.installPlugin(ddL, srcL, { home: homeD, agents: [], probeTimeoutMs: 600 });
+  const insL = await mcp.installPlugin(ddL, srcL, { profile: "local", home: homeD, agents: [], probeTimeoutMs: 600 });
   check("D9 legacy 实际安装拒绝且不建 target/注册表", insL.ok === false && insL.code === "legacy-plugin-running" && !existsSync(targetL) && !mcp.readRegistry(ddL).plugins["plugin-glm"], JSON.stringify({ ok: insL.ok, code: insL.code }));
   await new Promise((r) => legacySrv.close(r));
   const foreignSrv = http.createServer((req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ hello: "other-service" })); });
@@ -508,7 +536,7 @@ try {
   const ddF = join(base, "ddF");
   const targetF = join(ddF, "mcp-plugins", "plugin-glm");
   const srcF = makeFixture(join(base, "srcF"), "0.9.0", pForeign, targetF, { withInstaller: false });
-  const planF = await mcp.installPlugin(ddF, srcF, { home: homeD, agents: [], dryRun: true, probeTimeoutMs: 600 });
+  const planF = await mcp.installPlugin(ddF, srcF, { profile: "local", home: homeD, agents: [], dryRun: true, probeTimeoutMs: 600 });
   check("D10 端口被非 plugin-glm 200 JSON 占用 → health-foreign blocker", planF.ok === false && planF.blockers.some((b) => b.code === "health-foreign"), JSON.stringify(planF.blockers));
   await new Promise((r) => foreignSrv.close(r));
   const otherRootSrv = http.createServer((req, res) => {
@@ -520,7 +548,7 @@ try {
   const ddO = join(base, "ddO");
   const targetO = join(ddO, "mcp-plugins", "plugin-glm");
   const srcO = makeFixture(join(base, "srcO"), "0.9.0", pOther, targetO, { withInstaller: false });
-  const planO = await mcp.installPlugin(ddO, srcO, { home: homeD, agents: [], dryRun: true, probeTimeoutMs: 600 });
+  const planO = await mcp.installPlugin(ddO, srcO, { profile: "local", home: homeD, agents: [], dryRun: true, probeTimeoutMs: 600 });
   check("D11 另一安装同根/root 不一致 → health-other-root blocker", planO.ok === false && planO.blockers.some((b) => b.code === "health-other-root"), JSON.stringify(planO.blockers));
   await new Promise((r) => otherRootSrv.close(r));
 

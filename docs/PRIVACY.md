@@ -41,3 +41,7 @@
 
 - The public repository excludes local paths, host configuration dumps, logs, memory exports, bundled binaries/models, private client skills, and internal review/ledger artifacts.
 - Bundled third-party components in the installer package are documented in `THIRD-PARTY-NOTICES.md` and `SBOM.json`.
+
+## 1.5.14 notes
+
+- No new external telemetry is added. MCP v1.5.1 admission validation and installer contract checks stay local; installer output is stored redacted (tail ≤4000 characters) and run-lock atomic temp files are written under `~/.agent-memory/mcp-plugins/_staging`, not inside plugin source trees.
