@@ -20,7 +20,6 @@ const sha = (p) => createHash("sha256").update(readFileSync(p)).digest("hex");
 const has = (p) => existsSync(p);
 
 const files = [
-  "local-memory.ts",
   "engine/cli.mjs",
   "engine/gui-server.mjs",
   "engine/memory-engine.mjs",
@@ -32,12 +31,10 @@ const files = [
   "engine/hook-bridge.mjs",
   "install.ps1",
   "install.sh",
-  "memory.cmd",
   "memory.sh",
-  "start-gui.cmd",
   "start-gui.sh",
   "README.md",
-  "PLAN.md",
+  "BLUEPRINT.md",
   "CHANGELOG.md",
   "1.4.8-ACCEPTANCE.md",
   "skills/agent-local-memory-journal/SKILL.md",
@@ -54,6 +51,20 @@ for (const rel of files) {
   if (!has(a)) { check("包内存在 " + rel, false); continue; }
   if (!has(b)) { check("已安装存在 " + rel, false); continue; }
   check("包=安装 " + rel, sha(a) === sha(b), sha(a).slice(0, 10));
+}
+
+// 1.5.14-fixed r1（D4）：构建串由升级安装注入（版本-日期），逐字节比对必然误报；归一化 PLUGIN_BUILD 后再比。
+const normBuild = (t) => t.replace(/PLUGIN_BUILD\s*=\s*"[^"]*"/g, 'PLUGIN_BUILD = "<injected>"');
+{
+  const a = join(pkg, "local-memory.ts");
+  const b = join(installed, "local-memory.ts");
+  if (!has(a)) check("包内存在 local-memory.ts", false);
+  else if (!has(b)) check("已安装存在 local-memory.ts", false);
+  else check("包=安装 local-memory.ts（归一化构建串）", normBuild(readFileSync(a, "utf8")) === normBuild(readFileSync(b, "utf8")), sha(a).slice(0, 10));
+}
+// 1.5.14-fixed r1（D4）：memory.cmd / start-gui.cmd 是安装器按本机路径展开的生成入口，不做逐字节比对。
+for (const rel of ["memory.cmd", "start-gui.cmd"]) {
+  console.log("SKIP  安装器生成入口 " + rel + "（按本机路径展开，不做逐字节比对）");
 }
 
 if (has(nested)) {

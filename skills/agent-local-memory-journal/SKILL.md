@@ -33,7 +33,7 @@ memory projects repair --dry-run|--apply
 memory projects assign --pid <id> --path <dir> [--apply]
 ```
 
-- GUI“MCP 插件管理”支持目录或 ZIP 包；ZIP 自动解压到 `~/.agent-memory/mcp-plugins` 纳入管理；已知 plugin-glm 先执行其 install.ps1（NonInteractive/Yes/WriteMcp），再按 agent 安装/启用；autostart 可关；插件 skill 自动纳入 P1 全局。插件 MCP 工具示例：`glm_wait(timeoutSec)`、`glm_status`。
+- GUI“MCP 插件管理”支持目录或 ZIP 包；ZIP 自动解压到 `~/.agent-memory/mcp-plugins` 纳入管理；已知 plugin-glm 先执行其 install.ps1（NonInteractive/Yes/WriteMcp），再按 agent 安装/启用；autostart 可关；插件 skill 自动纳入 P1 全局。外部插件提供 MCP 工具示例（非本包内置；ALM 不调用/不代理）：`glm_wait(timeoutSec)`、`glm_status`。
 - **1.5.13 协议 v0.4**：`memory mcp capabilities [--json]`、`install <dir|zip> --agents ... --yes [--dry-run]`、`adopt <预留目录> --yes [--dry-run]`、`rollback plugin-glm --yes [--dry-run|--restore-config]`、`probe plugin-glm [--deep]`、`log`；`/health` 身份 `plugin/root/version/pid/port/ready/scheduler/logBytes`（不依赖登录）；`serviceEnabled` 托管开关 + `pausedByUser` + 全局开关三层语义与 Guardian；GUI 回滚/探测/接管/健康/dry-run/托管开关；`zipball` 仅显式 `--allow-zipball`；ALM 不调用/不代理 GLM 业务工具；ALM 1.5.13 实机联调/T1–T32 联合验收待完成。
 - GitHub latest（1.5.12）：仅白名单 Chenxg-2024/plugin-glm；assets=[] 回退 zipball；CLI 与 GUI 均支持；下载不等于可运行，需确认；真实下载修复 API Accept 415。
 - P0 候选确认（1.5.12）：卡片展示候选内容、为什么能升级、来源/引用、匹配现有 P0、前→后变化与操作按钮；测试/合成污染候选先隔离为只读审计，不进入确认；确认动作有 runtime 覆盖。

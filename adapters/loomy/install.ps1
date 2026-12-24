@@ -20,6 +20,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# 1.5.14-fixed r1（D2）：包根 = 本脚本(adapters/loomy)上推两级；供 Edit-Config 解析 $Pkg\tools\loomy-edit-config.mjs
+$Pkg = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
 function Say([string]$text) { Write-Host $text }
 

@@ -1210,7 +1210,7 @@ function Install-SharedRuntime([switch]$WithPlugin) {
   }
   $InstallDirs = @("engine", "gui", "models", "node_modules", "skills", "adapters", "tests", "tools")
   if ($InstallManifest -and $InstallManifest.dirs) { $InstallDirs = @($InstallManifest.dirs) }
-  $InstallFiles = @("install.ps1", "uninstall.ps1", "project-meta.json", "README.md", "PLAN.md", "CHANGELOG.md", "VERSIONING.md", "LICENSE", "1.4.8-ACCEPTANCE.md", ("REVIEW-" + $RuntimeVersion + ".md"))
+  $InstallFiles = @("install.ps1", "uninstall.ps1", "project-meta.json", "README.md", "BLUEPRINT.md", "CHANGELOG.md", "VERSIONING.md", "LICENSE", "1.4.8-ACCEPTANCE.md", ("REVIEW-" + $RuntimeVersion + ".md"))
   if ($InstallManifest -and $InstallManifest.files) {
     $InstallFiles = @($InstallManifest.files | ForEach-Object { ([string]$_).Replace("{{version}}", $RuntimeVersion) })
   }
@@ -1381,6 +1381,12 @@ function Install-SharedRuntime([switch]$WithPlugin) {
       New-Item -ItemType Directory -Force -Path (Split-Path $docDst) | Out-Null
       Copy-Item -LiteralPath $srcDoc $docDst -Force
     }
+  }
+  # 1.5.14：docs/PLAN.md 统一改名为 BLUEPRINT.md；新文档已复制时清理运行时旧副本，避免包外旧文件告警与旧文档残留。
+  $legacyPlanDoc = Join-Path $SharedRuntime "PLAN.md"
+  $newBlueprintDoc = Join-Path $SharedRuntime "BLUEPRINT.md"
+  if ((Test-Path -LiteralPath $legacyPlanDoc) -and (Test-Path -LiteralPath $newBlueprintDoc)) {
+    try { [IO.File]::Delete($legacyPlanDoc); Write-Ok "已清理旧版运行时 PLAN.md（由 BLUEPRINT.md 取代）" } catch { Write-Warn ("旧版运行时 PLAN.md 清理失败: " + $_.Exception.Message) }
   }
   $bundleSrc = Join-Path $Pkg "node_modules\onnxruntime-node\dist\ort-bundle.cjs"
   if (Test-Path $bundleSrc) {
@@ -1905,7 +1911,7 @@ if (-not $UpgradeOnly -and ($Target -eq "all" -or $Target -eq "workbuddy")) {
       New-Item -ItemType Directory -Force -Path $manifestDir | Out-Null
       Write-Utf8NoBom (Join-Path $manifestDir "plugin.json") $manifest
       $pluginSkill = Join-Path $pluginDir "skills\agent-local-memory-journal"
-      Write-SkillFile $skillSrc $pluginSkill
+      Write-SkillFile (Join-Path $Pkg "skills\agent-local-memory-journal\SKILL.md") $pluginSkill
       Write-Ok ("WorkBuddy 插件清单 -> " + $manifestDir)
     }
   }
@@ -2231,7 +2237,7 @@ if (-not $DryRun -and ($Pkg -ne $SharedRuntime)) {
   if ($manifestForCheck -and $manifestForCheck.runtimeChecks) {
     $runtimeChecksForCheck = @($manifestForCheck.runtimeChecks | ForEach-Object { ([string]$_).Replace("{{version}}", $RuntimeVersion) })
   }
-  $filesForCheck = @("local-memory.ts", "README.md", "PLAN.md", "CHANGELOG.md")
+  $filesForCheck = @("local-memory.ts", "README.md", "BLUEPRINT.md", "CHANGELOG.md")
   if ($manifestForCheck -and $manifestForCheck.files) {
     $filesForCheck = @($manifestForCheck.files | ForEach-Object { ([string]$_).Replace("{{version}}", $RuntimeVersion) })
   }

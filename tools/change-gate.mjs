@@ -178,16 +178,16 @@ if (RUNTIME_MODE) {
   }
 }
 
-// 3) 测试矩阵 + 集合归属（运行时模式只校验安装完整性，不要求源码仓 PLAN 矩阵）
+// 3) 测试矩阵 + 集合归属（运行时模式只校验安装完整性，不要求源码仓 BLUEPRINT 矩阵）
 const runAll = read(join(W, "tests/run-all.mjs"));
 const block = runAll.match(/const LOCAL = \[([\s\S]*?)\];/);
 const local = block ? [...block[1].matchAll(/"([a-z0-9.-]+)"/g)].map((m) => m[1]) : [];
-const plan = read(findDoc(W, "PLAN.md"));
+const plan = read(findDoc(W, "BLUEPRINT.md"));
 const rows = (plan.match(/^\| T\d+ \|/gm) || []).length;
 if (!RUNTIME_MODE) {
   const missing = local.filter((n) => !plan.includes("| " + n + " |"));
-  check("LOCAL 全部在 PLAN 矩阵", local.length > 0 && missing.length === 0, missing.join(",") || "none");
-  check("PLAN 行数不少于 LOCAL", rows >= local.length, "rows=" + rows + " local=" + local.length);
+  check("LOCAL 全部在 BLUEPRINT 矩阵", local.length > 0 && missing.length === 0, missing.join(",") || "none");
+  check("BLUEPRINT 行数不少于 LOCAL", rows >= local.length, "rows=" + rows + " local=" + local.length);
   const extra = [...runAll.matchAll(/extra\.push\("([^"]+)"\)/g)].map((m) => m[1]);
   const regPath = join(W, "tests/non-regression.json");
   const registered = existsSync(regPath) ? Object.keys(JSON.parse(read(regPath)).files || {}) : [];
@@ -218,15 +218,15 @@ try {
   check("文档/运行时/包一致性", false, "异常：" + String((err && err.message) || err));
 }
 if (SOURCE_MODE) {
-  check("仓库 docs 含 PLAN", existsSync(findDoc(W, "PLAN.md")));
+  check("仓库 docs 含 BLUEPRINT", existsSync(findDoc(W, "BLUEPRINT.md")));
   check("仓库 docs 含 REVIEW", existsSync(findDoc(W, "REVIEW-" + version + ".md")));
 } else {
-  check("非源码仓：PLAN/REVIEW 根镜像", true, "跳过（包/运行时没有父级源码仓）");
+  check("非源码仓：BLUEPRINT/REVIEW 根镜像", true, "跳过（包/运行时没有父级源码仓）");
 }
 
 // 5) 备份与变更清单（U-01/U-02/U-06；仅源码仓模式）
-if (!SOURCE_MODE) {
-  check("非源码仓：备份/变更清单", true, "跳过（由安装器自身备份流程负责）");
+if (!SOURCE_MODE || !existsSync(join(ROOT, ".git")) || !existsSync(join(ROOT, "history"))) {
+  check("非源码仓：备份/变更清单", true, "跳过（无 .git 或 history/；由安装器自身备份流程负责）");
 } else {
   const daily = join(homedir(), ".agent-memory", "backups", "daily");
   let backupOk = false;
