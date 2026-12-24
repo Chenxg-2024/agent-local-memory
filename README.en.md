@@ -1,4 +1,4 @@
-# agent-local-memory 1.5.14
+# agent-local-memory 1.5.14-fixed r1 (base 1.5.14)
 
 [简体中文](README.md) | English
 
@@ -6,7 +6,9 @@
 
 A local memory and skill infrastructure: it stores project conventions, facts, preferences, decisions and reusable workflows on your own machine, recalls the relevant context for the next request, keeps P0 rules stable in context, and turns repeated experience into reusable skills.
 
-> Current version: **1.5.14** · See [CHANGELOG.md](CHANGELOG.md)
+> Current version: **1.5.14-fixed r1** (base version 1.5.14; releaseLabel `1.5.14-fixed-r1`) · See [CHANGELOG.md](CHANGELOG.md)
+>
+> Updated 2026-12-24 (1.5.14-fixed r1): per the 1.5.14 review report, fixed installer `$skillSrc` (D1), Loomy adapter `$Pkg` (D2), false positives in consistency/change-gate (D4/D5), GLM external-tool residue in the consistency manifest (D6) and external-plugin notes in README/SKILL (D7); runtime and package rebuilt.
 
 ## Features
 

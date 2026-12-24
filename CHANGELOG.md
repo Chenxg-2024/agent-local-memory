@@ -1,49 +1,96 @@
-## 1.5.14（2026-12-22）
+## 1.5.14（2026-12-24：1.5.14-fixed r1 缺陷修复；基础版本 1.5.14，releaseLabel `1.5.14-fixed-r1`）
 
-### alm-mcp-v1 v1.5 标准合规自动准入与 v1.5.1 勘误
-- 发布 `alm-mcp-v1 v1.5`：`standardVersion:"1.5"`、manifest `schema:1` 不变；`official` 新准入改为标准合规校验通过即自动准入并自动签发 HMAC 票据（L0–L2 自动，L3 仍需 `confirm + confirmL3` 与授权操作者）；allowlist 仅作为可选信任提示。
-- v1.5.1 勘误（兼容性收紧 + 实现对齐）：`official` 新准入对已声明 `installer` 与 `lifecycle.start|stop|pause|resume` 强制 `sha256` 并校验实际脚本原始字节；安装脚本恰好一个脚本候选 token（支持 `.exe` 根级/子目录直接入口并排除运行时名）；一次性 installer 平台宿主仅允许固定非内联参数形态；`local` 最高 L2 并拒绝 L3/`skill.manage`/`agents.manage`；legacy 仅显式 `--profile local`；`runtimePaths` 默认 `["config.json","output"]`；plugin-glm 旧版兼容收拢并带版本上限/失效日期。
+按《agent-local-memory 1.5.14 安装与评审报告》（D1–D10）修复并重建运行时/安装包：
+- **D1 安装器未定义变量**：`scripts/install.ps1` WorkBuddy 插件清单分支 `Write-SkillFile $skillSrc $pluginSkill` → `Write-SkillFile (Join-Path $Pkg "skills\agent-local-memory-journal\SKILL.md") $pluginSkill`；全文 `$skillSrc` 引用 0、Parser 语法错误 0。
+- **D2 Loomy 适配器未定义 `$Pkg`**：`adapters/loomy/install.ps1` 在 `$ErrorActionPreference = "Stop"` 后新增 `$Pkg = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)`（上推两级=包根），`tools/loomy-edit-config.mjs` 路径可解析。
+- **D4 一致性判据误报**：`tools/check-consistency.mjs` 不再对 `local-memory.ts`/`memory.cmd`/`start-gui.cmd` 逐字节比对；`local-memory.ts` 归一化 `PLUGIN_BUILD` 后比较（升级注入构建串不再误报），安装器生成入口 `memory.cmd`/`start-gui.cmd` 输出 `SKIP` 说明。
+- **D5 变更门禁误报**：`tools/change-gate.mjs` 的备份/变更清单判据在无 `.git` 或 `history/` 的包目录跳过（`--quick` 不再报 `变更清单存在 FAIL`）；真正源码仓仍严格。
+- **D6 一致性清单残留**：`docs/consistency.json` 清空 `mcpTools`/`toolSignatures`，`docsCoverage` 移除 `glm_wait`/`glm_status`，新增 `externalPluginToolsNote`（plugin-glm 工具属外部插件，不随本包安装）。
+- **D7 对外文档外部插件说明**：中英 README 与 `skills/agent-local-memory-journal/SKILL.md` 标注 plugin-glm/`glm_wait`/`glm_status` 为外部 MCP 插件（非本包内置；ALM 不调用/不代理；1.6.0 起由插件市场管理）；BLUEPRINT 补充外部协同协议对象说明。
+- **未代改项**：D3（QYT-029 用户机 WorkBuddy hook 仍指向旧包，属外部机器设置，由用户本人用修复后安装器重装或手工改 command）；D8（外部备份 12 份保留需用户确认后清理）；D9/D10 外部历史残留/不确定观察项不动。
+- **交付**：运行时更新至 1.5.14-fixed-r1（`CHANGE GATE OK(75)`、`CONSISTENCY OK`、`PACKAGE SELFCHECK OK(70)`）；安装包 `output/agent-local-memory-1.5.14-fixed-r1-20261224.zip`；公开仓库本地提交（push 需网络恢复后执行）。GLM 初步验收通过（P0/P1/P2=0）。
 
-### installer 执行契约与准入稳定性
-- 受控白名单最小环境、安装输出先脱敏再保留尾部 ≤4000、超时终止整个进程树、`--no-run-installer` 日志/审计诊断标注、安装器失败回滚并映射 CLI exit 5、默认执行 installer 与 runtimePaths 保留校验。
-- run-lock 原子临时文件写入 `mcp-plugins/_staging`；`computeTreeHash` 仅跳过 `.lock`、`.preseed.json` 与精确 `.lock.<pid>.<rand>.tmp`；清理死 pid 残留并保留活锁/用户文件；准入写闸门在票据/HMAC/manifestHash/treeHash 全通过时自动清除旧遗留 `needsRevalidate` 标记（真实篡改/失配保持拒绝）。
+## 1.5.14（2026-12-21）
 
-### 界面与功能
-- **P0「合并蒸馏」只读预览**：批量操作合并蒸馏先展示合并后标题、正文、优先级/类型/标签/作用域、来源 refs 与将删除旧记录清单，确认后才执行合并删除。
-- **参数命名与四类归纳**：GUI 参数页统一按既定口径命名并增加分类筛选/分类列/四类分组；P0 预算改为可编辑参数 p0BudgetTokens（默认 2400，范围 200–20000；CLI memory config --apply 与 GUI 参数页共用同一 key，可编辑并即时生效）；后端 key 兼容。
+### alm-mcp-v1 v1.5：标准合规自动准入（去 allowlist 硬前提）
+- **正式标准**：新增《alm-mcp-v1 规范 v1.5》《v1.5 版本取代说明》《v1.5 spec-compliance》《manifest-schema-v1.5.json》；`standardVersion:"1.5"`、`productVersion:"1.5.14"`、manifest `schema:1` 不变，兼容 v1.4 清单（native/B、nonce、queue、runtimePaths）。`standardFeatures` 新增 `standard-compliance-admission`，`features.standardComplianceAdmission=true`。
+- **准入实现**：`engine/mcp-admission.mjs` `official` 改为标准合规自动准入：删除 `source-not-allowlisted` 阻断；默认 profile=`official`；H1–H12 静态通过 + 运行期验证通过即自动签发 HMAC `admitted` 票据并写审计（`admissionBasis:"standard-compliance"`、`allowlistMatch`/`allowlistHint` 仅提示）；L0–L2 自动准入无需 `confirm`/人工 actor；L3（`skill.manage`/`agents.manage` 或 tier L3）仍须显式 `confirm:true` + 用户/授权操作者确认；`local/dev` 仍需 confirm。
+- **安装/升级链**：`engine/mcp-plugins.mjs` install/upgrade 对声明 v1.4+/v1.5 字段的插件增加标准合规静态预检（不通过即阻断），通过后 `makeAdmission` 生成带 `standardVersion:"1.5"`/`admissionBasis` 的受管准入票据；`verifyAdmission` 返回标准版本与准入依据。
+- **CLI/HTTP**：`memory mcp validate/admit` 默认 `official`；`admit` 可省略 profile，official L0–L2 自动准入无需 `--yes`；GUI `POST /api/mcp-plugins/admit` 不再强制 confirm（L3/local/dev 由 `admitPlugin` 校验并返回 400/403/409）；`mcp capabilities` 返回 1.5/1.5.14。
+- **Allowlist 兼容**：`mcp-admission-allowlist.json`/写读函数保留为可选信任提示（写入仍要 confirm、审计 `mcp.allowlist.write`），不参与任何阻断/退出码；`source-not-allowlisted` 仅兼容保留、不再产生。
+- **测试/文档**：更新 `tests/mcp-admission.mjs`（无 allowlist official 通过、allowlist 不匹配仅提示、无 allowlist/无 confirm 自动准入、L3 缺 confirm 拒绝、CLI 默认 official 自动）；更新 `tests/mcp-v14-conformance.mjs`（标准 1.5/产品 1.5.14/7 项 standardFeatures）；版本升至 1.5.14（project-meta/package/adapters/skills/SBOM/Rust 网关）；README 中英、PLAN、REVIEW、DELIVERY、验收报告与台账同步；规范/schema/矩阵纳入内部包。
 
-### 验证与兼容性
-- 需要 Node.js >= 22.5.0；既有 1.5.x 数据布局兼容；`autoCapture=prompt`、`autoConclusion=off` 默认保持不变；全局只保留 P0；公开源码仓不含运行时、模型、Rust 二进制、私有技能和内部文档。
-## 1.5.13（2026-12-19）
+### 2026-12-23 ALM 全局规则「GLM 五问三查」+ builtin P0 skill + 全宿主同步
+- **全局 P0 第 7 条**：`engine/governance.mjs` `BASELINE_P0` 新增 `GLM 五问三查：`（方案/决策送 GLM 评审前先用 Spec Kit 写 spec/plan/tasks 并加载 `glm-five-whys-three-checks`；每个决策/方案连续 5 个 Why 追到根因，逐项答“还能优化吗/其他更好方法吗/会造成冲突吗”；评审通过前不实施，不通过修改后再送；漏项不算通过）；`BASELINE_P0` 基线 token 1294/2400。
+- **新增 builtin P0 skill**：`skills/glm-five-whys-three-checks/SKILL.md`（完整流程/5 Why/三问/输出格式/禁止项）；`engine/skill-registry.mjs` `BUILTIN_LEVEL=0` + 触发词（`GLM 五问三查`、`五问三查`、`GLM 评审`、`5 个 Why`、`5个Why`、`三查`）；builtin 7→8。
+- **p0-baseline v3**：`engine/p0-baseline.mjs` `BASELINE_VERSION=3`，旧状态（state.version < 3）缺失且无 tombstone 的新基线键按新增补入；当前版本缺失才记 tombstone，用户修改/tombstone 仍保留；`tests/p0-baseline.mjs` 12→13 项（新增 v2 状态升级用例），`p0-baseline` token 断言更新为现行 2400 口径，`tests/governance-bootstrap.mjs` 七条，`tests/skill-registry.mjs` 8 builtin + 新技能断言。
+- **触发词精确命中**：`engine/skill-recall.mjs` 对长度≥4 且不含泛化二元组的完整触发短语增加 `exact` 第二信号（`GLM 五问三查`、`五问三查` 可直接召回 `glm-five-whys-three-checks`；“部署/项目治理”等泛化词仍不单独注入）；`tests/skill-recall.mjs` 47/47（新增两条 exact 断言）。
+- **同步**：`memory skill register-builtins` 注册新 builtin；`memory skill sync --force` 同步 opencode/workbuddy/codex/pi/hermes/loomy 全部宿主；真实全局 P0 经 `memory p0-bootstrap` 补入第 7 条（自动备份 `~/.agent-memory/backups/p0-baseline-*.json`）并复核 `p0-check`/render 在 2400 预算内；本轮仍不推 GitHub、不改 plugin-glm 目录。
 
+### 2026-12-23 Node 内存守卫自锁修复/阈值校准 + 蓝图改名 BLUEPRINT + Spec Kit 规范层
+- **Node 后端内存守卫**：`engine/memory-engine.mjs` 默认预算由 512/1024 校准为 `nodeMemorySoftMB=1024`、`nodeMemoryHardMB=2048`（128–8192，soft<hard 夹取；`nodeMemCacheMax=4` 与默认 `nodeMemoryRestartMode=warn-only` 不变）；`engine/gui-server.mjs` 修复 `restart-blocked` 只读降级自锁：ALM GUI/HTTP 写类请求仍 503（直连 CLI/宿主路径不在此 HTTP 闸门拦截范围），新增 `POST /api/node-guard/recover`（复用 Host/Origin/token 鉴权；仅 blocked 时接受；校验 128–8192 整数、`hard > soft` 且 `hard > 当前 RSS`；非法 400 `invalid-budget` 保持只读并审计 `recovery-rejected`；并发恢复/重启 409 `recovery-in-flight` 单飞锁；合法先持久化 `meta:opts` 并返回 202 `node-guard-recovering`，保持 blocked 强制同端口安全换代且把新阈值传给子进程，仅在新后端 `/health` 就绪后清空 `node-restarts.json` 并解除 blocked，审计 `node.restart.recovery-requested` → `draining(reason=guard-recover)` → `recovery-committed` → `recovered`；失败/取消保持 blocked、保留历史并审计 `recovery-failed`）；`nodeGuardView` 增 `restartBlocked/draining/restarting/recoveryPending`；参数说明更新（软线只记录告警/参与新装 autoGate 判定，硬线按模式安全重启）；`gui/app.js` restart-blocked 横幅新增“解除只读并重启后端”按钮（确认框显示建议阈值 1024/2048 且高于当前 RSS）；`tools/memory-gate.mjs` 目标软线/默认回退对齐 1024/2048。事故根因（2026-12-23 真机）：`opts` 显式 `nodeMemoryRestartMode=restart`（`autoGate.state=explicit-mode`，非闸门通过）未覆盖阈值→默认 512/1024，真机稳态 RSS 600–800MB、09:07–09:11 连续硬触发 1025/1045/1026MB，09:12 三连后 `restart-blocked` 只读降级；即时恢复：`memory config --apply` 将阈值调至 1024/2048 并 `memory gui --restart --port 8784 --no-open --json`，`/api/runtime` 复核 `memoryState=normal`、soft/hard=1024/2048、restartBlocked=false，采样 RSS 692.1→746.4→636.6MB；真机恢复未使用端点（端点经隔离沙箱验证，真机 blocked→端点闭环列 T0408 未执行）；长期内存占用优化仍如实披露，不宣称已彻底解决。
+- **蓝图统一改名**：`docs/PLAN.md` → `docs/BLUEPRINT.md`（中间名 `PLAN-1.5.14-blueprint.md` 废弃）；同步 `engine/project-paths.mjs`（移除旧名 fallback）、`engine/consistency.mjs`/`governance.mjs`/`priority-policy.mjs`、`tools`（repack/install-manifest/check-consistency/full-consistency/check-plan-tests/change-gate/check-doc-numbers/alm-fastcheck 源码并重编 exe）、`scripts/install.ps1`/`install.sh`（含升级时清理运行时旧 PLAN.md）、`tests`、`docs/consistency.json`、`skills/project-governance/SKILL.md` 与现行文档。
+- **Spec Kit 规范层**：`docs/spec-kit/`（`.specify/` 官方 v1.5.1 模板/脚本 + `specs/001-agent-memory-1.5.14-blueprint/`）引用统一为 `docs/BLUEPRINT.md`；来源基线、宪法、plan/tasks/research/checklists 同步。详见 `docs/spec-kit/README.md` 与 `docs/BLUEPRINT.md` `#node-guard-recovery`。
 
-### 2026-12-23：Node 守卫恢复、全局规则「GLM 五问三查」与测试质量整改
-- **Node 内存守卫**：`restart` 模式缺显式阈值或阈值不合理时本次运行降级 `warn-only` 并告警/审计（不改写配置）；新增受控恢复端点 `POST /api/node-guard/recover` 与 GUI 恢复按钮、`dryRun` 演练；默认阈值 1024/2048；新增 `#node-guard-recovery` 说明。
-- **全局规则**：P0 基线新增「GLM 五问三查」（Spec Kit 前置、每决策 5 个 Why + 三问、通过前不实施、不通过重送、漏项不算通过）；builtin P0 技能 `glm-five-whys-three-checks`，仅触发词 `GLM 五问三查`/`五问三查` 完整短语；P0 预算默认 2700（可编辑 `p0BudgetTokens`，范围 200–20000）。
-- **质量与回归**：CLI 恢复兜底与健康后清历史、GUI 恢复按钮 DOM+HTTP 双层测试、连续 3 次全量回归 176/176 PASS；完整交付与验证以仓库发布记录为准。
+### 2026-12-22 MCP 规则补充评审整改（A1–A7/B1/B3；待 plugin-glm 复核/重签）
+- **代码修复**：`engine/mcp-manifest-v14.mjs` 新增统一执行计划 `buildExecutionPlan → materializeExecutionPlan`、受控宿主解析 `resolveHostExecutable`（node=process.execPath；powershell/cmd 固定系统绝对路径；根内 .exe 受控根 resolve；不走 PATH 裸名）、`argUnsafeReason`（含 `--flag=value` 值段路径检查）、`validateRuntimePaths`（运行期数据白名单 + 禁止源码/清单/已声明脚本顶层 + realpath/尾点/冒号/短名归一化）与 `computeTreeHash` 数据白名单防御过滤、`scanSecrets` 覆盖 `skill.triggers`/`capabilities.tools`/`capabilities.protocolVersions`、`validateManifestFull`/`validateManifestV14` 缺省 `profile=official`；`engine/mcp-plugins.mjs` `installPlugin`/`runLifecycle` 改用同一执行计划并删除 `safeRelativePath` catch{} fail-open，`detectPlugin`/`runtimePathsFor` 同源；`engine/mcp-conformance.mjs` `runMcpTest` 支持显式 `profile` 透传。
+- **测试**：`tests/mcp-generic-e2e.mjs` 新增 A1 fail-closed、A2 根外改名宿主、A3 runtimePaths/treeHash、A4 凭据三数组、A5 `--flag=值` 逃逸、A6 cmd `/k`、A7 缺省 official、B1 node `-e`、B3 无扩展名主脚本负例；`tests/mcp-v14-conformance.mjs`/`tests/mcp-reconcile.mjs`/`tests/mcp-sandbox-suites.mjs` 按新默认与执行计划适配；全量回归 176/176 PASS（日志 `docs/reviews/1.5.14/run-all-20261222-mcp-rule-audit-final.log`）。
+- **标准草案（待复核/重签，未生效）**：`docs/1.5.14-alm-mcp-v1-v1.5.2-勘误草案.md`（A4/A5/A6/A7）、`docs/1.5.14-alm-mcp-v1-v2.0-规范修订草案.md`（A1/A2/A3/B1/B3 + B2/B4/B14）；旧确认仅覆盖旧包 `94f695…`，不覆盖本轮新发现；未复核前不写“问题清零/全绿”。
+
+## 1.5.13（2026-12-18）
 
 ### 2026-12-21：提请拍板 P0 / 新装首启自动闸门 / plugin-glm 隔离传播补测
-- **提请拍板 P0 与技能**：全局 P0 新增第 6 条「提请拍板」（需要选择、批准、定范围或接受风险前加载 `decision-briefing-seven-elements` 并输出四句头条+七要素+五档方案+明确推荐+不决定影响；禁止只列待定项；验收通过后的非阻塞须知只给默认建议与告知、不再阻塞拍板）；`decision-briefing-seven-elements` 成为内置 P0 技能（含 `references/REFERENCE.md`，description 单行可解析）；开工许可闸门与三份门禁技能同步该规则；P0 基线压缩为 1187/1200 tokens（余量 13）。
-- **新装首启自动闸门**：`install.ps1` 仅全新安装且无既有记忆数据时写 `node-auto-gate-pending.json`；`engine/gui-server.mjs` 增加 `nodeGuard.autoGate`，先 30s 稳定等待再 30s 观察窗，RSS 低于 `nodeMemorySoftMB`、事件循环 P95≤50ms、无硬线告警时先持久化 `nodeMemoryRestartMode=restart` 再原子写 `node-auto-gate.json`（`passed`）并审计 `node.restart.gate-start`/`gate-passed`；失败保持 `warn-only`、最多 3 次有限重试后 `failed-terminal`；升级/既有安装豁免，显式配置优先，`passed` 缺配置时重跑；四个测试钩子仅在 `AGENT_MEMORY_TEST=1` 生效；`tests/node-governance.mjs` 自动闸门用例扩展并独占串行，`tests/install-duplicate.mjs` 断言新装写 pending，`tests/node-policy.mjs` 断言写入顺序。
-- **plugin-glm 隔离实例传播补测**：新增 `tests/plugin-glm-isolated-propagation.mjs`（临时数据目录/随机端口/临时 profile、`autoStart=false`、不触碰真实端口与真实数据）；plugin-glm 0.11.0 副本暂停/恢复传播全通过（pause ~320ms，resume ~376ms）。
-### 2026-12-20：MCP v1.4 准入 / Rust 网关与 Node 根因治理
-- **alm-mcp-v1 v1.4 准入与控制面**：新增 `engine/mcp-manifest-v14.mjs`（`profile×tier`、H1–H12、shell/secret/path/queue、JCS `manifestHash`/`treeHash` 全量校验）、`engine/mcp-admission.mjs`（allowlist、HMAC 票据、`mcp-admissions.json`、哈希链审计 `logs/mcp-audit.jsonl`、升级/回滚 journal `logs/mcp-ops.jsonl`、吊销/恢复例外）、`engine/mcp-conformance.mjs`、`engine/alm-task-queue.mjs`。HTTP 新增 `/api/mcp-admission/*`；CLI 新增 `memory mcp validate|admit|tools|ticket|pause|resume|upgrade|test-token|test|reconcile|revalidate|ops`，退出码 7/8/9/6 分别对应确认缺失/准入阻断/运行期失败/占用冲突；一次性 HMAC 测试通道仅回环。`GET /api/mcp-plugins/capabilities` 握手与 GUI 降级提示/禁用/只读详情标签页同步。
-- **暂停/恢复状态机**：Core `desired`/`pausedByUser`；`pausePlugin`/`resumePlugin` 支持 native B（保持进程与端口、`state=paused`）与 `stop-only` A（持久化操作队列）；异步操作与 SSE 状态流。新增 `tests/mcp-pause-resume.mjs`、`tests/mcp-native-pause.mjs`、`tests/mcp-reconcile.mjs`、`tests/mcp-lifecycle-executor.mjs`、`tests/mcp-sandbox-suites.mjs`、`tests/mcp-v14-conformance.mjs`、`tests/alm-task-queue.mjs`。
-- **Rust 网关与生命周期执行器**：`memory gui` 默认启动 Rust 网关 `tools/alm-gateway/alm-gateway.exe`（参数化 host/port、热快照、SSE 代理、`server=rust`/`executor=rust`）与 Node `--backend-only` 后端；`tools/alm-gateway/lifecycle.rs` / `alm-lifecycle.exe` 提供命名 Job Object、互斥量与无控制台窗口的插件生命周期执行。公开源码仓库包含 `main.rs`/`lifecycle.rs` 源码，不包含编译后的 `.exe`。
-- **Node 根因治理**：`engine/plugin-snapshot-worker.mjs`（worker_threads 80ms 快照）、`/api/gateway/snapshot`（仅本机回环直连；经网关 404）、网关闭环单线程 80ms 组合轮询与写后 1s 20ms 加速、`x-state-age-ms`/`stateAgeMs` 从 `computedAt` 起算；`nodeMemorySoftMB=512`/`nodeMemoryHardMB=1024`（128–8192，soft<hard）、`nodeMemCacheMax=4`（1–8，LRU 淘汰前 flush）、`nodeMemoryRestartMode` 默认 `warn-only`（仅审计 `node.memory.hard`；确认后可显式设为 `restart`）；30s 宽限、硬线排水 10s/503/`node.op.aborted`、同端口安全换代与取消回绑、10 分钟 3 次风暴保护 `restart-blocked`、`nodeGuard`/`eventLoopLagMs`、`engine/migrate-worker.mjs` 子进程迁移、`--bench-sandbox`。新增 `tests/node-governance.mjs`、`tests/node-lag-acceptance.mjs`、`tests/bench-7nodes.mjs`。
-- 说明：公开源码仓不含运行时、模型、Rust 二进制或内部文档；需要 `alm-gateway.exe`/`alm-lifecycle.exe` 的测试在源码检出中会打印 SKIP（退出码 77）。
+- **提请拍板 P0 硬规则**：`BASELINE_P0` 新增第 6 条「提请拍板：…必须先加载 decision-briefing-seven-elements 并输出决策简报（四句头条+七要素+五档方案+明确推荐+不决定影响）…」；`PERMISSION_GATE_SECTION`/AGENTS.md 开工许可闸门与 `project-governance`/`project-file-governance`/`agent-local-memory-journal` 同步；`decision-briefing-seven-elements` 加入 builtin P0 skill（含 `references/REFERENCE.md`），触发词加入 skill registry；测试 `p0-baseline`、`permission-gate`、`governance-bootstrap`、`skill-registry` 适配通过。
+- **新装首启自动闸门**：`engine/gui-server.mjs` 增 `nodeGuard.autoGate`；仅 installer 在无旧运行时且无既有记忆数据时写入 `node-auto-gate-pending.json` 的全新安装、且无显式 `nodeMemoryRestartMode` 时启用：先 `warn-only` 等待 30s 稳定，再进入 30s 观察窗（`--node-auto-gate-ms`），通过条件：RSS 峰值/末值均低于 `nodeMemorySoftMB`、至少 1 个 event loop 窗口且 P95≤50ms、未触发硬线告警、配置预算合法；通过后先 `guiMem.config({apply:{nodeMemoryRestartMode:"restart"}})` 并设置 `restartMode=restart`，再原子写 `node-auto-gate.json(passed)`，审计 `node.restart.gate-start`/`node.restart.gate-passed`；失败保持 `warn-only`、标记 failed+attempts 并审计 `node.restart.gate-failed`，最多 3 次有限重试（第 3 次失败 `failed-terminal`）；`passed` 标记但配置缺失时重跑；显式配置优先；`--node-auto-gate-force/--node-auto-gate-fail` 仅在 `AGENT_MEMORY_TEST=1` 生效；`engine/paths.mjs` 导出 `testIsolationEnv()`；`tests/node-governance.mjs` 增自动闸门用例（通过/已有标记/升级豁免/强制失败/自然失败重试/marker 配置不一致/显式优先/failed-terminal/测试钩子硬门禁）并加入 `tests/run-all.mjs` 独占串行，`node-governance` 慢测预算 150s。
+- **真实 plugin-glm 隔离实例传播补测**：新增 `tests/plugin-glm-isolated-propagation.mjs`（临时数据目录/随机端口/临时 profile/autoStart=false，不触碰真实 9030 与真实数据）；0.11.0 隔离实例暂停/恢复全过：pause 约 320ms、list/health 传播约 333/335ms；resume 约 376ms、list/health 传播约 382/384ms；证据 `docs/reviews/1.5.13-r2/plugin-glm-isolated-propagation.json`。非默认回归，登记 `tests/non-regression.json`（registered=16）。
+- **GLM 复核修订（2026-12-21，task-mxwlf7ip-jxr5to）**：①新装闸门改由 installer 写 `node-auto-gate-pending.json` 才启用，升级/既有安装豁免；②先 30s 稳定等待再 30s 观察窗；③failed 标记最多 3 次有限重试，第 3 次失败终态 `failed-terminal`；④passed 标记但配置缺失时重跑；⑤先写配置后原子写 marker；⑥测试钩子（`--node-auto-gate-force/--node-auto-gate-fail/--node-auto-gate-start-ms/--node-auto-gate-ms`）全部受 `AGENT_MEMORY_TEST=1` 隔离环境约束（非测试环境一律忽略，窗口参数无法缩短）；⑦显式配置优先；⑧node-governance 自动闸门用例扩展（通过/已有标记/升级豁免/强制失败/自然失败重试/marker 配置不一致/显式优先/failed-terminal/测试钩子静态门禁）并在 run-all 独占串行避免事件循环断言受并发干扰；`install-duplicate` 增新装 pending 写入断言、`node-policy` 增 pending 先于安装后检查的顺序断言；⑨P0 第 6 条压缩（基线 1187/1200 tokens，余量 13，加余量测试；`decision-briefing-seven-elements` frontmatter `description` 改为单行可解析）。
+- **A35 用户拍板落实**：`nodeMemoryRestartMode` 新装默认采用「新装首启自动闸门」；真实 plugin-glm 采用「隔离实例补测」；`.workbuddy/settings.json` 采用「升级/重装 WorkBuddy 让宿主重写配置」；P0 规则同步安装的 P0 与 agent 生成的 skill（决策简报技能 + 三份门禁技能）。
 
-### 新增
-- **跨 agent 对话结论共享**（`autoConclusion` 默认 `off`，显式 `on` 启用）：只读各宿主会话库（OpenCode/Loomy SQLite；Codex/WorkBuddy/Pi JSONL），按项目两段式窗口提取每轮最终 assistant 可见文本，存为项目域 P4 临时 `auto-conclusion` 笔记（TTL 沿用 `autoCaptureTtlDays`、独立每日上限 `autoConclusionDailyMax=20`、最大 1200 字符、脱敏、指纹去重）；普通召回池隔离，仅首轮/继续前文 handoff 块或显式 `memory search`/`memory handoff` 可见；`memory conversations sync|status` 与 MCP `memory_handoff`；测试/隔离模式不读真实库。
-- **开工许可闸门**：`AGENTS.md` 模板 + 全局 P0“任务与方案”铁律 + 内置 Skill 同口径；`memory governance upgrade` 幂等追加并备份。
-- **子项目与目录治理**：`memory governance init --subproject`、`classify`（角色优先，歧义 needsHuman，`--strict` 退出码 4）、`check`、`consistency`、`configVersion=2`（`output` 纳入 roots、显式 bundle 行豁免、`upgrade --migrate-config`）。
-- **P0 治理补强（合并单表 + CLI 等价）**：唯一入口「全局清单与 P0 候选」合并单表（类别列区分全局条目/待确认候选/已隔离候选/待裁决冲突；展开为多张字段表格与操作/CLI 表；全部展开/折叠；顶部 CLI 等价命令条）；全局条目升 P0/降级（P4/P5/P6，默认 P6）/忽略或恢复启用/删除（自动部分备份+二次确认+审计）；待确认候选确认/否决/暂缓 7 天/并存/重新隔离；隔离候选恢复候选/重新隔离/直接晋升 P0（`confirm:true`+审计+`quarantine-restored`；L0/L1 冲突只入待裁决）；冲突行保留 A/保留 B/合并/暂缓/否决 B；取消二次确认自动恢复单表。
-- **CLI 等价命令**：`memory p0-candidates --quarantine-restore/--quarantine-reisolate <id>`、`--quarantine-promote <id 或 all> --confirm`（缺值/缺 confirm 退出码 2；L0/L1 冲突退出码 3；成功 confirmedBy=user:cli+审计）；`memory disable/enable <id...>`；`memory forget <id> --confirm`（缺确认退出码 2 不删；删除前自动生成部分备份，失败不删；审计含 backup=）；`memory priority <id> 0|1 --confirm`（缺确认退出码 2；冲突退出码 3 不写库）；`memory help` 同步。
-- **MCP 插件协同协议 v0.4**：`memory mcp capabilities|detect|install [--dry-run]|adopt [--dry-run]|rollback [--dry-run]|probe [--deep]|log`；受管安装环境合并防递归、预置接管、`runtimePaths` 跨升级/回滚保留、按 `opId` 单份回滚快照、`/health` 身份/ready 校验、`serviceEnabled`/`pausedByUser`/全局开关与 Guardian 探测；官方 zip 资产缺失阻断，zipball 仅显式 `--allow-zipball` 并标非官方 digest。
-- **统一消费策略与显式 handoff**：普通召回/蒸馏取材/自动结论统一资格（排除过期自动捕获、未确认候选、superseded、P5/P6 等）；显式 handoff `sourceKind=explicit-handoff` 优先归类并受 1–4000 字符/≤3000 tokens 上限；候选确认/隔离晋升写 `confirmedBy`/`confirmedAt` 审计元数据。
-- **检索热路径优化**：单次快照刷新、只读 `getSync`、top-N 整体复制、余弦有限化，降低大库检索延迟。
-- **文档与界面**：公开 README（中/英）、CLI/架构/安装/隐私文档同步 1.5.13；GUI 参数元数据补 `autoConclusion` 系列与 `conversationRoots`；合并单表入口与 CLI 等价命令见 `memory help` 与 README。
-- **界面精简与垃圾蒸馏清理（2026-12-20）**：合并单表精简为 7 个可见列（勾选/展/类别/优先级/内容·标题·ID/状态/操作）+ 单行摘要；展开详情压缩为 2 张字段表（基本信息/条款与依据；冲突为冲突对比/操作与 CLI 等价命令）；操作按钮统一 80×24（两部分网格）、降级改单下拉、状态短标签不遮挡、MCP 卡片自适应不裁切。低价值/无完整语义蒸馏残留（`RAW_JSON`/`memoryBlock`/原始会话残留、无完整句蒸馏）自动删除或否决并移出计数（含跨项目分片垃圾，清理前备份，有效他项目记忆不跨域删除）；`run-all` 并发沙箱提速与超时串行重试；MCP 探测超时适配 plugin-glm 偶发慢 `/health`。
+> 三项工作同版：A-0521 目录语义与子项目治理（v1.4）、A-0522 跨 agent 对话结论共享（v1.4）、A-0523 开工许可闸门（v1.5）；均经 GLM 方案评审 P0/P1/P2=0。
+
+### 回归/自检 Rust 工具与 alm-mcp-v1 v1.4 准入补齐（2026-12-20）
+
+- 新增 `tools/alm-fastcheck`（Rust 纯 std，多线程 `regress` + 版本/一致性/fix/clean/bench）；测试 `tests/alm-fastcheck.mjs`。用户口径修订：C 行为回归不设 10x 硬门槛，正收益、不退化、持续优化；D 热缓存 ≤200ms，实测约 5.7ms。
+- 补齐 `engine/mcp-admission.mjs`、接入 `mcp-manifest-v14` 全量校验、HTTP 新路由（validate/admit/admission/tickets/tools/ticket revoke/audit）、CLI 新命令与退出码 7/8/9/6；新增 `tests/mcp-admission.mjs` 契约测试全 PASS。
+- Node 根因治理与 Rust 网关（2026-12-20）：`memory gui` 默认启动 Rust 网关 `tools/alm-gateway/alm-gateway.exe`（参数化端口/热快照/SSE/动态端口切换/`server=rust`+`executor=rust`）与常驻 Node `--backend-only` 后端；节点侧新增 `engine/plugin-snapshot-worker.mjs`（worker_threads 80ms 主动刷新）与仅本机直连的 `/api/gateway/snapshot`（经网关 404）；网关闭环内单线程 80ms 组合轮询、写后 1s 加速 20ms、`x-state-age-ms`/`stateAgeMs` 从 `computedAt` 起算（实测最坏 ≤200ms）。配置新增 `nodeMemorySoftMB=512`、`nodeMemoryHardMB=1024`（128–8192，soft<hard）、`nodeMemCacheMax=4`（1–8，LRU 淘汰前 flush）、`nodeMemoryRestartMode` 默认 `warn-only`（仅审计 `node.memory.hard` 不自动重启；沙箱硬重启通过且真机稳态 <512MB 后切 `restart`）。看门狗 30s 宽限、软线审计、硬线排水 10s（在途写+插件操作，新写 503 `backend-restarting`，超时 503 + `node.op.aborted`，settled 后同端口换代；旧进程等新后端 `/health` 20s，写 `node.restart.recovered`；取消重绑写 `node.restart.canceled`+`node.restart.pid-restored`；10 分钟 3 次风暴保护 `restart-blocked` 只读降级 + GUI 横幅）；`/health` 与 `/api/runtime` 增 `nodeGuard{...}`/`eventLoopLagMs`；`--bench-sandbox` 只读基准模式；新增 `tests/node-governance.mjs`、`tests/node-lag-acceptance.mjs`、`tools/memory-gate.mjs` 与 `bench-7nodes --v12 1/--data-dir` 分层通过线/3 次中位/只读快照模式。
+- 真机修复与 GLM A34 终审 P2 关闭（2026-12-20）：`migrateAllStores` 由主线程逐项目全量加载改为独立子进程 `engine/migrate-worker.mjs`（`windowsHide:true`、`nodeGuard.migrateWorker` 登记/`/api/runtime` 暴露、`node.migrate.worker-start/done/failed` 审计、安全重启排水纳入在途迁移子进程：按 GLM P2-4 方案甲**不终止、不设 10s 上限**，等待自然完成后换代并审计 `node.restart.migrate-waited`；`tests/node-governance.mjs` 夹具 A–D 覆盖正常完成/失败/重启时在途等待完成/超写·插件排水上限仍等待完成）。
+- **对已签计划 v1.2 的有意偏离登记（`nodeMemoryRestartMode` 默认值）**：已签 Node 计划 v1.2 规定硬线默认触发安全重启；本版保留默认值为 `warn-only`（仅审计 `node.memory.hard` 并置 `hard-warn`，不自动重启）。理由：整改方案 A25/A33 部署闸门要求未验证环境不得默认带自动重启上线，避免 2.4GB 类问题在未验证机器上触发重启循环；真实环境 8784 已完成闸门（A23 副本稳态 381.4MB、真机稳态 196–213.5MB <512MB、沙箱硬重启用例全过）并显式配置 `nodeMemoryRestartMode=restart` 验证生效。该项列入 A35 用户须知，由用户决定真实环境/未来新安装默认采用 `warn-only` 还是 `restart`。
+
+### 目录语义与子项目治理（A-0521）
+- 六目录唯一角色口径：`docs/` 治理与评审留痕；`output/` 我方成果/交付件（≠可公开，内部敏感标「内部/禁外发」）；`programfiles/` 外部原始输入+子项目默认挂载位；`scripts/`、`history/`、`trash/`。模板/SKILL/AGENTS 一致。
+- 子项目：三件套齐全=独立根（默认 `programfiles/<slug>/`）；父根只登记一行“子项目指针”，不扫描内部；直属/嵌套/仅 AGENTS warning/部分三件套 error/显式 bundle 内 AGENTS 不误报/未登记指针 warning。
+- 引擎/CLI：`classifyPath` 角色优先序（治理>输入>交付>工具；根文件白名单优先；history/trash archive；采购项目歧义 needsHuman；不按扩展名强猜）；`init --subproject`、`classify --project/--strict`、`check --verbose`、`upgrade --migrate-config`；`configVersion=2`（output 加入 roots、显式 bundle 行才豁免；旧 config 缺字段回落旧默认，自定义/缺字段迁移需 `--migrate-config`；v2 ghost 仅看生效行且 bundle 内生效缺失不豁免；旧 config 保持旧语义）。
+- 华润江中按新口径迁移（A-0011/未登记 PPTX/bundle 行处置见交付文档）。
+
+### 跨 agent 对话结论共享（A-0522）
+- 根因：自动捕获只存用户提问，不存 assistant 回答/结论；1.5.12 T172 只修项目身份/绑定。
+- 新增 `engine/conversation-sync.mjs`：5 宿主只读补捕（OpenCode/Loomy sqlite、Codex/WorkBuddy/Pi JSONL）、按项目两段式窗口（元数据筛选→仅匹配会话读正文）、最终 assistant 文本裁剪为项目域 P4 临时 `auto-conclusion` 笔记（TTL 沿用 `autoCaptureTtlDays`、独立每日上限 20、脱敏/`checkAutoCapture`、指纹去重、viaHandoff/influencedBy 防回声）；默认代码/安装包 `autoConclusion=off`，本机用户批准显式 `on`。
+- 普通自动召回池隔离；handoff 通道仅新会话首轮/继续前文（≤1条/≤400字符，带未核实提示与 marker）；显式 `memory conversations sync|status`、`memory handoff` CLI 与 `memory_handoff` MCP 兜底；Pi/插件/hook 触发；测试隔离 `conversationRoots="none"`/`AGENT_MEMORY_TEST`。
+
+### 开工许可闸门（A-0523）
+- AGENTS.md 模板（`governance init` 自动生成）+ 全局 P0“任务与方案”铁律 + 三份 Skill 统一：①复述理解+方案/选项（docs/progress 落盘不算动手）；②提出 P0 阻塞与 A 类（关键决策/范围类）疑问；③明确问“是否开始动手”，收到明确许可才执行；非授权问句（你明白我的意思了吗/你是否能更改和理解/你看看这个源码/能否修改）与需求描述（含祈使句）不算许可；否定/条件/转述指向动手或外部事件不算（指向不要再问/自身无疑问算）；看语气/对象/说话人而非关键词；锁定自动行为清单（清理/trash/P0写入需三问/对话结论自动捕获/progress台账登记）不豁免写入三问。
+- `upgradeAgents` 幂等追加闸门/目录/子项目段并备份（存在但正文不同保留+warning）；本机项目 AGENTS 与全局 P0 记录（保留用户尾句）同步；p0-check 对用户自定义无闸门 P0 warning；checkProject 缺闸门 warning。
+
+### MCP 插件协同协议 v0.4（ALM 侧实现）
+
+- `engine/mcp-plugins.mjs`：capabilities、install/adopt/rollback `--dry-run` 零写入计划、adopt 预置 `.preseed.json` 接管防自复制、rollback 按 `opId` 交换 target 与上一版并保留当前 `config.json`+`output/`（仅显式 `--restore-config` 用旧 config）、`runtimePaths=["config.json","output"]` 升级/回滚迁移、仅保留最新 1 份配对 `_archive`+`backup` 且 sweep 保护 `entry.rollback`。
+- 生命周期/健康：`startPlugin` 按 `/health` 身份 `plugin+root+version` 校验、外部同 root 健康采纳或 `external-unmanaged`、legacy/foreign 9030 阻断不杀未知进程；受管 spawn 合并环境注入 `AGENT_MEMORY_*`+`-Managed` 防递归；`serviceEnabled`+`pausedByUser`+全局开关三层语义与 Guardian（15s 探测、3s/10s/30s 退避、最多连续 3 次失败）；teardown 对受保护插件保持后台运行。
+- 管理界面/CLI：`memory mcp capabilities|probe|log|rollback`、GUI 回滚/探测/健康详情/接管/dry-run 计划/托管开关/日志查看；`mcp-plugins.log` 1MiB×3 轮转；`mcp-github` 官方 zip asset 缺失返回 `github-asset-missing`（zipball 仅 `--allow-zipball` 显式确认并标非官方 digest）；ALM 不调用/不代理 GLM 业务工具。
+- 测试：新增 `tests/mcp-plugin-protocol.mjs`、`tools/probe-mcp-plugin.mjs`；定向回归 mcp-smoke/http-smoke 工具数 9→10。plugin-glm 0.9.0 侧已配合，ALM 1.5.13 实机联调/T1–T32 联合验收待完成。
+
+### P0 治理补强（用户新增）
+
+- 全局非 P0 清单：降级 P4/P5/P6（默认 P6；旧铁律降 P5+ 不再每轮注入）、忽略（停用可恢复、不删除不迁移）、删除（自动生成部分备份+二次确认+审计），保留升 P0 逐条确认与预算提示。
+- P0 隔离候选：表格化逐条展开正文/原因/引用/前→后；支持恢复候选（移入正常待确认表，仍须确认/否决/暂缓）、重新隔离、直接晋升 P0（`confirm:true` 显式确认→新建全局铁律、原 P1 降 P3、标签含 `quarantine-restored`、记审计）；持久恢复名单 `meta:p0:quarantineRestored`；蒸馏在恢复后把候选移入正常候选表（不随自动晋升）。
+- 测试：`tests/global-triage.mjs`、`tests/p0-candidates.mjs` 扩展、新增 `tests/p0-quarantine.mjs`。
+- 2026-12-19 合并单表正式实现（T179-04）：记忆管理 P0 治理统一为唯一入口「全局清单与 P0 候选」合并单表——一张表按类别列区分全局条目/待确认候选/已隔离候选/待裁决冲突；展开为多张字段表格（基本信息、评分与隔离、条款清单、冲突汇总表与判定口径、冲突对象、来源引用、前→后、操作与 CLI；冲突行为冲突基本信息、冲突方对比、A/B 条款清单、操作与 CLI 表）；全部展开/折叠与逐行展开；旧三入口与旧视图函数移除；二次确认取消后自动恢复合并单表。
+- 2026-12-19 CLI 等价命令：`memory p0-candidates --quarantine-restore/--quarantine-reisolate <id>`、`--quarantine-promote <id 或 all> --confirm`（缺值/缺 confirm 退出码 2；L0/L1 冲突退出码 3；成功 confirmedBy=user:cli 与审计）、`memory disable/enable <id...>`（setDisabled+审计）、`memory forget <id> --confirm`（缺 --confirm 退出码 2 不删；删除前自动生成部分备份；失败不删；审计含 backup=）、`memory help` 同步；`PARAM_META` 补 `conversationRoots`（gui-params 37/37）。
+- 2026-12-19 验证：`tests/global-triage.mjs`、`tests/p0-quarantine.mjs`、`tests/gui-menu.mjs`、`tests/gui-params.mjs` 适配通过；全量 165/165；临时 GUI 浏览器实测合并单表 10 行（7 全局+1 待确认+1 隔离+1 冲突）、展开表数 8/8/8/5、详情溢出 0、恢复候选↔重新隔离写路径与取消确认恢复单表通过。
+- 2026-12-20 界面精简与自动清理：合并单表精简为 7 个可见列（勾选/展/类别/优先级/内容·标题·ID/状态/操作）+ 单行摘要，展开详情压缩为 2 张字段表（全局/候选/隔离：基本信息、条款与依据；冲突：冲突对比、操作与 CLI 等价命令），操作按钮统一 80×24（`.mv-acts` 两列网格）、降级改单下拉、状态短标签限宽、MCP 卡片自适应不裁切。`p0LowValueReason` + `hasCompleteSemantics` + `purgeLowValueGarbage` 自动删除低价值/无完整语义蒸馏残留并否决移除垃圾 pending 候选（不占条数）；`forgetMany(..., { allowForeignGarbage: true })` 仅跨项目删除经 `isAutoPurgeGarbageRecord` 校验的垃圾并修正分片窗口，有效他项目记忆不跨域删除；`distillLadder`/`uniqueBullets` 生成侧过滤；真实库清理前备份、清理后活跃垃圾为 0。`tests/run-all.mjs` 并发沙箱提速（默认并发 8、`--serial/--concurrency`、超时串行重试标注、端口互不重叠）；MCP 探测默认超时提高到 12 秒（刷新预算 15 秒）适配 plugin-glm 偶发慢 `/health`。
+
+### 腾讯记忆 2.0.2 对标分析与评审（内部）
+
+- 产出 `docs/1.5.13-腾讯记忆2.0.2对标分析与问题清单.md` v1.4 与 `docs/1.5.13-腾讯记忆对标-GLM评审记录.md`；GLM R6 `task-mxtfxjdl-pgtckj` 通过 P0/P1/P2=0；P3/P4 非阻断转修复方案；本轮未实施记忆/Skill 重构。
 
 ## 1.5.12（2026-12-15）
 
@@ -52,21 +99,23 @@
 - `checkAutoCapture` 按调用方 `maxTtlDays` 校验（夹 1–30，不传默认 7；`AUTO_CAPTURE_MAX_AGE_MS` 为 30 天硬上限）；仍只允许 `note/project/ephemeral/auto-capture`，拒 fact/user/tool/global/P0–P3、缺标签、治理指针。
 - 三写入端按配置计算 `expiresAt`：`local-memory.ts`（onPrompt/captureUserMessages）、`engine/hook-bridge.mjs`（读取当前 agent 生效配置）、CLI `add --auto-capture`（显式 `--expires-at` 仍受上限校验）。
 - 每日配额（默认 30）与 cleanupExpired 不变；保留 7 天时每项目临时条目上限约 210 条、30 天约 900 条；改回 7 天只影响新写入，已有记录保留各自 `expiresAt`（最长 30 天）；清理/提前删除：`memory backup` → `memory list --scope project --json` 筛 tags 含 `auto-capture` 的 P4 id → `memory forget <id>`；备份按 14/8/6 份轮换，含记录的快照可能保留更久。
-- 测试：新增 `tests/auto-capture-ttl.mjs`；全量回归新增 1 项。
+- 测试：新增 `tests/auto-capture-ttl.mjs`（23/23）；全量 154→**155**；PLAN 矩阵 180→181。
 
-### 项目记忆跨 agent 修复（2026-12-17）
-- **根因**：默认 `autoCapture=off` 且开启也只能写 P5 + 7 天（不参与召回）、自动蒸馏未接线；历史项目缺少登记导致项目域记忆不可见；项目根识别多套逻辑不一致；hook 缺 cwd 时回退宿主安装目录。
-- **项目身份统一**：新增 `engine/project-identity.mjs`（四入口统一：根标记含 `.alm-project.json`、显式绑定根 `project-bound.json`、最深者优先/同深度绑定优先、不继承未绑定祖先）与 `engine/project-bind.mjs`（`projects bind/unbind/export/import/lookup`）；读取不写登记、写入才登记；CLI/GUI/插件 stats 增 `projectRegistered/projectBound/projectSource/autoCapture/ancestorProject` 与 0 条提示；hook 缺 cwd 记 `hook.cwd-missing` 并跳过；GUI 一键绑定当前项目。
-- **自动捕获与清理**：`autoCapture` 默认 `prompt`；`checkAutoCapture` 允许 P4（默认）与 P5（兼容），仍拒 fact/user/tool/global/P0–P3/非 ephemeral/超上限 TTL/缺标签；每项目每日上限 `autoCaptureDailyMax=30`；`cleanupExpired` 仅清带 `auto-capture` 标签的过期 P4（普通 P4/tool 不删，P5/P6 沿用，跳过 legacy-low，删前 dry-run+备份）；捕获后异步节流（≥300s）`p5Only` 自动蒸馏 P5→P4（保留 TTL/标签，不跑阶梯、不进 P0 候选）；TTL 由 `autoCaptureTtlDays` 配置（见上）。
-- **测试**：新增 `tests/project-autobind.mjs`、`tests/auto-capture-p4.mjs`；扩 `hook`/`memory-gate`/`review-144`。
+### P0 跨 agent 项目记忆修复（第 0 步 + 两批，2026-12-17）
+- **根因**：默认 autoCapture=off 且开启也只能写 P5+7 天（不参与召回）、自动蒸馏未接线；999 从未写入导致未登记 `meta:projects`；项目根识别三套逻辑不一致、根标记不含 999；hook 缺 cwd 时回退宿主安装目录。
+- **第 0 步（数据）**：999 项目域回填 8 条（错桶 3 条归位 + 5 条 S 口径摘要）；999 登记并由 `projects bind` 显式绑定；2 个旧异常桶 `bind --pid --allow-missing` 恢复可见；`temporaryData` 只读扫描无待合并业务口径。
+- **第一批（代码）**：新增 `engine/project-identity.mjs`（四入口统一：根标记含 `.alm-project.json`、显式绑定根 `project-bound.json`、最深者优先/同深度绑定优先、不继承未绑定祖先）与 `engine/project-bind.mjs`（`projects bind/unbind/export/import/lookup`）；读取不写登记、写入才登记；CLI/GUI/插件 stats 增 `projectRegistered/projectBound/projectSource/autoCapture/ancestorProject` 与 0 条提示；hook 缺 cwd 记 `hook.cwd-missing` 并跳过；GUI 一键绑定当前项目。
+- **第二批（行为）**：`autoCapture` 默认 `prompt`；`checkAutoCapture` 允许 P4（默认）与 P5（兼容），仍拒 fact/user/tool/global/P0–P3/非 ephemeral/>7 天/缺标签；每项目每日上限 `autoCaptureDailyMax=30`；`cleanupExpired` 仅清带 `auto-capture` 标签的过期 P4（普通 P4/tool 不删，P5/P6 沿用，跳过 legacy-low，删前 dry-run+备份）；捕获后异步节流（≥300s）`p5Only` 自动蒸馏 P5→P4（保留 TTL/标签，不跑阶梯、不进 P0 候选）。
+- **测试**：新增 `tests/project-autobind.mjs`（56/56）、`tests/auto-capture-p4.mjs`（36/36）；扩 `hook`/`memory-gate`/`review-144`；全量 152 → **154/154**；`recall-accuracy-synth` 100.00%；`cache-audit --agent all` ok=true/pass=true（5 家均达标）；`recall-lengths` 6 档 P95 全部低于 B 方案基线（128k 仍 >100ms 绝对门槛）。
+- **数据/回滚**：改前备份 `backups/daily/2026-12-17.tgz`；回填/错桶 id 对照见 `docs/reviews/1.5.12-acceptance-review/p0-fix-20261217/`；`memory projects export --out` 快照；`autoCapture` 可一键 `{"autoCapture":"off"}` 回退；`projects unbind` 解除绑定。
 
-### 层级治理（2026-12-17）
+### 层级治理（B 方案，2026-12-17）
 - **统一 P0–P6 七级**：新增 `engine/priority-policy.mjs`（资格/排序系数/全局非 P0 判定纯函数）；`clampPriority`/`setPriority`/CLI/GUI/MCP/参数面板全部 0–6；`globalPriorityMax` 默认 0、范围 0–6（4 可显式恢复旧行为）；旧 P7–P9 迁 P6 + `legacy-low`（`cleanupExpired` 跳过 legacy-low）。
 - **取消轮次闸改按需相关性召回**：`local-memory.ts` 与 `engine/hook-bridge.mjs` 的 `priorityAllowed` 改为 P1–P4 每轮有资格（P5/P6 不自动注入，无 priority 旧记录照旧）；`scoreEntry` 加排序系数 P1 1.25 / P2 1.15 / P3 1.08 / P4 1.0；保留“过滤为空保底 top1”；`length-standard` INJECT_TIERS 同步。
 - **全局只留 P0**：`habits.mjs` 蒸馏 `allowGlobal=false`（P1→P0 候选/确认路径不变）；CLI/GUI/MCP 全局非 P0 写入/改级默认拒绝（`--allow-global-non-p0` / `allowGlobalNonP0=true` 显式确认）。
 - **GUI 全局非 P0 清单**：只读 `GET /api/global-triage`（全文不截断/状态/统计/p0Check）；记忆管理「全局非 P0 清单」树形表格（展开/收起、完整正文 pre-wrap、旧铁律只读“仍每轮生效”、待处理行“设为铁律 P0”逐条确认）；`prioChip`/筛选/编辑优先级对齐 P0–P6。
-- **Skill 承载详情**：全局 Skill 的 `references/manifest.sha256` 全量哈希校验；私有/客户专用 Skill 不随公开仓库分发。
-- **测试**：新增 `tests/priority-recall.mjs`、`tests/global-triage.mjs`；全量 149 → **152**。
+- **Skill 承载详情**：`skills/yumeng-work-context/references/manifest.sha256` 全量哈希；`tests/yumeng-skill.mjs` 验证命中/不命中、查询函数不返回 references/S 路径、S 限用说明（说明级约束）。
+- **测试**：新增 `tests/priority-recall.mjs`、`tests/yumeng-skill.mjs`、`tests/global-triage.mjs`；全量 149 → **152**。
 
 ### 新增
 - **MCP 插件本地 zip 安装修复**：`detectPlugin` 仅对 `plugin-glm`/显式声明回退 `config.example.json`，校验 host（回环）/port（1–65535）；tag↔package name/version 身份校验；升级保留旧 `config.json`；安装顺序调整为 installer→re-detect→宿主→skill→注册表唯一提交点；失败分层回滚目录/注册表/宿主/skill/profile；install mutex 拒绝并发。
@@ -911,12 +960,12 @@
   兜底捕获最近 2 条用户文本，两条路径共用同一确定性 key，因此不会重复入库。
 - **宿主注入文本过滤**：过滤 `Instructions from: …`、`<system-reminder>`、`<available_skills>`、`# Code Mode`。
 - **一次性导入器**：读取 `%TEMP%\opencode\local-memory-import.jsonl`（JSONL，单次上限 1500 条，
-  按 `ts` 升序写入，`source` 幂等去重），完成后重命名为 `.done-<yyyyMMdd-HHmmss>`；详见 `docs/import.md`。
+  按 `ts` 升序写入，`source` 幂等去重），完成后重命名为 `.done-<yyyyMMdd-HHmmss>`；详见 [`docs/import.md`](docs/import.md)。
 - **两种免重启调试开关**：标记文件 `%TEMP%\opencode\local-memory.debug`（5s 内生效）与环境变量
   `LOCAL_MEMORY_DEBUG=1`；另有 `LOCAL_MEMORY_SKIP_TOOLS` 追加跳过名单。
 - **离线测试 harness**（`tests/harness.mjs`，mock ctx 驱动、不联网）：11 组共 54 项断言，
   `bun tests/harness.mjs` 或 `node tests/harness.mjs` 皆可运行。
-- **文档**：`README.md`（含 7 条已知坑）、`docs/internals.md`、`docs/import.md`。
+- **文档**：`README.md`（含 7 条已知坑）、[`docs/internals.md`](docs/internals.md)、[`docs/import.md`](docs/import.md)。
 
 ### Notes
 
@@ -927,5 +976,7 @@
 - 发行方式：**文件投放 + GitHub**（把 `local-memory.ts` 放进 `~/.config/opencode/plugin/`）。
   npm 发布通道已预留但**默认关闭**（`package.json` 的 `private: true`），启用方式见 [VERSIONING.md](VERSIONING.md)。
 
+[Unreleased]: https://github.com/herouu/opencode-local-memory/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/herouu/opencode-local-memory/releases/tag/v0.1.0
 
 

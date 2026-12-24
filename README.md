@@ -1,4 +1,4 @@
-# agent-local-memory 1.5.14
+# agent-local-memory 1.5.14-fixed r1（基础版本 1.5.14）
 
 中文 | [English](README.en.md)
 
@@ -6,7 +6,9 @@
 
 它是本机运行的一套记忆与技能基础设施：把对话里的项目约定、事实、偏好、决策和可复用流程保存下来，下次自动召回；把 P0 铁律稳定放进上下文；用 Skill 把重复经验沉淀成可复用能力。
 
-> 当前版本：**1.5.14** · 见 [CHANGELOG.md](CHANGELOG.md)
+> 当前版本：**1.5.14-fixed r1**（基础版本 1.5.14；releaseLabel `1.5.14-fixed-r1`） · 见 [CHANGELOG.md](CHANGELOG.md)
+>
+> 2026-12-24 更新（1.5.14-fixed r1）：按 1.5.14 评审报告修复安装器 `$skillSrc`（D1）、Loomy 适配器 `$Pkg`（D2）、一致性/变更门禁误报（D4/D5）、一致性清单 GLM 外部工具残留（D6）与 README/SKILL 外部插件说明（D7）；运行时与安装包已重建。
 
 ## 功能特性
 
