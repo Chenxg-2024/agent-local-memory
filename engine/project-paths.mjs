@@ -21,6 +21,7 @@ export function docsDirOf(W) {
 /** 依次在包根、仓库 docs、仓库根找受管文档；返回首个存在路径，缺省返回仓库 docs 路径。 */
 export function findDoc(W, name) {
   const repo = repoRootOf(W);
+  // 1.5.14：原 docs/PLAN.md 统一改名为 docs/BLUEPRINT.md；调用方直接传 BLUEPRINT.md，不保留旧名 fallback。
   const candidates = [join(W, name), join(repo, "docs", name), join(repo, name), join(W, "docs", name)];
   return candidates.find((p) => existsSync(p)) || join(repo, "docs", name);
 }

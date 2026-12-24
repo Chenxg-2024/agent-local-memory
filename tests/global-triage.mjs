@@ -93,7 +93,7 @@ try {
   check("P1 长文本全文不截断（>500 字且含尾部标记）", !!itP1 && itP1.text.length > 500 && itP1.text.includes("TAIL-P1-END"), itP1 ? `len=${itP1.text.length}` : "missing");
   check("状态判定：P1/P4 待处理，P0 已是 P0，P3+iron 旧铁律，P6 归档，停用可辨", byId(idP1)?.status === "triage" && byId(idP4)?.status === "triage" && byId(idP0)?.status === "p0" && byId(idIron)?.status === "legacyIron" && byId(idIron)?.iron === true && byId(idP6)?.status === "p6" && byId(idDis)?.status === "disabled", JSON.stringify({ p1: byId(idP1)?.status, p4: byId(idP4)?.status, p0: byId(idP0)?.status, iron: byId(idIron)?.status, p6: byId(idP6)?.status, dis: byId(idDis)?.status }));
   check("stats 计数正确（total/p0/legacyIron/triage/p6/disabled）", st.total === items.length && st.p0 === 1 && st.legacyIron === 1 && st.triage === 2 && st.p6 === 1 && st.disabled === 1, JSON.stringify(st));
-  check("p0Check 返回预算信息（budget=2400）", tri.body.p0Check && tri.body.p0Check.p0Budget === 2400 && tri.body.p0Check.count >= 1 && tri.body.p0Check.p0Tokens > 0, JSON.stringify(tri.body.p0Check));
+  check("p0Check 返回预算信息（budget=2700）", tri.body.p0Check && tri.body.p0Check.p0Budget === 2700 && tri.body.p0Check.count >= 1 && tri.body.p0Check.p0Tokens > 0, JSON.stringify(tri.body.p0Check));
 
   // ── 2) 用户显式升 P0：POST /api/memory/priority {id, level:0, confirm:true} ──
   const up = await post("/api/memory/priority", { id: idP1, level: 0, confirm: true });
@@ -165,7 +165,7 @@ try {
   const lowBatch = await post("/api/memory/priority", { ids: [idP4, lowId2], level: 0, confirm: true });
   check("A2 混合批量升 P0 整批 400 all-or-nothing（正常条目也不写）", lowBatch.status === 400 && lowBatch.body?.code === "low-value" && Number(readStore().store.map.get(idP4)?.priority) === 4 && Number(readStore().store.map.get(lowId2)?.priority) === 1, JSON.stringify(lowBatch.body).slice(0, 160));
   const budgetUp = await post("/api/memory/priority", { ids: [idP4], level: 0, confirm: true });
-  check("A7 正常批量升 P0 返回 p0Budget 评估字段且不拒超预算", budgetUp.status === 200 && budgetUp.body?.ok === true && budgetUp.body?.changed === 1 && budgetUp.body?.p0Budget && Number(budgetUp.body.p0Budget.budget) === 2400 && typeof budgetUp.body.p0Budget.over === "boolean" && typeof budgetUp.body.p0Budget.overCount === "number", JSON.stringify(budgetUp.body?.p0Budget || budgetUp.body).slice(0, 220));
+  check("A7 正常批量升 P0 返回 p0Budget 评估字段且不拒超预算", budgetUp.status === 200 && budgetUp.body?.ok === true && budgetUp.body?.changed === 1 && budgetUp.body?.p0Budget && Number(budgetUp.body.p0Budget.budget) === 2700 && typeof budgetUp.body.p0Budget.over === "boolean" && typeof budgetUp.body.p0Budget.overCount === "number", JSON.stringify(budgetUp.body?.p0Budget || budgetUp.body).slice(0, 220));
   const backP4 = await post("/api/memory/priority", { id: idP4, level: 4, allowGlobalNonP0: true });
   check("恢复 idP4 为 P4 供后续用例", backP4.status === 200 && Number(readStore().store.map.get(idP4)?.priority) === 4, JSON.stringify(backP4.body).slice(0, 100));
   const lowNewPost = await post("/api/memories", { text: "COUNTVERIFY2 计数自愈回归，写入后即删除。三次", scope: "global", priority: 0, kind: "fact", confirm: true });

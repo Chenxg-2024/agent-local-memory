@@ -33,7 +33,7 @@ category: "项目治理"
 
 ## 文档/运行时/安装包一致性（P0）
 
-- 代码、运行时、安装包、配置、命令行/MCP 工具任一变化，**同一轮**必须更新受影响的 `README.md`、`SKILL.md`、`PLAN.md`、`DESIGN.md`/`MCP-SETUP.md`、`CHANGELOG.md`、版本清单。
+- 代码、运行时、安装包、配置、命令行/MCP 工具任一变化，**同一轮**必须更新受影响的 `README.md`、`SKILL.md`、`BLUEPRINT.md`、`DESIGN.md`/`MCP-SETUP.md`、`CHANGELOG.md`、版本清单。
 - 旧版本文档必须移入 `history/`，或在标题/首 20 行标 `[历史归档]`（frontmatter `status: archived` 亦可）；不得与现行文档混放。
 - 交付前必须运行 `memory governance consistency --project <root>`；未通过不得写 pass、不得交付。
 - “代码改完、文档没跟上”视为任务未完成，不是后续优化；不得用“后续补文档”收尾。
@@ -131,5 +131,5 @@ node tests/plan-selfcheck.mjs
 - `exists:`：已有三件套，改用 `sync`，不得覆盖。
 - `根目录出现未归位项`：先 `classify` 归位，再 `check`。
 - `台账找不到资产`：停止，人工核对名称/位置，不静默新增重复行。
-- `P0 条款缺失`：从 `docs/PLAN.md` 0A.2 复制四条原文，不得改写。
+- `P0 条款缺失`：从 `docs/BLUEPRINT.md` 0A.2 复制四条原文，不得改写。
 - 任何失败都记 `FAIL`/`BLOCKED`，不写 `pass`。

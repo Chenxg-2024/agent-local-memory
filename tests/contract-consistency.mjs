@@ -28,7 +28,7 @@ const check = (name, ok, detail) => {
 
 const meta = readJson(join(pkgRoot, "project-meta.json"));
 const version = String(meta.version || "");
-const plan = read(join(repoRoot, "docs", "PLAN.md"));
+const plan = read(join(repoRoot, "docs", "BLUEPRINT.md"));
 const readme = read(join(repoRoot, "docs", "README.md"));
 const agents = read(join(repoRoot, "AGENTS.md"));
 const skill = read(join(pkgRoot, "skills", "project-governance", "SKILL.md"));

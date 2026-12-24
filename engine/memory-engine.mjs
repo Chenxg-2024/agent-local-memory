@@ -2,7 +2,7 @@
 // 数据目录：~/.agent-memory/{global.json, projects/<hash>.json, opts.json}
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from "node:fs";
 import { join, dirname, resolve, basename } from "node:path";
-import { homedir } from "node:os";
+import { homedir, totalmem } from "node:os";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { JournalStore } from "./shard.mjs";
@@ -82,7 +82,7 @@ export const DEFAULTS = {
   contextMaxItems: 5,
   // 1.4.4：铁律独立预算，不占历史召回额度（评审 P1-3）。
   rulesBudget: 600,
-  // P0 预算（tokens，可编辑；CLI/GUI 同一参数 key，默认 2400）。
+  // P0 预算（tokens，可编辑；CLI/GUI 同一参数 key，默认 2700）。
   p0BudgetTokens: P0_BUDGET_TOKENS,
   // 1.4.6（唯一记忆前提）：默认每轮注入；N>1 才是低频降级模式。
   // 记忆是模型唯一的历史上下文来源，不能 8 轮里只看 1 轮。
@@ -122,8 +122,9 @@ export const DEFAULTS = {
   backupGlobalDays: 30,
   guiPort: 8784,
   // 1.5.13 R2 Node 根因治理：后端内存预算（MB）、GUI openMemory 缓存上限与重启模式（默认 warn-only，仅告警不自动重启）。
-  nodeMemorySoftMB: 512,
-  nodeMemoryHardMB: 1024,
+  // 1.5.14 追加校准：默认软线 1024MB / 硬线 2048MB（匹配真实稳态 RSS 观察到 600–800MB 以上与硬触发 1025–1062MB）。
+  nodeMemorySoftMB: 1024,
+  nodeMemoryHardMB: 2048,
   nodeMemCacheMax: 4,
   nodeMemoryRestartMode: "warn-only",
 };
@@ -173,8 +174,69 @@ export const OPTION_KEYS = [
   "nodeMemoryRestartMode",
 ];
 
-/** 合并默认值 + 全局覆盖 + agent 覆盖（读快照与读快写 opts 缓存共用）。 */
-function normalizeOptions(raw, agent) {
+// 1.5.14 P2-1（003 FR-001/T201）：restart 准入契约。
+// “启动 RSS”取本模块加载时的进程 RSS（不随运行时间漂移）；物理内存取 os.totalmem()。
+// 判据：显式 soft/hard + 128≤soft<hard≤8192 + hard≤物理内存75% + soft≥启动RSS×1.25。
+export const RESTART_ADMISSION_POLICY = Object.freeze({
+  minSoftMB: 128,
+  maxHardMB: 8192,
+  hardPhysicalMemRatio: 0.75,
+  softStartupRssRatio: 1.25,
+});
+export const PROCESS_STARTUP_RSS_MB = Math.round((process.memoryUsage().rss / 1048576) * 10) / 10;
+export const PHYSICAL_MEMORY_TOTAL_MB = Math.round((totalmem() / 1048576) * 10) / 10;
+
+/** 纯函数：评估 restart 准入；不读不写 opts/文件，供配置加载、启动、运行时应用与 autoGate 共用。 */
+export function evaluateRestartAdmission(input = {}) {
+  const requested = input && input.requestedMode === "restart" ? "restart" : "warn-only";
+  const softMB = Number(input && input.softMB);
+  const hardMB = Number(input && input.hardMB);
+  const totalMemMB = Number(input && input.totalMemMB);
+  const startupRssMB = Number(input && input.startupRssMB);
+  const out = {
+    applicable: requested === "restart",
+    requestedMode: requested,
+    effectiveMode: "warn-only",
+    admitted: false,
+    degraded: false,
+    reasons: [],
+    explicitSoft: !!(input && input.explicitSoft === true),
+    explicitHard: !!(input && input.explicitHard === true),
+    softMB: Number.isFinite(softMB) ? softMB : null,
+    hardMB: Number.isFinite(hardMB) ? hardMB : null,
+    totalMemMB: Number.isFinite(totalMemMB) && totalMemMB > 0 ? Math.round(totalMemMB * 10) / 10 : null,
+    startupRssMB: Number.isFinite(startupRssMB) && startupRssMB > 0 ? Math.round(startupRssMB * 10) / 10 : null,
+    hardPhysicalLimitMB: null,
+    softMinForStartupRssMB: null,
+  };
+  if (requested !== "restart") return out;
+  if (!out.explicitSoft || !out.explicitHard) out.reasons.push("missing-explicit-threshold");
+  if (
+    !Number.isInteger(softMB) || !Number.isInteger(hardMB) ||
+    softMB < RESTART_ADMISSION_POLICY.minSoftMB || softMB > RESTART_ADMISSION_POLICY.maxHardMB ||
+    hardMB < RESTART_ADMISSION_POLICY.minSoftMB || hardMB > RESTART_ADMISSION_POLICY.maxHardMB ||
+    !(hardMB > softMB)
+  ) out.reasons.push("range-or-order");
+  if (out.totalMemMB !== null) {
+    out.hardPhysicalLimitMB = Math.floor(out.totalMemMB * RESTART_ADMISSION_POLICY.hardPhysicalMemRatio * 10) / 10;
+    if (Number.isFinite(hardMB) && hardMB > out.totalMemMB * RESTART_ADMISSION_POLICY.hardPhysicalMemRatio) out.reasons.push("hard-over-physical-75pct");
+  } else {
+    out.reasons.push("physical-memory-unknown");
+  }
+  if (out.startupRssMB !== null) {
+    out.softMinForStartupRssMB = Math.ceil(out.startupRssMB * RESTART_ADMISSION_POLICY.softStartupRssRatio * 10) / 10;
+    if (Number.isFinite(softMB) && softMB < out.startupRssMB * RESTART_ADMISSION_POLICY.softStartupRssRatio) out.reasons.push("soft-below-startup-rss-1.25x");
+  } else {
+    out.reasons.push("startup-rss-unknown");
+  }
+  out.admitted = out.reasons.length === 0;
+  out.degraded = !out.admitted;
+  out.effectiveMode = out.admitted ? "restart" : "warn-only";
+  return out;
+}
+
+/** 合并默认值 + 全局覆盖 + agent 覆盖（读快照与读快写 opts 缓存共用）；ctx 可传启动 RSS/物理内存/actor。 */
+function normalizeOptions(raw, agent, ctx) {
   const overrides =
     raw && typeof raw === "object" && raw.set && typeof raw.set === "object" ? raw.set : {};
   const agentKey = typeof agent === "string" ? agent.trim().toLowerCase() : "";
@@ -195,6 +257,21 @@ function normalizeOptions(raw, agent) {
   let nHard = num(merged.nodeMemoryHardMB, DEFAULTS.nodeMemoryHardMB, 128, 8192);
   if (nHard <= nSoft) nHard = Math.min(8192, nSoft + 1);
   if (nHard <= nSoft) { nSoft = 8191; nHard = 8192; }
+  // P2-1：restart 请求必须过准入；不通过只让“本次运行的有效模式”=warn-only（诊断随 params 返回，不改写 opts）。
+  const admissionCtx = ctx && typeof ctx === "object" ? ctx : {};
+  const requestedRestartMode = merged.nodeMemoryRestartMode === "restart" ? "restart" : "warn-only";
+  const hasOwn = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
+  const explicitSoft = hasOwn(overrides, "nodeMemorySoftMB") || hasOwn(agentOverrides, "nodeMemorySoftMB");
+  const explicitHard = hasOwn(overrides, "nodeMemoryHardMB") || hasOwn(agentOverrides, "nodeMemoryHardMB");
+  const restartAdmission = evaluateRestartAdmission({
+    requestedMode: requestedRestartMode,
+    softMB: nSoft,
+    hardMB: nHard,
+    explicitSoft,
+    explicitHard,
+    totalMemMB: Number(admissionCtx.totalMemMB) > 0 ? Number(admissionCtx.totalMemMB) : PHYSICAL_MEMORY_TOTAL_MB,
+    startupRssMB: Number(admissionCtx.startupRssMB) > 0 ? Number(admissionCtx.startupRssMB) : PROCESS_STARTUP_RSS_MB,
+  });
   return {
     isolate: merged.isolate !== false,
     hotWindow: num(merged.hotWindow, DEFAULTS.hotWindow, 500, 10000),
@@ -239,7 +316,10 @@ function normalizeOptions(raw, agent) {
     nodeMemorySoftMB: nSoft,
     nodeMemoryHardMB: nHard,
     nodeMemCacheMax: num(merged.nodeMemCacheMax, DEFAULTS.nodeMemCacheMax, 1, 8),
-    nodeMemoryRestartMode: merged.nodeMemoryRestartMode === "restart" ? "restart" : "warn-only",
+    nodeMemoryRestartMode: restartAdmission.effectiveMode,
+    nodeMemoryRestartRequested: requestedRestartMode,
+    nodeMemoryRestartEffective: restartAdmission.effectiveMode,
+    nodeMemoryRestartAdmission: restartAdmission,
   };
 }
 
@@ -1010,10 +1090,10 @@ export function openMemory(options = {}) {
     return n >= 0 && n <= 6 ? n : d;
   }
 
-  async function readOptions(agent) {
+  async function readOptions(agent, ctx) {
     const raw = await store.get("meta:opts");
     writeOptsCache(raw || {});
-    return normalizeOptions(raw, agent);
+    return normalizeOptions(raw, agent, ctx);
   }
 
   async function readWindow(store, windowKey, cap) {
@@ -2712,6 +2792,8 @@ export function openMemory(options = {}) {
 
   async function config(input = {}) {
     const agent = typeof input.agent === "string" ? input.agent.trim().toLowerCase() : "";
+    const admissionContext =
+      input && typeof input.admissionContext === "object" && input.admissionContext ? input.admissionContext : undefined;
     if (input.clear === true) {
       await store.transaction((tx) => {
         if (!agent) {
@@ -2728,7 +2810,7 @@ export function openMemory(options = {}) {
         tx.set("meta:opts", next);
       });
       writeOptsCache((await store.get("meta:opts")) || {}, true);
-      return { cleared: true, agent: agent || null, params: await readOptions(agent) };
+      return { cleared: true, agent: agent || null, params: await readOptions(agent, admissionContext) };
     }
     const apply = input.apply && typeof input.apply === "object" ? input.apply : null;
     if (!apply) {
@@ -2750,7 +2832,7 @@ export function openMemory(options = {}) {
         agent: agent || null,
         updatedAt,
         cacheUpdatedAt,
-        params: await readOptions(agent),
+        params: await readOptions(agent, admissionContext),
         keys: OPTION_KEYS,
       };
     }
@@ -2795,7 +2877,7 @@ export function openMemory(options = {}) {
       applied: outcome.applied,
       ignored: outcome.ignored,
       agent: agent || null,
-      params: await readOptions(agent),
+      params: await readOptions(agent, admissionContext),
     };
   }
 

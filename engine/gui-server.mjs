@@ -22,7 +22,7 @@ import { HOSTS } from "./mcp-hosts.mjs";
 import { compareIronRules, isIronRule } from "./iron-rule.mjs";
 import { isGlobalNonP0, GLOBAL_NON_P0_ERROR, p0LowValueReason, lowValueOf } from "./priority-policy.mjs";
 import { collectBody } from "./http-body.mjs";
-import { openMemory, DEFAULTS, OPTION_KEYS } from "./memory-engine.mjs";
+import { openMemory, DEFAULTS, OPTION_KEYS, evaluateRestartAdmission, PROCESS_STARTUP_RSS_MB, PHYSICAL_MEMORY_TOTAL_MB } from "./memory-engine.mjs";
 import { readBoundRoots, resolveProjectIdentity } from "./project-identity.mjs";
 import { estimateTokens, P0_BUDGET_TOKENS, P0_BUDGET_MIN, P0_BUDGET_MAX } from "./p0-budget.mjs";
 import { doctor } from "./health.mjs";
@@ -437,13 +437,15 @@ function ngArgvVal(name) {
   return i >= 0 && process.argv[i + 1] && !String(process.argv[i + 1]).startsWith("--") ? process.argv[i + 1] : "";
 }
 const ngDelay = (ms) => new Promise((r) => setTimeout(r, ms));
-const ngInitialCfg = await guiMem.config({}).catch(() => ({ params: {} }));
+const ngAdmissionCtx = { startupRssMB: PROCESS_STARTUP_RSS_MB, totalMemMB: PHYSICAL_MEMORY_TOTAL_MB, actor: "gui" };
+const ngInitialCfg = await guiMem.config({ admissionContext: ngAdmissionCtx }).catch(() => ({ params: {} }));
 const ngParams = (ngInitialCfg && ngInitialCfg.params) || {};
+const ngStoredOpts = ngInitialCfg && ngInitialCfg.stored && typeof ngInitialCfg.stored === "object" ? ngInitialCfg.stored : {};
 const ngNum = (v, def, min, max) => { const n = Number(v); return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : def; };
 const nodeGuard = {
   startedAt: Date.now(),
-  softMB: ngNum(ngArgvVal("node-soft-mb") || ngParams.nodeMemorySoftMB, 512, 16, 8192),
-  hardMB: ngNum(ngArgvVal("node-hard-mb") || ngParams.nodeMemoryHardMB, 1024, 16, 8192),
+  softMB: ngNum(ngArgvVal("node-soft-mb") || ngParams.nodeMemorySoftMB, 1024, 16, 8192),
+  hardMB: ngNum(ngArgvVal("node-hard-mb") || ngParams.nodeMemoryHardMB, 2048, 16, 8192),
   graceMs: Math.max(0, ngArgvVal("node-memory-grace-ms") !== "" ? Number(ngArgvVal("node-memory-grace-ms")) || 0 : 30000),
   loopWindowMs: Math.max(50, Number(ngArgvVal("event-loop-window-ms")) || 5000),
   // 下面 4 项默认按 v1.4 计划（排水 10s / 等待新后端就绪 20s / 重绑 15s；settled 后仍需换代），仅测试可用参数缩短。
@@ -452,7 +454,10 @@ const nodeGuard = {
   readyWaitMs: Math.max(50, Number(ngArgvVal("node-restart-ready-ms")) || 20000),
   rebindWaitMs: Math.max(500, Number(ngArgvVal("node-rebind-wait-ms")) || 15000),
   // 整改方案 A25：首次部署默认 warn-only（仅告警不自动重启）；真实数据副本沙箱证明稳态低于硬线且沙箱硬重启用例通过后才切 restart。
-  restartMode: (ngArgvVal("node-restart-mode") || ngParams.nodeMemoryRestartMode) === "restart" ? "restart" : "warn-only",
+  // P2-1：restartMode 不再直接采信配置，须经 ngStartupAdmission 准入（见下）。
+  restartMode: "warn-only",
+  restartRequestedMode: "warn-only",
+  restartAdmission: null,
   // 1.5.13 新装首启自动闸门：仅全新安装（installer 写 node-auto-gate-pending.json）且未显式配置 nodeMemoryRestartMode 时，先 warn-only，稳定观察窗通过后自动写 restart；失败有限重试。
   autoGateStartMs: testIsolationEnv() && ngArgvVal("node-auto-gate-start-ms") !== "" ? Math.max(0, Number(ngArgvVal("node-auto-gate-start-ms")) || 0) : 30000,
   autoGateMs: testIsolationEnv() && ngArgvVal("node-auto-gate-ms") !== "" ? Math.max(100, Number(ngArgvVal("node-auto-gate-ms")) || 30000) : 30000,
@@ -468,6 +473,7 @@ const nodeGuard = {
   restarting: false,
   draining: false,
   restartBlocked: false,
+  recoveryPending: false,
   abort: false,
   activeWrites: 0,
   activeOps: 0,
@@ -486,7 +492,49 @@ try {
   if (Number.isFinite(mcm)) MAX_MEM_INSTANCES = Math.min(8, Math.max(1, Math.round(mcm)));
 } catch {}
 if (benchSandbox) nodeGuard.restartMode = "warn-only";
-const ngStoredOpts = ngInitialCfg && ngInitialCfg.stored && typeof ngInitialCfg.stored === "object" ? ngInitialCfg.stored : {};
+// P2-1 restart 准入（启动）：请求模式来自 CLI --node-restart-mode 或配置；阈值显式性 = opts 显式 set 或 CLI --node-soft-mb/--node-hard-mb；
+// 判据与 memory-engine.evaluateRestartAdmission 同一函数（128≤soft<hard≤8192、hard≤物理内存75%、soft≥启动RSS×1.25）。
+const ngCliSoftMB = ngArgvVal("node-soft-mb");
+const ngCliHardMB = ngArgvVal("node-hard-mb");
+const ngStartupRequestedMode =
+  (ngArgvVal("node-restart-mode") || ngParams.nodeMemoryRestartRequested || ngParams.nodeMemoryRestartMode) === "restart" ? "restart" : "warn-only";
+const ngStartupAdmission = evaluateRestartAdmission({
+  requestedMode: ngStartupRequestedMode,
+  softMB: nodeGuard.softMB,
+  hardMB: nodeGuard.hardMB,
+  explicitSoft: Object.prototype.hasOwnProperty.call(ngStoredOpts, "nodeMemorySoftMB") || ngCliSoftMB !== "",
+  explicitHard: Object.prototype.hasOwnProperty.call(ngStoredOpts, "nodeMemoryHardMB") || ngCliHardMB !== "",
+  totalMemMB: PHYSICAL_MEMORY_TOTAL_MB,
+  startupRssMB: PROCESS_STARTUP_RSS_MB,
+});
+// 测试隔离钩子（双重独立条件）：仅用于故意低阈值快速触发换代/风暴/在途迁移的既有测试夹具；生产环境无效。
+// 条件 1：AGENT_MEMORY_TEST=1（testIsolationEnv）；条件 2：数据目录位于测试沙箱（.test-sandbox）或系统临时根；
+// 条件 3：命令行显式 --node-restart-admission-fixture。真实用户 dataDir（~/.agent-memory）即使带标志且设 env 也不生效。
+function ngFixtureSandboxDataDir() {
+  try {
+    const d = resolveDataDir(dataDir).replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
+    const tmp = tmpdir().replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
+    return d.includes("/.test-sandbox/") || d === tmp || d.startsWith(tmp + "/");
+  } catch { return false; }
+}
+const ngAdmissionFixtureBypass = testIsolationEnv() && argv.includes("--node-restart-admission-fixture") && ngFixtureSandboxDataDir();
+if (ngAdmissionFixtureBypass && ngStartupAdmission.requestedMode === "restart") {
+  ngStartupAdmission.admitted = true;
+  ngStartupAdmission.degraded = false;
+  ngStartupAdmission.effectiveMode = "restart";
+  ngStartupAdmission.reasons = [];
+  ngStartupAdmission.testFixtureBypass = true;
+}
+nodeGuard.restartRequestedMode = ngStartupAdmission.requestedMode;
+nodeGuard.restartAdmission = ngStartupAdmission;
+nodeGuard.restartMode = benchSandbox ? "warn-only" : ngStartupAdmission.effectiveMode;
+const ngAdmissionDetail = (adm, actor, source) =>
+  "actor=" + actor + (source ? " source=" + source : "") +
+  " requestedMode=" + adm.requestedMode + " softMB=" + String(adm.softMB) + " hardMB=" + String(adm.hardMB) +
+  " explicitSoft=" + adm.explicitSoft + " explicitHard=" + adm.explicitHard +
+  " startupRssMB=" + String(adm.startupRssMB) + " totalMemMB=" + String(adm.totalMemMB) +
+  " hardPhysicalLimitMB=" + String(adm.hardPhysicalLimitMB) + " softMinForStartupRssMB=" + String(adm.softMinForStartupRssMB) +
+  " reasons=" + (adm.reasons.length ? adm.reasons.join(",") : "none") + " effectiveMode=" + adm.effectiveMode;
 const ngDataDirResolved = resolveDataDir(dataDir);
 const ngAutoGateMarker = join(ngDataDirResolved, "node-auto-gate.json");
 const ngAutoGatePending = existsSync(join(ngDataDirResolved, "node-auto-gate-pending.json"));
@@ -548,6 +596,13 @@ let migrateChild = null;
 let migrateState = { pid: 0, startedAt: 0, running: false, lastExitCode: null, lastError: "", lastExitAt: 0, lastSummary: null, killedByDrain: false };
 function ngAudit(type, action, detail, extra = {}) {
   try { auditLog(resolveDataDir(dataDir), { type, action, agent: "gui", ok: true, detail: String(detail || "").slice(0, 500), ...extra }); } catch {}
+}
+// P2-1：启动准入降级只写审计/告警，不改写 opts.json；warn-only 请求不触发。
+if (!benchSandbox && ngStartupAdmission.applicable && ngStartupAdmission.degraded) {
+  ngAudit("node.restart.degraded", "degraded", ngAdmissionDetail(ngStartupAdmission, "gui", "startup"));
+}
+if (ngAdmissionFixtureBypass && ngStartupAdmission.testFixtureBypass === true) {
+  ngAudit("node.restart.admission-fixture", "bypass", "actor=gui source=startup reasons=test-isolation-fixture requestedMode=restart softMB=" + String(nodeGuard.softMB) + " hardMB=" + String(nodeGuard.hardMB) + " effectiveMode=" + nodeGuard.restartMode);
 }
 function summarizeMcpItems(items) {
   return (items || []).map((x) => ({
@@ -693,12 +748,37 @@ function ngAutoGateTick(rssMB) {
   if (!reasons.length) {
     void (async () => {
       try {
-        // P0/GLM F8：先持久化配置，再写 passed 标记；若在两步之间崩溃，下次启动因无 passed 标记而重跑闸门，不会出现“标记通过但配置未落”。
-        await guiMem.config({ apply: { nodeMemoryRestartMode: "restart" } });
+        // P2-1：autoGate 切入 restart 前同受准入检查（以当前生效阈值显式持久化并校验物理内存/启动 RSS）；
+        // 不通过则不写配置、不标记 passed，保持 warn-only 并审计 degraded。
+        const gateAdmission = evaluateRestartAdmission({
+          requestedMode: "restart",
+          softMB: nodeGuard.softMB,
+          hardMB: nodeGuard.hardMB,
+          explicitSoft: true,
+          explicitHard: true,
+          totalMemMB: PHYSICAL_MEMORY_TOTAL_MB,
+          startupRssMB: PROCESS_STARTUP_RSS_MB,
+        });
+        if (!gateAdmission.admitted) {
+          nodeGuard.restartMode = "warn-only";
+          nodeGuard.restartRequestedMode = "restart";
+          nodeGuard.restartAdmission = gateAdmission;
+          g.state = "failed";
+          g.reason = "restart-admission:" + gateAdmission.reasons.join(",");
+          g.evaluatedAt = Date.now();
+          ngWriteAutoGateMarker("failed", g.reason);
+          ngAudit("node.restart.degraded", "degraded", ngAdmissionDetail(gateAdmission, "gui", "auto-gate"));
+          ngAudit("node.restart.gate-failed", "failed", detail + " reason=" + g.reason + " mode=warn-only");
+          return;
+        }
+        // P0/GLM F8：先持久化配置（显式 mode+阈值），再写 passed 标记；若在两步之间崩溃，下次启动因无 passed 标记而重跑闸门。
+        await guiMem.config({ apply: { nodeMemoryRestartMode: "restart", nodeMemorySoftMB: nodeGuard.softMB, nodeMemoryHardMB: nodeGuard.hardMB } });
         nodeGuard.restartMode = "restart";
+        nodeGuard.restartRequestedMode = "restart";
+        nodeGuard.restartAdmission = gateAdmission;
         g.state = "passed";
         ngWriteAutoGateMarker("passed", g.reason);
-        ngAudit("node.restart.gate-passed", "passed", detail + " mode=restart");
+        ngAudit("node.restart.gate-passed", "passed", detail + " mode=restart softMB=" + nodeGuard.softMB + " hardMB=" + nodeGuard.hardMB);
       } catch (e) {
         g.state = "failed";
         g.reason = "persist-failed:" + String((e && e.message) || e).slice(0, 120);
@@ -721,7 +801,10 @@ function nodeGuardView() {
     graceMs: nodeGuard.graceMs,
     rssMB: round(m.rss), heapUsedMB: round(m.heapUsed), externalMB: round(m.external), arrayBuffersMB: round(m.arrayBuffers),
     softMB: nodeGuard.softMB, hardMB: nodeGuard.hardMB, memoryState: nodeGuard.memoryState, restarts: nodeGuard.restarts,
+    restartBlocked: nodeGuard.restartBlocked === true, draining: nodeGuard.draining === true, restarting: nodeGuard.restarting === true, recoveryPending: nodeGuard.recoveryPending === true,
     restartMode: nodeGuard.restartMode,
+    restartRequestedMode: nodeGuard.restartRequestedMode,
+    restartAdmission: nodeGuard.restartAdmission,
     autoGate: { enabled: nodeGuard.autoGate.enabled, state: nodeGuard.autoGate.state, reason: nodeGuard.autoGate.reason, rssPeakMB: nodeGuard.autoGate.rssPeakMB, softMB: nodeGuard.autoGate.softMB, loopPeakP95Ms: nodeGuard.autoGate.loopPeakP95Ms, loopWindows: nodeGuard.autoGate.loopWindows, samples: nodeGuard.autoGate.samples, attempts: nodeGuard.autoGate.attempts, maxAttempts: nodeGuard.autoGateMaxAttempts, evaluatedAt: nodeGuard.autoGate.evaluatedAt, marker: nodeGuard.autoGate.marker },
     migrateWorker: { running: !!migrateState.running, pid: migrateState.pid, startedAt: migrateState.startedAt, lastExitCode: migrateState.lastExitCode, lastError: migrateState.lastError, lastExitAt: migrateState.lastExitAt, lastSummary: migrateState.lastSummary, killedByDrain: migrateState.killedByDrain === true },
     eventLoopLagMs: { p50Ms: nodeGuard.eventLoop.p50Ms, p95Ms: nodeGuard.eventLoop.p95Ms, p99Ms: nodeGuard.eventLoop.p99Ms, maxMs: nodeGuard.eventLoop.maxMs, peakP95Ms: nodeGuard.eventLoop.peakP95Ms, maxObservedMs: nodeGuard.eventLoop.maxObservedMs, windows: nodeGuard.eventLoop.windows.slice() },
@@ -742,6 +825,18 @@ function ngRecordRestart(now) {
   try { mkdirSync(dirname(ngRestartHistoryFile()), { recursive: true }); writeFileSync(ngRestartHistoryFile(), JSON.stringify(arr), "utf8"); } catch {}
   return arr.length;
 }
+function ngClearRestartHistory() {
+  try { mkdirSync(dirname(ngRestartHistoryFile()), { recursive: true }); writeFileSync(ngRestartHistoryFile(), "[]", "utf8"); } catch {}
+}
+// 显式恢复时把新预算显式传给换代子进程，避免父进程启动参数中的旧 --node-soft-mb/--node-hard-mb 覆盖刚持久化的新阈值。
+function ngSpawnArgsWithBudget(softMB, hardMB) {
+  const args = process.argv.slice(1);
+  for (const flag of ["--node-soft-mb", "--node-hard-mb"]) {
+    const i = args.indexOf(flag);
+    if (i >= 0) args.splice(i, 2);
+  }
+  return args.concat(["--node-soft-mb", String(softMB), "--node-hard-mb", String(hardMB)]);
+}
 function ngProbeHealthPid(targetPort, wantPid) {
   return new Promise((resolve) => {
     const req = httpGet({ host: "127.0.0.1", port: targetPort, path: "/health", timeout: 1000 }, (res) => {
@@ -755,18 +850,26 @@ function ngProbeHealthPid(targetPort, wantPid) {
     req.on("error", () => resolve(false));
   });
 }
-async function triggerSafeRestart(reason) {
+async function triggerSafeRestart(reason, restartOpts = {}) {
   if (benchSandbox) return;
-  if (nodeGuard.restarting || nodeGuard.restartBlocked) return;
+  const force = restartOpts && restartOpts.force === true;
+  const forceActor = restartOpts && restartOpts.actor ? String(restartOpts.actor) : "gui";
+  if (nodeGuard.restarting) return;
+  if (nodeGuard.restartBlocked && !force) return;
   const now = Date.now();
-  if (now - nodeGuard.lastCanceledAt < NG_COOLDOWN_MS) return;
-  const count = ngRecordRestart(now);
-  if (count > NG_STORM_MAX) {
-    nodeGuard.restartBlocked = true;
-    nodeGuard.memoryState = "restart-blocked";
-    nodeGuard.draining = true;
-    ngAudit("node.restart.blocked", "blocked", "10分钟内>=3次硬触发，进入只读降级；可调整 nodeMemorySoftMB/nodeMemoryHardMB");
-    return;
+  if (!force && now - nodeGuard.lastCanceledAt < NG_COOLDOWN_MS) return;
+  if (force) {
+    // 显式恢复（POST /api/node-guard/recover，经认证）：保持 restartBlocked 直到新后端 /health 就绪，
+    // 期间不提前清空风暴历史（只在成功后提交）；新阈值由 spawnArgs 传给换代子进程（重启后不回落到旧 CLI 参数）。
+  } else {
+    const count = ngRecordRestart(now);
+    if (count > NG_STORM_MAX) {
+      nodeGuard.restartBlocked = true;
+      nodeGuard.memoryState = "restart-blocked";
+      nodeGuard.draining = true;
+      ngAudit("node.restart.blocked", "blocked", "10分钟内>=3次硬触发，进入只读降级；可调高 nodeMemorySoftMB/nodeMemoryHardMB 后通过 GUI“解除只读并重启”或 POST /api/node-guard/recover 恢复");
+      return;
+    }
   }
   nodeGuard.restarting = true;
   nodeGuard.draining = true;
@@ -807,12 +910,20 @@ async function triggerSafeRestart(reason) {
   if (nodeGuard.activeWrites > 0 || nodeGuard.activeOps > 0) {
     nodeGuard.abort = false;
     nodeGuard.restarting = false;
-    nodeGuard.draining = false;
-    nodeGuard.memoryState = process.memoryUsage().rss / 1048576 >= nodeGuard.softMB * 0.9 ? "soft" : "normal";
     nodeGuard.lastCanceledAt = Date.now();
+    if (force) {
+      nodeGuard.draining = true;
+      nodeGuard.restartBlocked = true;
+      nodeGuard.memoryState = "restart-blocked";
+      nodeGuard.recoveryPending = false;
+    } else {
+      nodeGuard.draining = false;
+      nodeGuard.memoryState = process.memoryUsage().rss / 1048576 >= nodeGuard.softMB * 0.9 ? "soft" : "normal";
+    }
     updateGuiBackendPid(process.pid);
     ngAudit("node.restart.canceled", "canceled", "reason=in-flight-not-settled writes=" + nodeGuard.activeWrites + " ops=" + nodeGuard.activeOps + " oldPid=" + oldPid);
     ngAudit("node.restart.pid-restored", "canceled", "gui.pid.backendPid 恢复为旧进程 " + process.pid);
+    if (force) ngAudit("node.restart.recovery-failed", "failed", "reason=in-flight-not-settled oldPid=" + oldPid + " history=kept blocked=true actor=" + forceActor);
     return;
   }
   // P2-4 方案甲：在途迁移子进程不终止、不设 10s 上限，等其自然完成后才换代（迁移无外部客户端等待；避免中断到一半的写入）。
@@ -833,7 +944,7 @@ async function triggerSafeRestart(reason) {
   let child = null;
   if (!nodeGuard.testSpawnFail) {
     try {
-      child = spawn(process.execPath, process.argv.slice(1), { detached: true, stdio: "ignore", windowsHide: true });
+      child = spawn(process.execPath, (restartOpts && Array.isArray(restartOpts.spawnArgs) ? restartOpts.spawnArgs : process.argv.slice(1)), { detached: true, stdio: "ignore", windowsHide: true });
     } catch {}
   }
   let ready = false;
@@ -848,6 +959,12 @@ async function triggerSafeRestart(reason) {
     nodeGuard.restarting = false;
     nodeGuard.draining = false;
     nodeGuard.memoryState = "normal";
+    if (force) {
+      nodeGuard.restartBlocked = false;
+      nodeGuard.recoveryPending = false;
+      ngClearRestartHistory();
+      ngAudit("node.restart.recovery-committed", "committed", "oldPid=" + oldPid + " newPid=" + child.pid + " softMB=" + nodeGuard.softMB + " hardMB=" + nodeGuard.hardMB + " history=cleared actor=" + forceActor);
+    }
     ngAudit("node.restart.recovered", "recovered", "oldPid=" + oldPid + " newPid=" + child.pid + " rssMB=" + rss0 + " elapsedMs=" + (Date.now() - t0));
     try { child.unref(); } catch {}
     setTimeout(() => process.exit(0), 50);
@@ -860,6 +977,12 @@ async function triggerSafeRestart(reason) {
     nodeGuard.restarting = false;
     nodeGuard.draining = false;
     nodeGuard.memoryState = "normal";
+    if (force) {
+      nodeGuard.restartBlocked = false;
+      nodeGuard.recoveryPending = false;
+      ngClearRestartHistory();
+      ngAudit("node.restart.recovery-committed", "committed", "oldPid=" + oldPid + " newPid=" + child.pid + " softMB=" + nodeGuard.softMB + " hardMB=" + nodeGuard.hardMB + " history=cleared actor=" + forceActor);
+    }
     ngAudit("node.restart.recovered", "recovered", "oldPid=" + oldPid + " newPid=" + child.pid + " rssMB=" + rss0 + " elapsedMs=" + (Date.now() - t0));
     try { child.unref(); } catch {}
     setTimeout(() => process.exit(0), 50);
@@ -881,16 +1004,28 @@ async function triggerSafeRestart(reason) {
   if (rebound) {
     updateGuiBackendPid(process.pid);
     nodeGuard.restarting = false;
-    nodeGuard.draining = false;
-    nodeGuard.memoryState = process.memoryUsage().rss / 1048576 >= nodeGuard.softMB * 0.9 ? "soft" : "normal";
     nodeGuard.lastCanceledAt = Date.now();
-    ngAudit("node.restart.canceled", "canceled", "reason=" + (nodeGuard.testSpawnFail ? "spawn-failed" : "new-backend-not-ready") + " oldPid=" + oldPid + " childPid=" + (child && child.pid ? child.pid : 0) + " elapsedMs=" + (Date.now() - t0));
+    if (force) {
+      nodeGuard.draining = true;
+      nodeGuard.restartBlocked = true;
+      nodeGuard.memoryState = "restart-blocked";
+      nodeGuard.recoveryPending = false;
+    } else {
+      nodeGuard.draining = false;
+      nodeGuard.memoryState = process.memoryUsage().rss / 1048576 >= nodeGuard.softMB * 0.9 ? "soft" : "normal";
+    }
+    const cancelReason = nodeGuard.testSpawnFail ? "spawn-failed" : "new-backend-not-ready";
+    ngAudit("node.restart.canceled", "canceled", "reason=" + cancelReason + " oldPid=" + oldPid + " childPid=" + (child && child.pid ? child.pid : 0) + " elapsedMs=" + (Date.now() - t0));
     ngAudit("node.restart.pid-restored", "canceled", "gui.pid.backendPid 恢复为旧进程 " + process.pid);
+    if (force) ngAudit("node.restart.recovery-failed", "failed", "reason=" + cancelReason + " oldPid=" + oldPid + " history=kept blocked=true actor=" + forceActor);
   } else {
     nodeGuard.restarting = false;
+    nodeGuard.draining = true;
     nodeGuard.restartBlocked = true;
     nodeGuard.memoryState = "restart-blocked";
+    nodeGuard.recoveryPending = false;
     ngAudit("node.restart.rebind-failed", "failed", "原端口重绑失败，不保留双后端；oldPid=" + oldPid);
+    if (force) ngAudit("node.restart.recovery-failed", "failed", "reason=rebind-failed oldPid=" + oldPid + " history=kept blocked=true actor=" + forceActor);
   }
 }
 function watchdogTick() {
@@ -1282,8 +1417,8 @@ const PARAM_META = {
   halfLifeDays: { label: "片段半衰期(天)", type: "number", min: 1, max: 365, desc: "片段窗口时间衰减半衰期" },
   contextBudget: { label: "每轮注入字符预算", type: "number", min: 1000, max: 20000, desc: "每轮注入的字符预算上限" },
   contextMaxItems: { label: "每轮注入条数", type: "number", min: 1, max: 24, desc: "每轮最多注入几条记忆" },
-  rulesBudget: { label: "P0 铁律独立字符预算", type: "number", min: 200, max: 4000, desc: "P0 铁律单独使用的字符预算（与“P0 预算 2400 tokens”是两回事），不占历史召回额度" },
-  p0BudgetTokens: { label: "P0 预算", type: "number", min: P0_BUDGET_MIN, max: P0_BUDGET_MAX, desc: "每轮注入的 P0 铁律/条款总预算（tokens，可编辑；默认 2400，范围 200–20000）；当前用量/条数见 p0Tokens/p0Budget/p0Over，不占历史召回额度；P0 铁律独立字符预算另见 rulesBudget" },
+  rulesBudget: { label: "P0 铁律独立字符预算", type: "number", min: 200, max: 4000, desc: "P0 铁律单独使用的字符预算（与“P0 预算 2700 tokens”是两回事），不占历史召回额度" },
+  p0BudgetTokens: { label: "P0 预算", type: "number", min: P0_BUDGET_MIN, max: P0_BUDGET_MAX, desc: "每轮注入的 P0 铁律/条款总预算（tokens，可编辑；默认 2700，范围 200–20000）；当前用量/条数见 p0Tokens/p0Budget/p0Over，不占历史召回额度；P0 铁律独立字符预算另见 rulesBudget" },
   hookInjectEvery: { label: "Hook 注入间隔", type: "number", min: 1, max: 30, desc: "默认 1=每轮注入（唯一记忆前提）；>1 为低频降级模式" },
   autoCapture: { label: "自动捕获提问", type: "select", options: ["off", "prompt", "all"], desc: "off=不记录提问；prompt=记录长提问（默认；项目域 P4、有效期 autoCaptureTtlDays 默认7天/可配1–30、每日上限30）；all=短提问也记录" },
   autoCaptureDailyMax: { label: "每日自动捕获上限", type: "number", min: 1, max: 500, desc: "每个项目每天最多自动捕获条数（默认 30；超限停止捕获）" },
@@ -1310,10 +1445,10 @@ const PARAM_META = {
   backupPartialDays: { label: "部分备份保留天数", type: "number", min: 1, max: 365, desc: "删除前快照（tar.gz）保留天数" },
   backupGlobalDays: { label: "全局备份保留天数", type: "number", min: 1, max: 365, desc: "每日全局备份保留天数" },
   guiPort: { label: "GUI 端口", type: "number", min: 1024, max: 65535, desc: "Web 管理端口（配合插件管理页切换）" },
-  nodeMemorySoftMB: { label: "Node 后端内存软线(MB)", type: "number", min: 128, max: 8192, desc: "Node 后端 RSS 软线（默认 512MB）；达到软线按重启模式处理" },
-  nodeMemoryHardMB: { label: "Node 后端内存硬线(MB)", type: "number", min: 128, max: 8192, desc: "Node 后端 RSS 硬线（默认 1024MB）；达到硬线进入告警/排水保护" },
+  nodeMemorySoftMB: { label: "Node 后端内存软线(MB)", type: "number", min: 128, max: 8192, desc: "Node 后端 RSS 软线（默认 1024MB）；达到软线记录告警并参与新装观察窗判定" },
+  nodeMemoryHardMB: { label: "Node 后端内存硬线(MB)", type: "number", min: 128, max: 8192, desc: "Node 后端 RSS 硬线（默认 2048MB）；达到硬线按重启模式处理（restart 安全重启 / warn-only 仅告警）" },
   nodeMemCacheMax: { label: "openMemory 缓存实例上限", type: "number", min: 1, max: 16, desc: "GUI 同时缓存的项目 openMemory 实例上限（默认 4）" },
-  nodeMemoryRestartMode: { label: "Node 后端内存重启模式", type: "select", options: ["warn-only", "restart"], desc: "warn-only=仅告警不自动重启（默认）；restart=达到软线按闸门重启" },
+  nodeMemoryRestartMode: { label: "Node 后端内存重启模式", type: "select", options: ["warn-only", "restart"], desc: "warn-only=仅告警不自动重启（默认）；restart=达到硬线执行同端口安全重启；10 分钟内 >=3 次硬触发后进入只读降级，可用“解除只读并重启”恢复" },
 };
 // 参数归纳分类（用户口径：只用“P0 铁律 / P0 预算 / 蒸馏 / 自动记录 / 运行”等既有叫法，不再另造名词）
 const PARAM_GROUPS = [
@@ -1330,7 +1465,7 @@ const PARAM_GROUP_OF = {
 };
 for (const k of Object.keys(PARAM_META)) PARAM_META[k].group = PARAM_GROUP_OF[k] || "ops";
 // 用户口径标注：P0 预算可编辑参数（key=p0BudgetTokens；CLI/GUI 同一参数），供 GUI 明确展示与编辑；与 rulesBudget（P0 铁律独立字符预算）区分。
-const P0_BUDGET_INFO = { label: "P0 预算", key: "p0BudgetTokens", tokens: P0_BUDGET_TOKENS, editable: true, desc: "每轮注入的 P0 铁律/条款总预算（tokens，可编辑；默认 2400，范围 200–20000）；当前用量/条数见 p0Tokens/p0Budget/p0Over，不占历史召回额度；P0 铁律独立字符预算另见 rulesBudget" };
+const P0_BUDGET_INFO = { label: "P0 预算", key: "p0BudgetTokens", tokens: P0_BUDGET_TOKENS, editable: true, desc: "每轮注入的 P0 铁律/条款总预算（tokens，可编辑；默认 2700，范围 200–20000）；当前用量/条数见 p0Tokens/p0Budget/p0Over，不占历史召回额度；P0 铁律独立字符预算另见 rulesBudget" };
 
 function selfcheckFile() {
   return join(resolveDataDir(dataDir), "logs", "selfcheck-last.json");
@@ -1567,6 +1702,100 @@ async function guiApi(req, res, url, origin) {
     reply(res, 200, { ok: true, operationId: op.operationId, id: op.id, action: op.action, state: op.state, status: op.status, acceptedOk: op.ok, error: op.error, result: op.result, updatedAt: op.updatedAt }, origin);
     return true;
   }
+  if (p === "/api/node-guard/recover" && method === "POST") {
+    // 1.5.14：restart-blocked 只读降级的受控恢复路径（普通写仍 503）。先持久化新阈值，再强制同端口安全换代；
+    // 清空风暴历史/解除 blocked 只在新后端 /health 就绪后提交；失败/取消保持 blocked 并保留历史；单飞防并发恢复。
+    // 恢复请求本身仍走统一 Host/Origin/tokenOk 鉴权（handleRequest 中只对其放行 503 门禁）。
+    if (benchSandbox) { reply(res, 409, { ok: false, code: "bench-sandbox-readonly", error: "基准只读模式不执行恢复重启" }, origin); return true; }
+    const recoverActor = hasUiSession(req) ? "gui" : "api";
+    const rawRecoverBody = await readBody(req);
+    let recoverBody = null;
+    try { recoverBody = JSON.parse(rawRecoverBody || "{}"); } catch { recoverBody = null; }
+    const recHasKey = (k) => recoverBody && typeof recoverBody === "object" && Object.prototype.hasOwnProperty.call(recoverBody, k);
+    const recMbVal = (v) => { const n = Number(v); return Number.isFinite(n) && Math.round(n) === n ? n : NaN; };
+    const recPrevSoft = Number(nodeGuard.softMB);
+    const recPrevHard = Number(nodeGuard.hardMB);
+    const recRssNowMB = Math.round(process.memoryUsage().rss / 1048576);
+    // P2-5 dry-run：只走鉴权/阈值校验/审计；不设单飞锁、不写配置、不改 nodeGuard、不清 blocked/历史、不换代。
+    // 返回 200 node-guard-recover-dry-run（不占用真实路径的 202/409 语义，也不证明恢复事务）。
+    if (recoverBody && recoverBody.dryRun === true) {
+      const drySoft = recHasKey("nodeMemorySoftMB") ? recMbVal(recoverBody.nodeMemorySoftMB) : recPrevSoft;
+      const dryHard = recHasKey("nodeMemoryHardMB") ? recMbVal(recoverBody.nodeMemoryHardMB) : recPrevHard;
+      if (!Number.isFinite(drySoft) || !Number.isFinite(dryHard) || drySoft < 128 || drySoft > 8192 || dryHard < 128 || dryHard > 8192 || dryHard <= drySoft) {
+        ngAudit("node.restart.recovery-rejected", "rejected", "code=invalid-budget actor=" + recoverActor + " dryRun=true reason=range-or-order softMB=" + String(recHasKey("nodeMemorySoftMB") ? recoverBody.nodeMemorySoftMB : recPrevSoft) + " hardMB=" + String(recHasKey("nodeMemoryHardMB") ? recoverBody.nodeMemoryHardMB : recPrevHard) + " rssMB=" + recRssNowMB);
+        reply(res, 400, { ok: false, code: "invalid-budget", dryRun: true, error: "nodeMemorySoftMB/nodeMemoryHardMB 须为 128–8192 的整数且 hard > soft" }, origin);
+        return true;
+      }
+      if (dryHard <= recRssNowMB) {
+        ngAudit("node.restart.recovery-rejected", "rejected", "code=invalid-budget actor=" + recoverActor + " dryRun=true reason=hard-not-above-rss hardMB=" + dryHard + " rssMB=" + recRssNowMB);
+        reply(res, 400, { ok: false, code: "invalid-budget", dryRun: true, error: "nodeMemoryHardMB(" + dryHard + ") 必须高于当前 RSS(" + recRssNowMB + "MB)，请提高硬线后再恢复", rssMB: recRssNowMB }, origin);
+        return true;
+      }
+      const dryWouldRecover = (nodeGuard.restartBlocked === true || nodeGuard.memoryState === "restart-blocked") && !nodeGuard.restarting && !nodeGuard.recoveryPending;
+      ngAudit("node.restart.recovery-dry-run", "dry-run", "actor=" + recoverActor + " dryRun=true softMB=" + drySoft + " hardMB=" + dryHard + " rssMB=" + recRssNowMB + " wouldRecover=" + dryWouldRecover + " blocked=" + (nodeGuard.restartBlocked === true) + " memoryState=" + nodeGuard.memoryState + " restarting=" + (nodeGuard.restarting === true) + " recoveryPending=" + (nodeGuard.recoveryPending === true) + " stateUnchanged=true");
+      reply(res, 200, { ok: true, code: "node-guard-recover-dry-run", dryRun: true, wouldRecover: dryWouldRecover, blocked: nodeGuard.restartBlocked === true, memoryState: nodeGuard.memoryState, restarting: nodeGuard.restarting === true, recoveryPending: nodeGuard.recoveryPending === true, nodeMemorySoftMB: drySoft, nodeMemoryHardMB: dryHard, rssMB: recRssNowMB, note: "dry-run 仅校验鉴权/阈值/审计：不持久化配置、不解除 blocked、不清空风暴历史、不换代；不证明恢复事务" }, origin);
+      return true;
+    }
+    if (nodeGuard.restarting || nodeGuard.recoveryPending) {
+      ngAudit("node.restart.recovery-rejected", "rejected", "code=recovery-in-flight actor=" + recoverActor);
+      reply(res, 409, { ok: false, code: "recovery-in-flight", error: "恢复或安全重启进行中" }, origin);
+      return true;
+    }
+    if (!nodeGuard.restartBlocked && nodeGuard.memoryState !== "restart-blocked") {
+      reply(res, 409, { ok: false, code: "not-blocked", error: "当前不在 restart-blocked 只读降级状态，无需恢复" }, origin);
+      return true;
+    }
+    nodeGuard.recoveryPending = true; // 单飞锁：覆盖 body 解析/持久化/置换全过程，失败/拒绝路径立即释放
+    let b = {};
+    if (recoverBody === null) {
+      nodeGuard.recoveryPending = false;
+      reply(res, 400, { ok: false, code: "bad-json", error: "请求体不是合法 JSON" }, origin);
+      return true;
+    }
+    b = recoverBody;
+    const hasKey = recHasKey;
+    const mbVal = recMbVal;
+    const prevSoft = recPrevSoft;
+    const prevHard = recPrevHard;
+    const softMB = hasKey("nodeMemorySoftMB") ? mbVal(b.nodeMemorySoftMB) : prevSoft;
+    const hardMB = hasKey("nodeMemoryHardMB") ? mbVal(b.nodeMemoryHardMB) : prevHard;
+    const rssNowMB = recRssNowMB;
+    if (!Number.isFinite(softMB) || !Number.isFinite(hardMB) || softMB < 128 || softMB > 8192 || hardMB < 128 || hardMB > 8192 || hardMB <= softMB) {
+      nodeGuard.recoveryPending = false;
+      ngAudit("node.restart.recovery-rejected", "rejected", "code=invalid-budget actor=" + recoverActor + " reason=range-or-order softMB=" + String(hasKey("nodeMemorySoftMB") ? b.nodeMemorySoftMB : prevSoft) + " hardMB=" + String(hasKey("nodeMemoryHardMB") ? b.nodeMemoryHardMB : prevHard) + " rssMB=" + rssNowMB);
+      reply(res, 400, { ok: false, code: "invalid-budget", error: "nodeMemorySoftMB/nodeMemoryHardMB 须为 128–8192 的整数且 hard > soft" }, origin);
+      return true;
+    }
+    if (hardMB <= rssNowMB) {
+      nodeGuard.recoveryPending = false;
+      ngAudit("node.restart.recovery-rejected", "rejected", "code=invalid-budget actor=" + recoverActor + " reason=hard-not-above-rss hardMB=" + hardMB + " rssMB=" + rssNowMB);
+      reply(res, 400, { ok: false, code: "invalid-budget", error: "nodeMemoryHardMB(" + hardMB + ") 必须高于当前 RSS(" + rssNowMB + "MB)，请提高硬线后再恢复", rssMB: rssNowMB }, origin);
+      return true;
+    }
+    let saved = null;
+    try {
+      saved = await guiMem.config({ apply: { nodeMemorySoftMB: softMB, nodeMemoryHardMB: hardMB }, admissionContext: ngAdmissionCtx });
+    } catch (err) {
+      nodeGuard.recoveryPending = false;
+      ngAudit("node.restart.recovery-rejected", "rejected", "code=config-persist-failed actor=" + recoverActor + " rssMB=" + rssNowMB);
+      reply(res, 500, { ok: false, code: "config-persist-failed", error: "阈值持久化失败：" + String((err && err.message) || err).slice(0, 160) }, origin);
+      return true;
+    }
+    nodeGuard.softMB = softMB;
+    nodeGuard.hardMB = hardMB;
+    const childArgs = ngSpawnArgsWithBudget(softMB, hardMB);
+    ngAudit("node.restart.recovery-requested", "accepted", "softMB=" + softMB + " hardMB=" + hardMB + " prevSoftMB=" + prevSoft + " prevHardMB=" + prevHard + " rssMB=" + rssNowMB + " actor=" + recoverActor + " mode=force-restart");
+    reply(res, 202, { ok: true, code: "node-guard-recovering", nodeMemorySoftMB: softMB, nodeMemoryHardMB: hardMB, rssMB: rssNowMB, restarting: true, retryAfterMs: 1500, applied: saved && saved.applied ? saved.applied : [] }, origin);
+    setTimeout(() => {
+      if (nodeGuard.restarting) {
+        nodeGuard.recoveryPending = false;
+        ngAudit("node.restart.recovery-failed", "failed", "reason=restart-busy oldPid=" + process.pid + " history=kept blocked=true actor=" + recoverActor);
+        return;
+      }
+      void triggerSafeRestart("guard-recover", { force: true, spawnArgs: childArgs, actor: recoverActor });
+    }, 80);
+    return true;
+  }
   const mem = memFor(url.searchParams.get("project") || projectDir);
   if (p === "/api/health") {
     reply(res, 200, { ok: true, version: VERSION, pid: process.pid }, origin);
@@ -1584,7 +1813,7 @@ async function guiApi(req, res, url, origin) {
       auth: requireToken,
       agents: agentStatus(),
       nodeGuard: ng,
-      nodeGuardConfig: { nodeMemorySoftMB: nodeGuard.softMB, nodeMemoryHardMB: nodeGuard.hardMB, nodeMemCacheMax: MAX_MEM_INSTANCES, nodeMemoryRestartMode: nodeGuard.restartMode, graceMs: nodeGuard.graceMs, eventLoopWindowMs: nodeGuard.loopWindowMs },
+      nodeGuardConfig: { nodeMemorySoftMB: nodeGuard.softMB, nodeMemoryHardMB: nodeGuard.hardMB, nodeMemCacheMax: MAX_MEM_INSTANCES, nodeMemoryRestartMode: nodeGuard.restartMode, nodeMemoryRestartRequested: nodeGuard.restartRequestedMode, restartAdmission: nodeGuard.restartAdmission, graceMs: nodeGuard.graceMs, eventLoopWindowMs: nodeGuard.loopWindowMs },
       memCache: { size: memCache.size, max: MAX_MEM_INSTANCES },
       eventLoopLagMs: ng.eventLoopLagMs,
     }, origin);
@@ -1598,7 +1827,7 @@ async function guiApi(req, res, url, origin) {
     const ng = nodeGuardView();
     let config = { ok: true, params: {} };
     try { config = { ok: true, ...(await mem.config({})) }; } catch (e) { config = { ok: true, params: {}, error: String((e && e.message) || e).slice(0, 80) }; }
-    const runtime = { ok: true, version: VERSION, dataDir: resolveDataDir(dataDir), projectDir, runtime: ROOT, port, auth: requireToken, agents: agentStatus(), nodeGuard: ng, nodeGuardConfig: { nodeMemorySoftMB: nodeGuard.softMB, nodeMemoryHardMB: nodeGuard.hardMB, nodeMemCacheMax: MAX_MEM_INSTANCES, nodeMemoryRestartMode: nodeGuard.restartMode, graceMs: nodeGuard.graceMs, eventLoopWindowMs: nodeGuard.loopWindowMs }, memCache: { size: memCache.size, max: MAX_MEM_INSTANCES }, eventLoopLagMs: ng.eventLoopLagMs };
+    const runtime = { ok: true, version: VERSION, dataDir: resolveDataDir(dataDir), projectDir, runtime: ROOT, port, auth: requireToken, agents: agentStatus(), nodeGuard: ng, nodeGuardConfig: { nodeMemorySoftMB: nodeGuard.softMB, nodeMemoryHardMB: nodeGuard.hardMB, nodeMemCacheMax: MAX_MEM_INSTANCES, nodeMemoryRestartMode: nodeGuard.restartMode, nodeMemoryRestartRequested: nodeGuard.restartRequestedMode, restartAdmission: nodeGuard.restartAdmission, graceMs: nodeGuard.graceMs, eventLoopWindowMs: nodeGuard.loopWindowMs }, memCache: { size: memCache.size, max: MAX_MEM_INSTANCES }, eventLoopLagMs: ng.eventLoopLagMs };
     reply(res, 200, { ok: true, mcp: snap.mcp, runtime, config, summary: snap.summary, computedAt: snap.computedAt, nodeGuard: ng, eventLoopLagMs: ng.eventLoopLagMs }, origin);
     return true;
   }
@@ -2639,7 +2868,7 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       try {
         const pc = await guiMem.p0Check();
         const before = Number(pc.p0Tokens) || 0;
-        const budget = Number(pc.p0Budget) || 2400;
+        const budget = Number(pc.p0Budget) || P0_BUDGET_TOKENS;
         let running = before;
         let estimatedAdded = 0;
         let overCount = 0;
@@ -3705,7 +3934,44 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
     }
     if (method === "PATCH" || method === "POST") {
       const b = JSON.parse((await readBody(req)) || "{}");
-      reply(res, 200, { ok: true, ...(await mem.config({ apply: b.apply || b, clear: b.clear === true, agent: b.agent || "" })) }, origin);
+      const applyBody = b.apply || b;
+      const savedCfg = await mem.config({ apply: applyBody, clear: b.clear === true, agent: b.agent || "", admissionContext: ngAdmissionCtx });
+      // P2-1：运行时配置应用同受 restart 准入检查（只影响本次运行的有效模式/诊断，不改写 opts；warn-only 不变）。
+      const touchedKeys = applyBody && typeof applyBody === "object" ? Object.keys(applyBody) : [];
+      const touchesMode = touchedKeys.includes("nodeMemoryRestartMode");
+      const touchesBudget = touchedKeys.includes("nodeMemorySoftMB") || touchedKeys.includes("nodeMemoryHardMB");
+      if (b.clear === true || touchesMode || touchesBudget) {
+        const cfgActor = hasUiSession(req) ? "gui" : "api";
+        if (touchesMode || b.clear === true) {
+          const paramsNow = savedCfg.params || {};
+          const adm = paramsNow.nodeMemoryRestartAdmission || evaluateRestartAdmission({ requestedMode: "warn-only" });
+          nodeGuard.restartRequestedMode = adm.requestedMode;
+          nodeGuard.restartAdmission = adm;
+          nodeGuard.restartMode = adm.effectiveMode;
+          if (adm.applicable && adm.degraded) ngAudit("node.restart.degraded", "degraded", ngAdmissionDetail(adm, cfgActor, "runtime-config"));
+          else if (adm.applicable) ngAudit("node.restart.mode-applied", "applied", ngAdmissionDetail(adm, cfgActor, "runtime-config"));
+        } else if (nodeGuard.restartMode === "restart") {
+          const paramsNow = savedCfg.params || {};
+          const adm = evaluateRestartAdmission({
+            requestedMode: "restart",
+            softMB: paramsNow.nodeMemorySoftMB,
+            hardMB: paramsNow.nodeMemoryHardMB,
+            explicitSoft: !!(paramsNow.nodeMemoryRestartAdmission && paramsNow.nodeMemoryRestartAdmission.explicitSoft),
+            explicitHard: !!(paramsNow.nodeMemoryRestartAdmission && paramsNow.nodeMemoryRestartAdmission.explicitHard),
+            totalMemMB: PHYSICAL_MEMORY_TOTAL_MB,
+            startupRssMB: PROCESS_STARTUP_RSS_MB,
+          });
+          if (!adm.admitted) {
+            nodeGuard.restartMode = "warn-only";
+            nodeGuard.restartRequestedMode = "restart";
+            nodeGuard.restartAdmission = adm;
+            ngAudit("node.restart.degraded", "degraded", ngAdmissionDetail(adm, cfgActor, "runtime-config"));
+          } else {
+            nodeGuard.restartAdmission = adm;
+          }
+        }
+      }
+      reply(res, 200, { ok: true, ...savedCfg, nodeGuard: nodeGuardView() }, origin);
       return true;
     }
   }
@@ -4375,8 +4641,9 @@ async function handleRequest(req, res) {
   // 1.4.4 评审修复（P0-1）：写类 /api 请求必须带 Origin（浏览器自动带）。
   // 本机脚本不带 Origin 的裸 POST 在 token 之外再挡一层；--no-auth 仅调试用。
   const mutating = req.method !== "GET" && req.method !== "HEAD";
-  if (mutating && (nodeGuard.draining || nodeGuard.memoryState === "restart-blocked")) {
-    reply(res, 503, { ok: false, code: "backend-restarting", error: nodeGuard.restartBlocked ? "Node 后端内存重启风暴保护（restart-blocked），当前只读降级；可调整 nodeMemorySoftMB/nodeMemoryHardMB" : "Node 后端内存达到硬上限，正在安全重启", retryAfterMs: 1000 }, origin);
+  const guardRecoveryRequest = req.method === "POST" && url.split("?")[0] === "/api/node-guard/recover";
+  if (mutating && (nodeGuard.draining || nodeGuard.memoryState === "restart-blocked") && !guardRecoveryRequest) {
+    reply(res, 503, { ok: false, code: "backend-restarting", error: nodeGuard.restartBlocked ? "Node 后端内存重启风暴保护（restart-blocked），当前只读降级；请调高 nodeMemorySoftMB/nodeMemoryHardMB 后通过 GUI“解除只读并重启”或 POST /api/node-guard/recover 恢复" : "Node 后端内存达到硬上限，正在安全重启", retryAfterMs: 1000 }, origin);
     return;
   }
   if (benchSandbox && mutating) {

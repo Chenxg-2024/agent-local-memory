@@ -22,15 +22,15 @@ const writeBase = (version = "1.5.9") => {
   w("package.json", JSON.stringify({ name: "demo", version }, null, 2));
   w("tools/install-manifest.json", JSON.stringify({ version }, null, 2));
   w("docs/README.md", "# demo " + version + "\n\n支持 memory mcp 与 glm_wait(timeoutSec)。\n");
-  w("docs/PLAN.md", "# demo " + version + " 计划\n");
+  w("docs/BLUEPRINT.md", "# demo " + version + " 计划\n");
   w("docs/CHANGELOG.md", "## " + version + "（2026-12-14）\n\n- init\n");
   w("skills/agent-local-memory-journal/SKILL.md", "---\nname: demo\nversion: " + version + "\n---\n# demo\n");
   w("docs/consistency.json", JSON.stringify({
     schema: 1,
-    docs: ["README.md", "PLAN.md", "CHANGELOG.md"],
+    docs: ["README.md", "BLUEPRINT.md", "CHANGELOG.md"],
     commands: ["memory mcp"],
     mcpTools: ["glm_wait"],
-    docsCoverage: { "README.md": ["memory mcp", "glm_wait"], "PLAN.md": ["demo"] },
+    docsCoverage: { "README.md": ["memory mcp", "glm_wait"], "BLUEPRINT.md": ["demo"] },
     toolSignatures: { glm_wait: ["timeoutSec"] },
     packageDocsExceptions: [{ glob: "REVIEW-*.md", reason: "review later", addedIn: "1.5.9", reviewedBy: "review" }],
     historyCheck: ["OLD-*.md"],

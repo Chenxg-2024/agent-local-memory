@@ -10,12 +10,12 @@ const check = (name, ok, detail) => {
 
 const md = renderProgressTemplate("demo", {
   version: "1.5.1",
-  baselineFile: "docs/PLAN.md",
+  baselineFile: "docs/BLUEPRINT.md",
   baselineHash: "sha256:" + "a".repeat(64),
 });
 check("标题带项目与版本", md.includes("# demo 1.5.1 任务分解总表（V7 · 分类管理 + 子主题合并 + 15 列）"));
 check("基线含版本字段", md.includes("- 版本：1.5.1"));
-check("基线含依据文件名", md.includes("- 基线依据：docs/PLAN.md"));
+check("基线含依据文件名", md.includes("- 基线依据：docs/BLUEPRINT.md"));
 check("基线含哈希", /- 基线哈希：sha256:[0-9a-f]{64}/.test(md));
 check("含 15 列表头", md.includes(PROGRESS_HEADER));
 check("空模板不代填 pass", !/\|\s*pass\s*\|/.test(md));

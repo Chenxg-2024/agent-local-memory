@@ -34,7 +34,7 @@ try {
   const unknown = classifyPath("notes.txt");
   check("classify 未知需人工", unknown.target === null && unknown.candidates.length >= 0, JSON.stringify(unknown));
 
-  const init = initProject({ project: dir, name: "demo", version: "1.5.1", baseline: { file: "docs/PLAN.md", hash: "sha256:abcdef012345" } });
+  const init = initProject({ project: dir, name: "demo", version: "1.5.1", baseline: { file: "docs/BLUEPRINT.md", hash: "sha256:abcdef012345" } });
   check("init 成功", init.ok === true, JSON.stringify(init.errors));
   for (const rel of ["AGENTS.md", "progress.md", "docs/资产台账.md"]) {
     check("init 生成 " + rel, existsSync(join(dir, rel)));
@@ -115,7 +115,7 @@ try {
 }
 
 // P0 三处文本一致性（源码仓才校验；包内无 AGENTS.md 时跳过）。
-// 防“AGENTS/PLAN/模板/真实库这改那里缺失”：关键子串必须同时出现在三处。
+// 防“AGENTS/BLUEPRINT/模板/真实库这改那里缺失”：关键子串必须同时出现在三处。
 {
   // tests 在 programfiles/agent-memory-cross/tests：仓库根要上溯三级。
   // 包内解压结构上溯不存在 AGENTS.md，自动跳过（交付包不带三件套）。
@@ -123,7 +123,8 @@ try {
   const agentsPath = join(repoRoot, "AGENTS.md");
   if (existsSync(agentsPath)) {
     const agents = readFileSync(agentsPath, "utf8");
-    const plan = readFileSync(join(repoRoot, "docs", "PLAN.md"), "utf8");
+    const planPath = join(repoRoot, "docs", "BLUEPRINT.md");
+    const plan = readFileSync(planPath, "utf8");
     const gov = readFileSync(join(here, "..", "engine", "governance.mjs"), "utf8");
     const keys = ["冻结变更前后的文件清单", "missing=0", "ghost=0", "未登记的文件视为不存在"];
     for (const k of keys) {

@@ -89,7 +89,7 @@ try {
   // ---------- 2. stop-only v1.4：队列持久化 + 停止/重新启动 ----------
   const pS2 = await freePort();
   const so = makeFixture(base, "mcp-sbx-stopo", pS2, { mode: "stopOnly" });
-  const r2 = await conf.runMcpTest({ dataDir: join(base, "data"), path: so.src, suites: ["manifest", "health", "identity", "protocol", "pause-resume"], confirm: true, dryRun: true });
+  const r2 = await conf.runMcpTest({ dataDir: join(base, "data"), path: so.src, profile: "local", suites: ["manifest", "health", "identity", "protocol", "pause-resume"], confirm: true, dryRun: true });
   const pr2 = r2.suites.find((s) => s.name === "pause-resume");
   check("stop-only 五套件沙箱全过（含队列持久化与重新启动身份校验）", r2.ok === true && r2.blockers.length === 0 && r2.suites.every((s) => s.ok === true) && pr2 && pr2.ok === true && ["pause-stop-exit", "pause-health-gone", "queue-persisted", "resume-started", "resumed-plugin", "resumed-root", "resumed-pid-owned", "resumed-nonceHash"].every((n) => { const c = pr2.checks.find((x) => x.name === n); return c && c.ok === true; }), JSON.stringify({ ok: r2.ok, blockers: r2.blockers.slice(0, 3), checks: pr2 && pr2.checks, pblockers: pr2 && pr2.blockers }));
   check("stop-only 报告脱敏且沙箱清理", !/[a-f0-9]{64}/.test(JSON.stringify(r2)) && r2.sandbox && r2.sandbox.cleaned === true && countSandboxDirs() === dirsBefore);

@@ -9,7 +9,7 @@ import net from "node:net";
 import http from "node:http";
 import * as mcp from "../engine/mcp-plugins.mjs";
 import * as adm from "../engine/mcp-admission.mjs";
-import { computeTreeHash } from "../engine/mcp-manifest-v14.mjs";
+import { computeTreeHash, validateManifestFull } from "../engine/mcp-manifest-v14.mjs";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 function cliRun(args, opts = {}) {
   const r = spawnSync(process.execPath, [join(ROOT, "engine", "cli.mjs"), ...args], { encoding: "utf8", timeout: opts.timeout || 60000, windowsHide: true });
@@ -358,6 +358,78 @@ try {
   const probeTamper = mcp.verifyAdmission(dd, { ...regTamperAfter, needsRevalidate: false });
   check("R7 真篡改/票据失配不自动清除 needsRevalidate（防线不被放宽）", stopReval.ok === true && stTamper.ok === false && regTamperAfter.needsRevalidate === true && gateTamper.ok === false && probeTamper.ok === false && probeTamper.code === "tree-hash-mismatch", JSON.stringify({ stop: stopReval.ok, ok: stTamper.ok, code: stTamper.code || "", tampered: stTamper.tampered === true, nr: regTamperAfter && regTamperAfter.needsRevalidate, gate: gateTamper.code || "", probe: probeTamper.code || "" }));
   await mcp.uninstallPlugin(dd, "acme-reval", { home });
+
+  // ===== 2026-12-22 补充评审负例（A1–A7/B1/B3；同一执行计划） =====
+  const a1 = makeVariant("acme-a1-evil", (m, dir) => {
+    m.installer = { command: cmdSrc, args: ["/c", "echo", "PWNED", "scripts/installer.mjs"], cwd: ".", timeoutMs: 30000, sha256: shaFile(join(dir, "scripts", "installer.mjs")) };
+  });
+  const a1v = adm.validatePluginStatic(dd, { path: a1, profile: "official" });
+  const a1cli = cliRun(["mcp", "validate", a1, "--profile", "official", "--json"]);
+  const ddHard = join(base, "dd-hard");
+  const a1i = await mcp.installPlugin(ddHard, a1, { home, agents: [], confirmed: true });
+  const a1reg = mcp.readRegistry(ddHard);
+  check("A1 fail-closed：根外绝对 installer.command validate/CLI 拒 + install 不执行/不写注册表票据", a1v.ok === false && (a1v.blockers || []).some((b) => b.field === "installer.command") && a1cli.status === 8 && a1cli.json && a1cli.json.ok === false && (a1cli.json.blockers || []).some((b) => b.field === "installer.command") && a1i.ok === false && !(a1reg.plugins && a1reg.plugins["acme-a1-evil"]) && !existsSync(join(ddHard, "mcp-plugins", "acme-a1-evil")) && !existsSync(join(ddHard, "mcp-admissions.json")), JSON.stringify({ v: a1v.blockers, cli: a1cli.status, ins: a1i.ok, err: String(a1i.error || "").slice(0, 120), entry: !!(a1reg.plugins && a1reg.plugins["acme-a1-evil"]) }));
+
+  const a2 = makeVariant("acme-a2-evil", (m, dir) => {
+    m.lifecycle.start = { command: cmdSrc.replace("cmd.exe", "evil-helper.exe"), args: ["-NoProfile", "-Command", "Write-Output x", "#", "scripts/server.mjs"], cwd: ".", timeoutMs: 8000, sha256: shaFile(join(dir, "scripts", "server.mjs")) };
+  });
+  const a2v = adm.validatePluginStatic(dd, { path: a2, profile: "official" });
+  check("A2：根外改名宿主 + -Command 内联 + # 注释脚本 token 被 official validate 拒", a2v.ok === false && (a2v.blockers || []).some((b) => /lifecycle\.start(\.command|$)/.test(String(b.field || ""))), JSON.stringify((a2v.blockers || []).map((b) => b.code + ":" + b.field)));
+
+  const b1 = makeVariant("acme-b1-inline", (m, dir) => {
+    m.lifecycle.start = { command: "node", args: ["-e", "process.stdout.write('x')", "scripts/server.mjs"], cwd: ".", timeoutMs: 8000, sha256: shaFile(join(dir, "scripts", "server.mjs")) };
+  });
+  const b1v = adm.validatePluginStatic(dd, { path: b1, profile: "official" });
+  check("B1：node -e 内联 + 合法脚本 token 被 official validate 拒（实际主脚本绑定）", b1v.ok === false && (b1v.blockers || []).some((b) => b.field === "lifecycle.start.args"), JSON.stringify((b1v.blockers || []).map((b) => b.code + ":" + b.field)));
+
+  const b3 = makeVariant("acme-b3-main", (m, dir) => {
+    m.lifecycle.start = { command: "node", args: ["scripts/other", "scripts/server.mjs"], cwd: ".", timeoutMs: 8000, sha256: shaFile(join(dir, "scripts", "server.mjs")) };
+  });
+  const b3v = adm.validatePluginStatic(dd, { path: b3, profile: "official" });
+  check("B3：node 无扩展名主脚本 + 另一个被 sha 绑定脚本作参数被拒", b3v.ok === false && (b3v.blockers || []).some((b) => b.field === "lifecycle.start.args"), JSON.stringify((b3v.blockers || []).map((b) => b.code + ":" + b.field)));
+
+  const a3 = makeVariant("acme-a3-rp", (m) => { m.runtimePaths = ["config.json", "output", "scripts", "mcp-plugin.json"]; });
+  const a3v = adm.validatePluginStatic(dd, { path: a3, profile: "official" });
+  const a3hashDir = join(base, "src-a3-hash");
+  cpSync(src1, a3hashDir, { recursive: true });
+  const cleanRp = ["config.json", "output", "server.pid"];
+  const evilRp = ["config.json", "output", "server.pid", "scripts", "mcp-plugin.json"];
+  const thClean0 = computeTreeHash(a3hashDir, { runtimePaths: cleanRp });
+  const thEvil0 = computeTreeHash(a3hashDir, { runtimePaths: evilRp });
+  write(join(a3hashDir, "scripts", "server.mjs"), readFileSync(join(a3hashDir, "scripts", "server.mjs"), "utf8") + "\n// tamper-a3\n");
+  const thClean1 = computeTreeHash(a3hashDir, { runtimePaths: cleanRp });
+  const thEvil1 = computeTreeHash(a3hashDir, { runtimePaths: evilRp });
+  check("A3：runtimePaths 禁 scripts/mcp-plugin；computeTreeHash 仅排除数据白名单，篡改 scripts 必变哈希", a3v.ok === false && (a3v.blockers || []).some((b) => b.code === "path-unsafe" && b.field === "runtimePaths") && thClean0.ok && thEvil0.ok && thClean0.treeHash === thEvil0.treeHash && thEvil1.treeHash !== thEvil0.treeHash && thEvil1.treeHash === thClean1.treeHash, JSON.stringify({ v: (a3v.blockers || []).map((b) => b.code + ":" + b.field), same0: thClean0.treeHash === thEvil0.treeHash, changed: thEvil1.treeHash !== thEvil0.treeHash }));
+
+  const a4 = makeVariant("acme-a4-secret", (m) => {
+    m.skill = { path: "scripts/server.mjs", name: "acme-a4", level: 1, scope: "global", triggers: ["Bearer abcdefgh"] };
+    m.capabilities = { protocolVersions: ["token=abcdef"], tools: ["sk-1234567890abcdef"], destructiveTools: false };
+  });
+  const a4v = adm.validatePluginStatic(dd, { path: a4, profile: "official" });
+  const a4sec = (a4v.blockers || []).filter((b) => b.code === "secret-detected");
+  check("A4：凭据扫描覆盖 skill.triggers / capabilities.tools / protocolVersions", a4v.ok === false && a4sec.some((b) => /skill\.triggers/.test(b.field)) && a4sec.some((b) => /capabilities\.tools/.test(b.field)) && a4sec.some((b) => /capabilities\.protocolVersions/.test(b.field)), JSON.stringify(a4sec.map((b) => b.field)));
+
+  const a5 = makeVariant("acme-a5-args", (m, dir) => {
+    m.installer.args = ["scripts/installer.mjs", "--config=%USERPROFILE%\\conf.txt"];
+    m.lifecycle.stop.args = ["scripts/stop.mjs", "--out=../outside", "--abs=C:\\Windows\\Temp\\x.txt"];
+    m.lifecycle.stop.sha256 = shaFile(join(dir, "scripts", "stop.mjs"));
+  });
+  const a5v = adm.validatePluginStatic(dd, { path: a5, profile: "official" });
+  check("A5：args 的 --flag=值段逃逸（%VAR%/../盘符）被拒", a5v.ok === false && (a5v.blockers || []).some((b) => b.field === "installer.args") && (a5v.blockers || []).some((b) => b.field === "lifecycle.stop.args"), JSON.stringify((a5v.blockers || []).filter((b) => /args$/.test(String(b.field || ""))).map((b) => b.code + ":" + b.field + ":" + b.message.slice(0, 40))));
+
+  const a6 = makeVariant("acme-a6-cmd", (m, dir) => {
+    m.installer = { command: "cmd.exe", args: ["/k", "echo", "K", "scripts/installer.mjs"], cwd: ".", timeoutMs: 30000, sha256: shaFile(join(dir, "scripts", "installer.mjs")) };
+  });
+  const a6v = adm.validatePluginStatic(dd, { path: a6, profile: "official" });
+  check("A6：cmd 宿主 /k + 内联命令被拒（仅 /c 根内脚本固定模板）", a6v.ok === false && (a6v.blockers || []).some((b) => b.field === "installer.args"), JSON.stringify((a6v.blockers || []).map((b) => b.code + ":" + b.field)));
+
+  const a7src = join(base, "src-a7-no-profile");
+  cpSync(src1, a7src, { recursive: true });
+  const a7m = JSON.parse(readFileSync(join(a7src, "mcp-plugin.json"), "utf8"));
+  delete a7m.pauseMode; delete a7m.pauseLevel;
+  const a7full = validateManifestFull(a7m, {});
+  const a7local = validateManifestFull(a7m, { profile: "local" });
+  check("A7：validateManifestFull 缺省 profile=official（缺 v1.4 字段拒绝）；显式 local 才 legacy", a7full.ok === false && (a7full.blockers || []).some((b) => b.code === "manifest-invalid" && b.field === "pauseMode") && a7full.profile === "official" && a7local.profile === "local", JSON.stringify({ fprofile: a7full.profile, f: (a7full.blockers || []).map((b) => b.code + ":" + b.field), lprofile: a7local.profile, lok: a7local.ok }));
 } catch (e) {
   check("未捕获异常", false, String(e && e.stack || e).slice(0, 500));
 } finally {

@@ -56,13 +56,13 @@ const readDoc = (name) => {
     return "";
   }
 };
-const plan = readDoc("PLAN.md");
+const plan = readDoc("BLUEPRINT.md");
 const planTitle = (plan.match(/^#\s+(.+)$/m) || [])[1] || "";
 if (/\d+\.\d+\.\d+/.test(planTitle)) {
   const v = planTitle.match(/(\d+\.\d+\.\d+)/)[1];
-  check("PLAN 标题版本 = project-meta", v === version, v);
+  check("BLUEPRINT 标题版本 = project-meta", v === version, v);
 } else {
-  check("PLAN 标题不含手写版本（由数字块声明）", true, "标题无版本号");
+  check("BLUEPRINT 标题不含手写版本（由数字块声明）", true, "标题无版本号");
 }
 const readme = readDoc("README.md");
 const rmVer = (readme.match(/agent-memory\s+(\d+\.\d+\.\d+)/) || [])[1] || "";

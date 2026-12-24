@@ -1,4 +1,4 @@
-// 1.5.12 B 方案：P0–P6 层级与按需相关性召回纯函数（唯一层级口径见 docs/PLAN.md §0A.14）。
+// 1.5.12 B 方案：P0–P6 层级与按需相关性召回纯函数（唯一层级口径见 docs/BLUEPRINT.md §0A.14）。
 // 分级：P0 铁律/常识红线（system 每轮）；P1 规律 / P2 专题 / P3 要点 / P4 明细（每轮有资格按需相关性召回）；
 //       P5 摘要+证据 / P6 索引归档（不自动注入）。旧 P7–P9 迁 P6 + legacy-low（engine/migrate.mjs）。
 export const PRIORITY_MIN = 0;

@@ -71,10 +71,10 @@ export function checkVersionConsistency(root) {
     const v = firstMatch(readme, /(?:agent-memory|版本[：:\s]+)\s*v?(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)/i) || firstMatch(readme, VERSION_RE);
     add("README.md 版本", v);
   }
-  const plan = read(findDoc(root, "PLAN.md"));
+  const plan = read(findDoc(root, "BLUEPRINT.md"));
   if (plan) {
-    const v = firstMatch(plan, /^#\s+.*?(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)/m) || firstMatch(plan, /PLAN\s*版本[：:\s]*v?(\d+\.\d+\.\d+)/i);
-    add("PLAN.md 版本", v);
+    const v = firstMatch(plan, /^#\s+.*?(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)/m) || firstMatch(plan, /(?:BLUEPRINT|PLAN)\s*版本[：:\s]*v?(\d+\.\d+\.\d+)/i);
+    add("BLUEPRINT.md 版本", v);
   }
   const changelog = read(findDoc(root, "CHANGELOG.md"));
   if (changelog) {
@@ -95,7 +95,7 @@ export function checkDocsInventory(root, manifest) {
   const docs = docsDir(root);
   const required = Array.isArray(manifest && manifest.docs) && manifest.docs.length
     ? manifest.docs
-    : ["README.md", "PLAN.md", "CHANGELOG.md"];
+    : ["README.md", "BLUEPRINT.md", "CHANGELOG.md"];
   for (const name of required) {
     const file = findDoc(root, name);
     results.push({ name: "文档存在 " + name, ok: existsSync(file), actual: existsSync(file) ? "存在" : "缺失", expected: "存在" });

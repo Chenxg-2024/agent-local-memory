@@ -44,7 +44,7 @@ try {
   write("history/old.txt", "old");
   write("trash/bad.md", "bad");
 
-  const g1 = initProject({ project: root, name: "sandbox", version: "1.5.1", baseline: { file: "docs/PLAN.md", hash: "sha256:" + "b".repeat(64) } });
+  const g1 = initProject({ project: root, name: "sandbox", version: "1.5.1", baseline: { file: "docs/BLUEPRINT.md", hash: "sha256:" + "b".repeat(64) } });
   check("G1 空项目 init 成功", g1.ok === true, JSON.stringify(g1.errors));
 
   const g2 = checkProject({ project: root, version: "1.5.1" });

@@ -114,7 +114,7 @@ function makeEnvelopeCheck() {
   return [{ name: "error-envelope-shape", ok: true, detail: "标准错误信封字段要求已登记：ok/code/error/detail/blockers/warnings/retryable" }];
 }
 
-export async function runMcpTest({ dataDir, id = "", path = "", suites, dryRun = true, confirm = false, legacy } = {}) {
+export async function runMcpTest({ dataDir, id = "", path = "", suites, dryRun = true, confirm = false, legacy, profile } = {}) {
   const requested = Array.isArray(suites) && suites.length ? suites.map(String) : V14_SUITES.slice();
   const result = { ok: false, standard: STANDARD, standardVersion: STANDARD_VERSION, pluginId: String(id || ""), testId: "test-" + randomBytes(8).toString("hex"), dryRun: dryRun !== false, suites: [], blockers: [], warnings: [], checks: {} };
   if (confirm !== true) {
@@ -162,7 +162,7 @@ export async function runMcpTest({ dataDir, id = "", path = "", suites, dryRun =
     return result;
   }
   const inferredLegacy = legacy === true || (legacy === undefined && !!entry && manifest.pauseMode === undefined);
-  const v14 = validateManifestV14(manifest, { legacy: inferredLegacy });
+  const v14 = validateManifestV14(manifest, { legacy: inferredLegacy, ...(profile ? { profile } : {}) });
   result.warnings.push(...v14.warnings);
   result.checks.manifest = v14.checks;
   const runtimeRequested = requested.filter((s) => RUNTIME_SUITES.has(s));

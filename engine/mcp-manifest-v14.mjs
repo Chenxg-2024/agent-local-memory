@@ -1,8 +1,9 @@
 // alm-mcp-v1 v1.4 Manifest 完整校验与哈希（A06；规范 §3/§5/§6 H1–H5/H11/H12）
 // 纯函数/只读：不写盘、不启动进程、不访问网络；treeHash 只读 sourceDir。
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync, lstatSync, existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { readFileSync, readdirSync, lstatSync, existsSync, realpathSync } from "node:fs";
+import { join, resolve, relative } from "node:path";
+import { env as hostEnv } from "node:process";
 
 export const STANDARD = "alm-mcp-v1";
 export const STANDARD_VERSION = "1.5";
@@ -138,7 +139,9 @@ function scanSecrets(value, field, out, depth = 0) {
     return;
   }
   if (Array.isArray(value)) {
-    if (field.endsWith("envPassthrough") || field.endsWith("agents") || field.endsWith("permissions") || field.endsWith("protocolVersions") || field.endsWith("tools") || field.endsWith("triggers")) return;
+    // v1.5.2（A4）：仅跳过已由枚举/ENV_RE 校验的数组；triggers/tools/protocolVersions 等一律扫描。
+    const leaf = field.split(".").pop();
+    if (field === "envPassthrough" || (field === "agents" && leaf === "agents") || (field === "permissions" && leaf === "permissions")) return;
     value.forEach((v, i) => scanSecrets(v, field + "[" + i + "]", out, depth + 1));
     return;
   }
@@ -151,12 +154,268 @@ function scanSecrets(value, field, out, depth = 0) {
   }
 }
 
+/** ===== v1.5.2 / v2 运行期数据路径（A3/B4/N4 单一实现） ===== */
+export const RUNTIME_PROTECTED_TOPS = new Set(["scripts", "engine", "bin", "src", "lib", "node_modules", ".git", "tools", "programfiles", "skills", "app", "dist", "build", "test", "tests"]);
+export const RUNTIME_PROTECTED_FILES = new Set(["mcp-plugin.json", "package.json", "package-lock.json", "npm-shrinkwrap.json", "config.example.json"]);
+export const RUNTIME_DATA_DIRS = new Set(["output", "out", "logs", "log", "data", "state", "states", "cache", "caches", "tmp", "temp", "var", "runtime", "sessions", "session", "storage", "store", "queue", "queues", "backups", "backup", "artifacts", "reports", "uploads", "downloads"]);
+export const RUNTIME_DATA_FILE_RE = /^[a-z0-9][a-z0-9._-]*\.(?:json|jsonl|ndjson|pid|lock|log|txt|md|csv|ya?ml|toml|ini|conf|cfg)$/i;
+function runtimeDeclaredTops(manifest) {
+  const out = new Set();
+  const add = (p) => { const s = normSep(String(p || "").trim()); if (s && safeRel(s) && s.split("/")[0]) out.add(s.split("/")[0].toLowerCase()); };
+  const scanStep = (step) => {
+    if (!isObj(step)) return;
+    add(step.command);
+    if (Array.isArray(step.args)) for (const a of step.args) { const s = normSep(String(a || "").trim()); if (s && safeRel(s) && SCRIPT_EXT_RE.test(s)) add(s); }
+  };
+  if (isObj(manifest)) {
+    for (const step of Object.values(isObj(manifest.lifecycle) ? manifest.lifecycle : {})) scanStep(step);
+    if (manifest.installer) scanStep(manifest.installer);
+    if (manifest.skill && manifest.skill.path) add(manifest.skill.path);
+  }
+  return out;
+}
+/** runtimePaths 仅允许运行期数据根白名单；禁止清单/源码/已声明脚本顶层；统一大小写/尾点/冒号/短名别名（N4）。 */
+export function validateRuntimePaths(rps, manifest = {}, options = {}) {
+  const blockers = [];
+  const out = [];
+  if (!Array.isArray(rps) || !rps.length) return { ok: false, blockers: [{ code: "path-unsafe", field: "runtimePaths", message: "runtimePaths 必须是非空数组" }], rps: ["config.json", "output"] };
+  const declaredTops = runtimeDeclaredTops(manifest);
+  const sourceDir = options.sourceDir ? resolve(String(options.sourceDir)) : "";
+  const push = (p, why) => blockers.push({ code: "path-unsafe", field: "runtimePaths", message: "runtimePaths 非法：" + String(p) + "（" + why + "）" });
+  for (const p of rps) {
+    const raw = String(p == null ? "" : p).trim();
+    if (!raw) { push(p, "为空"); continue; }
+    if (raw.includes("\u0000")) { push(p, "含 NUL"); continue; }
+    if (/^(?:[A-Za-z]:|[\\/]|~)/.test(raw)) { push(p, "必须是相对路径"); continue; }
+    const norm = normSep(raw);
+    const segs = norm.split("/");
+    if (segs.some((seg) => !seg || seg === "." || seg === "..")) { push(p, "含非法路径段"); continue; }
+    if (segs.some((seg) => /[<>:"|?*\u0000-\u001f]/.test(seg) || /[ .]$/.test(seg) || /~\d+$/.test(seg))) { push(p, "含非法路径字符/尾点/短名别名"); continue; }
+    const top = segs[0].toLowerCase();
+    if (RUNTIME_PROTECTED_TOPS.has(top) || RUNTIME_PROTECTED_FILES.has(top)) { push(p, "禁止排除源码/清单路径"); continue; }
+    if (declaredTops.has(top)) { push(p, "禁止排除已声明脚本/技能所在路径"); continue; }
+    const isDataDir = RUNTIME_DATA_DIRS.has(top);
+    const isDataFile = segs.length === 1 && RUNTIME_DATA_FILE_RE.test(top);
+    if (!isDataDir && !isDataFile) { push(p, "仅允许运行期数据路径白名单"); continue; }
+    if (sourceDir && existsSync(join(sourceDir, segs[0]))) {
+      try {
+        const rr = realpathSync(join(sourceDir, segs[0]));
+        const relTop = relative(sourceDir, rr).replace(/\\/g, "/").split("/")[0].toLowerCase();
+        const realOk = RUNTIME_DATA_DIRS.has(relTop) || (relTop.includes(".") && RUNTIME_DATA_FILE_RE.test(relTop));
+        if (RUNTIME_PROTECTED_TOPS.has(relTop) || RUNTIME_PROTECTED_FILES.has(relTop) || declaredTops.has(relTop) || !realOk) { push(p, "真实路径非运行期数据路径"); continue; }
+      } catch { push(p, "路径解析失败"); continue; }
+    }
+    out.push(norm.replace(/\/+$/, ""));
+  }
+  return { ok: blockers.length === 0, blockers, rps: out };
+}
+
+/** 严格 treeHash（v1.3 定义）：全部普通文件含 mcp-plugin.json；排除 runtimePaths 顶层条目；拒绝符号链接/重解析点；文件≤10000/≤200MiB。 */
+const SCRIPT_TOKEN_RE = /^[A-Za-z0-9_][A-Za-z0-9._/-]*$/;
+const NODE_SCRIPT_RE = /\.(?:mjs|js|cjs)$/i;
+const PS_SCRIPT_RE = /\.ps1$/i;
+const CMD_SCRIPT_RE = /\.(?:bat|cmd)$/i;
+const HOST_PS = new Set(["power" + "shell.exe", "power" + "shell"]);
+const HOST_PWSH = new Set(["pw" + "sh.exe", "pw" + "sh"]);
+const HOST_CMD = new Set(["c" + "md.exe", "c" + "md"]);
+const PS_TAIL_FLAGS = new Set(["-noninteractive", "-yes", "-writemcp", "-managed"]);
+
+function scriptToken(value) {
+  const raw = normSep(String(value == null ? "" : value).trim());
+  if (!raw || !safeRel(raw) || !SCRIPT_TOKEN_RE.test(raw)) return "";
+  return raw;
+}
+function sameExecPath(a, b) {
+  try { return resolve(String(a)).replace(/\\/g, "/").toLowerCase() === resolve(String(b)).replace(/\\/g, "/").toLowerCase(); } catch { return false; }
+}
+function isControlledNodeCommand(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return false;
+  if (/^node(?:\.exe)?$/i.test(s)) return true;
+  if (/^(?:[A-Za-z]:|[\\/])/.test(s) && sameExecPath(s, process.execPath)) return true;
+  return false;
+}
+function systemRoot() {
+  return String(hostEnv.SystemRoot || hostEnv.windir || hostEnv.WINDIR || (process.platform === "win32" ? "C:\\Windows" : ""));
+}
+/** 受控宿主/运行时绝对路径解析（N2：不走 PATH 裸名解析）。 */
+export function resolveHostExecutable(host) {
+  if (host === "node") return { ok: true, path: process.execPath };
+  if (host === "powershell") {
+    if (process.platform !== "win32") return { ok: false, error: "受控 PowerShell 宿主仅 Windows 支持" };
+    const p = join(systemRoot(), "System32", "WindowsPowerShell", "v1.0", "power" + "shell.exe");
+    return existsSync(p) ? { ok: true, path: p } : { ok: false, error: "受控 PowerShell 宿主不存在" };
+  }
+  if (host === "pwsh") {
+    if (process.platform !== "win32") return existsSync("/usr/bin/pw" + "sh") ? { ok: true, path: "/usr/bin/pw" + "sh" } : { ok: false, error: "受控 pwsh 不存在" };
+    const cands = [join(hostEnv.ProgramFiles || "C:\\Program Files", "PowerShell", "7", "pw" + "sh.exe"), join(systemRoot(), "System32", "PowerShell", "7", "pw" + "sh.exe")];
+    const found = cands.find((p) => existsSync(p));
+    return found ? { ok: true, path: found } : { ok: false, error: "受控 pwsh 不存在" };
+  }
+  if (host === "cmd") {
+    if (process.platform !== "win32") return { ok: false, error: "受控 cmd 宿主仅 Windows 支持" };
+    const p = join(systemRoot(), "System32", "c" + "md.exe");
+    return existsSync(p) ? { ok: true, path: p } : { ok: false, error: "受控 cmd 宿主不存在" };
+  }
+  return { ok: false, error: "未知执行宿主：" + String(host || "") };
+}
+/** A5：参数统一检查（含 --flag=value 的 = 后值段；拒绝 shell 元字符/绝对/UNC/../%VAR%/file/data/外网 URL）。 */
+export function argUnsafeReason(value) {
+  const raw = String(value == null ? "" : value);
+  if (raw.length > 8192) return "参数过长";
+  if (/[\u0000-\u001f\u007f]/.test(raw)) return "参数含控制字符";
+  if (/[;&|<>]/.test(raw)) return "参数含 shell 元字符";
+  if (/^\/[A-Za-z]$/.test(raw.trim())) return "";
+  if (/%[A-Za-z_][A-Za-z0-9_]*%/.test(raw)) return "参数含环境变量展开";
+  const eq = raw.indexOf("=");
+  const vals = eq >= 0 ? [raw, raw.slice(eq + 1)] : [raw];
+  for (const v of vals) {
+    const s = normSep(v).trim();
+    if (!s) continue;
+    if (/^(?:[A-Za-z]:|[\\/]|~)/.test(s)) return "参数含绝对/越界路径";
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(s) || /^(?:file|data):/i.test(s)) return "参数禁止 URL/file/data 形态";
+    if (s.split("/").some((seg) => seg === "..")) return "参数含 .. 路径段";
+  }
+  return "";
+}
+
+/** A1/A2/A6/B1/B3/B14：唯一执行计划（校验与运行时/安装器共用）。 */
+export function buildExecutionPlan(step, options = {}) {
+  const kind = options.kind === "installer" ? "installer" : "lifecycle";
+  const field = String(options.label || (kind === "installer" ? "installer" : "lifecycle"));
+  const root = options.root ? resolve(String(options.root)) : "";
+  const blockers = [];
+  const add = (code, f, message) => { const m = String(message || code); if (!blockers.some((b) => b.code === code && b.field === f && b.message === m)) blockers.push({ code, field: f, message: m }); };
+  const plan = { kind, host: "", commandRel: "", scriptRel: "", argv: [], cwd: String((isObj(step) && step.cwd) || "."), root, shaTargetRel: "" };
+  if (!isObj(step)) { add("manifest-invalid", field, "步骤必须是对象"); return { ok: false, blockers, plan: null }; }
+  if (typeof step.command !== "string" || !step.command.trim()) { add("manifest-invalid", field + ".command", "缺少 command"); return { ok: false, blockers, plan: null }; }
+  if (!Array.isArray(step.args) || step.args.some((a) => typeof a !== "string")) { add("manifest-invalid", field + ".args", "args 必须字符串数组"); return { ok: false, blockers, plan: null }; }
+  const cmdRaw = step.command.trim();
+  const argsArr = step.args.slice();
+  const shaRaw = step.sha256;
+  const shaStr = typeof shaRaw === "string" ? shaRaw.toLowerCase() : "";
+  const shaValid = SHA_RE.test(shaStr);
+  if (shaRaw !== undefined && !shaValid) add("manifest-invalid", field + ".sha256", "sha256 必须为 64 位十六进制");
+  if (options.requireSha && !shaValid) add("manifest-invalid", field + ".sha256", kind === "installer" ? "installer 必须声明 64 位 sha256" : "lifecycle 必须声明 64 位 sha256");
+  const targetField = shaValid ? field + ".sha256" : field + ".args";
+  const verifyTarget = (rel, missingField) => {
+    if (!root || !rel) return;
+    let abs = "";
+    try {
+      const base = resolve(root);
+      abs = resolve(base, rel);
+      if (!(abs === base || abs.startsWith(base + "\\") || abs.startsWith(base + "/"))) { add("path-unsafe", missingField, "脚本/命令越界"); return; }
+      const rr = realpathSync(base);
+      if (!existsSync(abs)) { add("manifest-invalid", missingField, "无法定位脚本文件以校验 sha256：" + rel); return; }
+      const st = lstatSync(abs);
+      if (!st.isFile()) { add("manifest-invalid", missingField, "脚本/命令必须是普通文件：" + rel); return; }
+      const ra = realpathSync(abs);
+      if (!(ra === rr || ra.startsWith(rr + "\\") || ra.startsWith(rr + "/"))) { add("path-unsafe", missingField, "脚本/命令真实路径越界"); return; }
+      if (shaValid && sha256Hex(readFileSync(abs)) !== shaStr) add("digest-mismatch", field + ".sha256", "sha256 与实际脚本文件哈希不一致");
+    } catch { add("manifest-invalid", missingField, "无法定位脚本文件以校验 sha256：" + rel); }
+  };
+  const baseLower = cmdRaw.toLowerCase();
+  if (isControlledNodeCommand(cmdRaw)) {
+    plan.host = "node";
+    const script = scriptToken(argsArr[0]);
+    if (!script || !NODE_SCRIPT_RE.test(script)) {
+      add("manifest-invalid", field + ".args", "node 形态仅允许 args[0] 为根内安全相对 .js/.mjs/.cjs 主脚本；禁止 -e/--eval/-p/--print/-c/--require/--import 等内联或预载选项");
+      return { ok: false, blockers, plan: null };
+    }
+    for (let i = 1; i < argsArr.length; i++) { const why = argUnsafeReason(argsArr[i]); if (why) add("path-unsafe", field + ".args", why + "（args[" + i + "]）"); }
+    const cands = scriptCandidates({ command: cmdRaw, args: argsArr });
+    if (cands.length !== 1 || scriptToken(cands[0]) !== script) add("manifest-invalid", field + ".args", "必须恰好一个脚本 token 且为实际执行主脚本（args[0]）");
+    plan.scriptRel = script;
+    plan.argv = [script, ...argsArr.slice(1)];
+    plan.shaTargetRel = script;
+    verifyTarget(script, targetField);
+    return { ok: blockers.length === 0, blockers, plan: blockers.length ? null : plan };
+  }
+  if (HOST_PS.has(baseLower) || HOST_PWSH.has(baseLower) || HOST_CMD.has(baseLower)) {
+    const isPs = HOST_PS.has(baseLower) || HOST_PWSH.has(baseLower);
+    if (kind === "lifecycle") {
+      add("shell-wrapper-forbidden", field, "运行期 lifecycle 禁止 shell 包装：command=" + cmdRaw);
+      return { ok: false, blockers, plan: null };
+    }
+    if (isPs) {
+      plan.host = HOST_PS.has(baseLower) ? "powershell" : "pwsh";
+      plan.commandRel = plan.host;
+      const la = argsArr.map((a) => a.trim().toLowerCase());
+      const tailOk = la.length >= 5 && la.slice(5).every((x) => PS_TAIL_FLAGS.has(x));
+      if (!(tailOk && la[0] === "-noprofile" && la[1] === "-executionpolicy" && la[2] === "bypass" && la[3] === "-file")) {
+        add("manifest-invalid", field + ".args", "平台安装器宿主仅允许固定 -File 模板（-NoProfile -ExecutionPolicy Bypass -File 脚本）；禁止内联执行/额外开关");
+        return { ok: false, blockers, plan: null };
+      }
+      const script = scriptToken(argsArr[4]);
+      if (!script || !PS_SCRIPT_RE.test(script)) { add("path-unsafe", field + ".args", "ps -File 必须是根内安全相对 .ps1 脚本"); return { ok: false, blockers, plan: null }; }
+      const cands = scriptCandidates({ command: cmdRaw, args: argsArr });
+      if (cands.length !== 1 || scriptToken(cands[0]) !== script) add("manifest-invalid", field + ".args", "必须恰好一个脚本 token 且为 -File 指定的实际脚本");
+      plan.scriptRel = script;
+      plan.argv = argsArr.slice();
+      plan.shaTargetRel = script;
+      verifyTarget(script, targetField);
+      return { ok: blockers.length === 0, blockers, plan: blockers.length ? null : plan };
+    }
+    plan.host = "cmd";
+    plan.commandRel = "cmd";
+    const la = argsArr.map((a) => a.trim().toLowerCase());
+    if (!(argsArr.length === 2 && la[0] === "/c")) {
+      add("manifest-invalid", field + ".args", "cmd 宿主仅允许固定形态 cmd /c 根内脚本（禁止 /k、内联命令与额外参数）");
+      return { ok: false, blockers, plan: null };
+    }
+    const script = scriptToken(argsArr[1]);
+    if (!script || !CMD_SCRIPT_RE.test(script)) { add("path-unsafe", field + ".args", "cmd /c 必须是根内安全相对脚本（.bat/.cmd）"); return { ok: false, blockers, plan: null }; }
+    const cands = scriptCandidates({ command: cmdRaw, args: argsArr });
+    if (cands.length !== 1 || scriptToken(cands[0]) !== script) add("manifest-invalid", field + ".args", "必须恰好一个脚本 token 且为 /c 指定的实际脚本");
+    plan.scriptRel = script;
+    plan.argv = argsArr.slice();
+    plan.shaTargetRel = script;
+    verifyTarget(script, targetField);
+    return { ok: blockers.length === 0, blockers, plan: blockers.length ? null : plan };
+  }
+  const rootExe = scriptToken(cmdRaw);
+  if (rootExe && /\.exe$/i.test(rootExe)) {
+    plan.host = "exe";
+    plan.commandRel = rootExe;
+    plan.shaTargetRel = rootExe;
+    for (let i = 0; i < argsArr.length; i++) { const why = argUnsafeReason(argsArr[i]); if (why) add("path-unsafe", field + ".args", why + "（args[" + i + "]）"); }
+    const cands = scriptCandidates({ command: cmdRaw, args: argsArr });
+    if (cands.length !== 1 || scriptToken(cands[0]) !== rootExe) add("manifest-invalid", field + ".args", "必须恰好一个脚本/入口 token 且与 command 一致");
+    plan.argv = argsArr.slice();
+    verifyTarget(rootExe, targetField);
+    return { ok: blockers.length === 0, blockers, plan: blockers.length ? null : plan };
+  }
+  add("path-unsafe", field + ".command", (kind === "installer" ? "installer.command 必须为受控 node 运行时、平台宿主固定令牌或插件根内 .exe 安全相对路径" : "lifecycle 命令必须为受控 node 运行时或插件根内 .exe 安全相对路径；禁止 shell 包装/根外绝对路径/未知宿主") + "：" + cmdRaw.slice(0, 120));
+  return { ok: false, blockers, plan: null };
+}
+/** 将已验证执行计划映射为受控绝对可执行路径 + 原样 argv（N2：不依赖 PATH 裸名）。 */
+export function materializeExecutionPlan(plan) {
+  if (!plan || !plan.host) return { ok: false, error: "缺少执行计划" };
+  if (plan.host === "node") return { ok: true, command: process.execPath, args: Array.isArray(plan.argv) ? plan.argv.slice() : [] };
+  if (plan.host === "powershell" || plan.host === "pwsh" || plan.host === "cmd") {
+    const h = resolveHostExecutable(plan.host);
+    if (!h.ok) return { ok: false, error: h.error || "受控宿主不可用" };
+    return { ok: true, command: h.path, args: Array.isArray(plan.argv) ? plan.argv.slice() : [] };
+  }
+  if (plan.host === "exe") {
+    if (!plan.root || !plan.commandRel) return { ok: false, error: "缺少根内入口路径" };
+    return { ok: true, command: resolve(plan.root, plan.commandRel), args: Array.isArray(plan.argv) ? plan.argv.slice() : [] };
+  }
+  return { ok: false, error: "未知执行宿主：" + String(plan.host) };
+}
+
 /** 严格 treeHash（v1.3 定义）：全部普通文件含 mcp-plugin.json；排除 runtimePaths 顶层条目；拒绝符号链接/重解析点；文件≤10000/≤200MiB。 */
 export function computeTreeHash(sourceDir, options = {}) {
   const root = resolve(String(sourceDir || ""));
   const blockers = [];
   const rps = (Array.isArray(options.runtimePaths) && options.runtimePaths.length ? options.runtimePaths : ["config.json", "output"])
-    .map(normSep).map((x) => x.replace(/\/+$/, "").toLowerCase()).filter(Boolean);
+    .map(normSep).map((x) => x.replace(/\/+$/, "").toLowerCase()).filter(Boolean)
+    .filter((x) => {
+      const segs = x.split("/");
+      const top = segs[0];
+      if (!top || RUNTIME_PROTECTED_TOPS.has(top) || RUNTIME_PROTECTED_FILES.has(top)) return false;
+      return RUNTIME_DATA_DIRS.has(top) || (segs.length === 1 && RUNTIME_DATA_FILE_RE.test(top));
+    });
   const rpTop = new Set(rps.map((x) => x.split("/")[0]));
   const entries = [];
   let files = 0, bytes = 0;
@@ -201,7 +460,7 @@ export function validateManifestFull(manifest, options = {}) {
   const warn = (code, field, message) => { if (warnings.length < 80) warnings.push({ code, field, message: String(message || code) }); };
   const mark = (k, ok) => { checks[k] = !!ok; return !!ok; };
   const m = isObj(manifest) ? manifest : {};
-  const profile = PROFILES.includes(options.profile) ? options.profile : (legacy ? "local" : (PROFILES.includes(m.profile) ? m.profile : "local"));
+  const profile = PROFILES.includes(options.profile) ? options.profile : (legacy ? "local" : "official");
   if (!mark("schema", Number(m.schema) === 1)) add("manifest-invalid", "schema", "schema 必须为数值 1");
   const idOk = ID_RE.test(String(m.id || "")) && !RESERVED_IDS.has(String(m.id || ""));
   if (!mark("id", idOk)) add("manifest-invalid", "id", "id 格式非法或为保留字");
@@ -274,7 +533,10 @@ export function validateManifestFull(manifest, options = {}) {
   const rps = Array.isArray(m.runtimePaths) && m.runtimePaths.length ? m.runtimePaths : ["config.json", "output"];
   let pathsOk = true;
   if (m.runtimePaths !== undefined && !Array.isArray(m.runtimePaths)) { pathsOk = false; add("path-unsafe", "runtimePaths", "runtimePaths 必须是数组"); }
-  else for (const p of rps) if (!safeRel(p)) { pathsOk = false; add("path-unsafe", "runtimePaths", "runtimePaths 非法：" + String(p)); }
+  else {
+    const rpRes = validateRuntimePaths(rps, m, { sourceDir: options.sourceDir || "" });
+    if (!rpRes.ok) { pathsOk = false; for (const b of rpRes.blockers) add(b.code, b.field, b.message); }
+  }
   const checkStep = (name, step, requireSha) => {
     const field = "lifecycle." + name;
     if (!isObj(step)) { add("lifecycle-missing", field, "缺少生命周期步骤 " + name); return false; }
@@ -288,11 +550,10 @@ export function validateManifestFull(manifest, options = {}) {
     if (!loose) {
       const sw = shellWrapped(step);
       if (sw) { add("shell-wrapper-forbidden", field, "新准入禁止 shell 包装：" + sw); ok = false; }
-      for (const a of (Array.isArray(step.args) ? step.args.map(String) : [])) {
-        if (/[;&|<>]/.test(a) || /^(?:[A-Za-z]:|[\\/]|~)/.test(a) || /(^|[\\/])\.\.([\\/]|$)/.test(a)) { add("path-unsafe", field + ".args", "参数含 shell 元字符或越界路径"); ok = false; break; }
+      else {
+        const pr = buildExecutionPlan(step, { kind: "lifecycle", root: options.sourceDir || "", label: field, requireSha: false });
+        if (!pr.ok) { ok = false; for (const b of pr.blockers) add(b.code, b.field, b.message); }
       }
-      if (scriptCandidates(step).length > 1) { add("manifest-invalid", field + ".args", "必须恰好一个脚本 token（发现多个候选脚本）"); ok = false; }
-      checkDeclaredSha(add, options.sourceDir || "", step, field);
     }
     return ok;
   };
@@ -318,30 +579,18 @@ export function validateManifestFull(manifest, options = {}) {
     if (!queueOk) add("path-unsafe", "queue.persistence", "queue.persistence 非法");
   }
   mark("queue", queueOk);
-  // installer（v1.5.1：一次性 installer 允许平台安装器宿主；不再套用运行期 lifecycle 的 shell 包装禁令）
+  // installer：统一执行计划（A1/A5/A6/B1/B3/B14）；仅固定宿主模板/受控 node/根内 .exe，sha 绑定实际执行对象
   if (m.installer !== undefined && !loose) {
     const inst = m.installer;
-    if (!isObj(inst) || !Array.isArray(inst.args) || inst.args.some((a) => typeof a !== "string" || /[;&|<>]/.test(String(a)))) add("manifest-invalid", "installer", "installer 非法");
+    if (!isObj(inst) || !Array.isArray(inst.args) || inst.args.some((a) => typeof a !== "string")) add("manifest-invalid", "installer", "installer 非法");
     else {
       if (typeof inst.command !== "string" || !inst.command.trim()) add("manifest-invalid", "installer.command", "installer 缺少 command");
       if (inst.cwd !== undefined && (typeof inst.cwd !== "string" || !(inst.cwd === "." || safeRel(inst.cwd)))) add("path-unsafe", "installer.cwd", "installer.cwd 仅 '.' 或插件根内安全相对路径");
       if (inst.timeoutMs !== undefined && !isInt(inst.timeoutMs, 1, 600000)) add("manifest-invalid", "installer.timeoutMs", "installer.timeoutMs 非法");
-      for (const raw of inst.args) {
-        const s = normSep(raw).trim();
-        if (!s || s.startsWith("-") || /^\/[A-Za-z]$/.test(s)) continue;
-        if (/^(?:[A-Za-z]:|[\\/]|~)/.test(s) || /(^|[\\/])\.\.([\\/]|$)/.test(s)) { add("path-unsafe", "installer.args", "installer 参数含越界路径"); break; }
-      }
       if (inst.sha256 !== undefined && !(typeof inst.sha256 === "string" && SHA_RE.test(inst.sha256))) add("manifest-invalid", "installer.sha256", "installer.sha256 必须为 64 位十六进制");
       if (profile === "official" && !(typeof inst.sha256 === "string" && SHA_RE.test(inst.sha256))) add("manifest-invalid", "installer.sha256", "official 新准入声明 installer 必须提供 64 位 sha256");
-      if (scriptCandidates(inst).length > 1) add("manifest-invalid", "installer.args", "必须恰好一个脚本 token（发现多个候选脚本）");
-      const baseCmd = normSep(inst.command).trim().split("/").pop().toLowerCase();
-      if (SHELL_NAMES.has(baseCmd) && !/^cmd(\.exe)?$/.test(baseCmd)) {
-        const hostFlags = new Set(["-noprofile", "-noninteractive", "-executionpolicy", "bypass", "-file", "-yes", "-writemcp", "-managed"]);
-        const lcArgs = inst.args.map((a) => String(a).trim().toLowerCase());
-        const badFlags = lcArgs.filter((a) => a.startsWith("-") && !hostFlags.has(a));
-        if (badFlags.length) add("manifest-invalid", "installer.args", "平台安装器宿主仅允许 -File 脚本形态与固定非内联参数；不允许内联执行/额外开关：" + badFlags.slice(0, 4).join(","));
-      }
-      checkDeclaredSha(add, options.sourceDir || "", inst, "installer");
+      const pr = buildExecutionPlan(inst, { kind: "installer", root: options.sourceDir || "", label: "installer", requireSha: false });
+      if (!pr.ok) for (const b of pr.blockers) add(b.code, b.field, b.message);
     }
   }
   // skill / agents / env / limits / timeouts / capabilities / admission

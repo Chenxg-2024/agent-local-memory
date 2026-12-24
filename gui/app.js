@@ -2957,6 +2957,46 @@ function bindPreseedActions(body, insp, repaint) {
   }));
 }
 
+// [ng-recover-behavior]
+// Node 内存守卫恢复按钮行为片段（P2-4：tests/gui-menu.mjs 零依赖 vm 提取执行；勿在此块外复制逻辑）
+function ngRecoverPlan(ng) {
+  const rssNow = Math.round(Number(ng && ng.rssMB) || 0);
+  const recSoft = Math.max(Number(ng && ng.softMB) || 0, 1024);
+  const recHard = Math.max(Number(ng && ng.hardMB) || 0, 2048, Math.ceil((rssNow + 256) / 256) * 256);
+  return { rssNow, recSoft, recHard };
+}
+function ngRecoverBannerHtml(ng) {
+  const { rssNow } = ngRecoverPlan(ng);
+  const main = ng && ng.memoryState === "restart-blocked"
+    ? `<div class="mcp-line" style="background:#fee2e2;color:#991b1b;border:1px solid #fecaca;border-radius:6px;padding:6px 8px;margin-bottom:6px"><b>Node 后端内存重启风暴保护（restart-blocked）</b>：当前 ALM GUI/HTTP 写请求返回 503（只读降级；直连 CLI/宿主路径不受此 HTTP 闸门拦截）。可设置 <code>nodeMemorySoftMB</code>/<code>nodeMemoryHardMB</code> 后重启后端，或按建议阈值（不低于 1024/2048MB）<button class="btn" id="ngRecoverBtn" style="margin-left:4px;vertical-align:middle">解除只读并重启后端</button>（当前 RSS ${esc(String(rssNow))}MB）</div>`
+    : (ng && ng.memoryState === "hard-warn"
+      ? `<div class="mcp-line" style="background:#fef3c7;color:#92400e;border:1px solid #fde68a;border-radius:6px;padding:6px 8px;margin-bottom:6px"><b>Node 后端内存超硬线（warn-only 仅告警模式）</b>：未自动重启；请调整配置项 <code>nodeMemorySoftMB</code>/<code>nodeMemoryHardMB</code>，核实稳态低于软线后再切换 <code>nodeMemoryRestartMode</code>。</div>`
+      : "");
+  const adm = ng && ng.restartAdmission;
+  const degradedLine = adm && adm.requestedMode === "restart" && adm.degraded === true
+    ? `<div class="mcp-line" style="background:#fef3c7;color:#92400e;border:1px solid #fde68a;border-radius:6px;padding:6px 8px;margin-bottom:6px"><b>Node 后端重启模式已降级</b>：有效模式 warn-only（restart 因 ${esc((adm.reasons || []).join(",") || "admission")} 降级；未改写 opts.json）。</div>`
+    : "";
+  return main + degradedLine;
+}
+// 点击后经同一 HTTP 契约 api("/api/node-guard/recover", { method: "POST", body: JSON.stringify({ nodeMemorySoftMB, nodeMemoryHardMB }) }) 提交（api() 自动附 content-type 与 Bearer 会话令牌；浏览器同源自动带 Origin）。
+async function ngRecoverClick(ctx) {
+  const { ng, btn, confirmFn, apiFn, toastFn, schedule, repaint } = ctx || {};
+  if (!ng || ng.memoryState !== "restart-blocked") return { status: "not-blocked" };
+  const { rssNow, recSoft, recHard } = ngRecoverPlan(ng);
+  if (!confirmFn("将调高 Node 后端内存阈值并安全重启后端：\nnodeMemorySoftMB=" + recSoft + "，nodeMemoryHardMB=" + recHard + "（当前 RSS≈" + rssNow + "MB）\n恢复后普通写请求重新可用，是否继续？")) return { status: "cancelled" };
+  if (btn) btn.disabled = true;
+  try {
+    const rr = await apiFn("/api/node-guard/recover", { method: "POST", body: JSON.stringify({ nodeMemorySoftMB: recSoft, nodeMemoryHardMB: recHard }) });
+    toastFn("已提交解除只读并重启后端（阈值 " + rr.nodeMemorySoftMB + "/" + rr.nodeMemoryHardMB + " MB）…");
+    if (schedule) { schedule(() => repaint && repaint(), 1500); schedule(() => repaint && repaint(), 4000); }
+    return { status: "submitted", body: { nodeMemorySoftMB: recSoft, nodeMemoryHardMB: recHard } };
+  } catch (e) {
+    toastFn("恢复失败：" + (e && e.message ? e.message : e), true);
+    if (btn) btn.disabled = false;
+    return { status: "failed", error: String(e && e.message ? e.message : e) };
+  }
+}
+// [/ng-recover-behavior]
 async function renderMcpHome(body) {
   const HOSTS = ["opencode", "codex", "workbuddy", "pi", "loomy", "hermes"];
   state.mcpFilters = state.mcpFilters || { q: "", status: "all", running: "all", transport: "all" };
@@ -2977,11 +3017,7 @@ async function renderMcpHome(body) {
       let rt = null;
       try { rt = await api("/api/runtime"); } catch (e) { rt = null; }
       const ng = rt && rt.nodeGuard ? rt.nodeGuard : null;
-      const ngBanner = ng && ng.memoryState === "restart-blocked"
-        ? `<div class="mcp-line" style="background:#fee2e2;color:#991b1b;border:1px solid #fecaca;border-radius:6px;padding:6px 8px;margin-bottom:6px"><b>Node 后端内存重启风暴保护（restart-blocked）</b>：当前只读降级，写请求返回 503；请调整配置项 <code>nodeMemorySoftMB</code>/<code>nodeMemoryHardMB</code> 后重启后端。</div>`
-        : (ng && ng.memoryState === "hard-warn"
-          ? `<div class="mcp-line" style="background:#fef3c7;color:#92400e;border:1px solid #fde68a;border-radius:6px;padding:6px 8px;margin-bottom:6px"><b>Node 后端内存超硬线（warn-only 仅告警模式）</b>：未自动重启；请调整配置项 <code>nodeMemorySoftMB</code>/<code>nodeMemoryHardMB</code>，核实稳态低于软线后再切换 <code>nodeMemoryRestartMode</code>。</div>`
-          : "");
+      const ngBanner = ngRecoverBannerHtml(ng);
       const capsBad = !caps || caps.standard !== "alm-mcp-v1" || !(caps.features && caps.features.pauseResume === true);
       const capsLine = caps
         ? `<span class="pill ${capsBad ? "warn" : "muted"}" style="font-size:11px" title="标准握手（缺特性/失败时降级禁用暂停恢复）">${esc(caps.standard || "unknown")} v${esc(caps.standardVersion || "?")} · 产品 v${esc(caps.productVersion || "")}${capsBad ? " · 降级" : ""}</span>`
@@ -3014,6 +3050,9 @@ async function renderMcpHome(body) {
       const reset2 = $("#mcpReset2");
       if (reset2) reset2.onclick = () => { state.mcpFilters = { q: "", status: "all", running: "all", transport: "all" }; paint(false); };
       $("#mcpConnectorBtn").onclick = () => showPanel("MCP 连接器管理");
+      if ($("#ngRecoverBtn")) $("#ngRecoverBtn").onclick = async () => {
+        await ngRecoverClick({ ng, btn: $("#ngRecoverBtn"), confirmFn: confirm, apiFn: api, toastFn: toast, schedule: (fn, ms) => setTimeout(fn, ms), repaint: () => paint(false).catch(() => {}) });
+      };
       if ($("#mcpGithubBtn")) $("#mcpGithubBtn").onclick = openGithubLatestPanel;
       if ($("#mcpInspectBtn")) $("#mcpInspectBtn").onclick = async () => { await paint(false); toast("已重新检查预留目录"); };
       $("#mcpQuery").onclick = () => {

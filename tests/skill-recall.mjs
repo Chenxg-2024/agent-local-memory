@@ -95,6 +95,16 @@ try {
   const hit = recallSkills(data, "帮我部署上线流程并回滚", {});
   check("trigger+desc 双信号召回", hit.length >= 1 && hit[0].skill.name === "deploy-flow", JSON.stringify(hit.map((h) => [h.skill.name, h.score, h.signals])));
   check("单个 trigger 不注入", recallSkills(data, "部署", {}).length === 0, JSON.stringify(recallSkills(data, "部署", {}).map((h) => h.skill.name)));
+  const hitGlmExact = recallSkills(data, "GLM 五问三查", {});
+  check("完整短语触发词可命中（GLM 五问三查）", hitGlmExact.some((h) => h.skill.name === "glm-five-whys-three-checks" && h.signals.includes("exact")), JSON.stringify(hitGlmExact.map((h) => [h.skill.name, h.score, h.signals])));
+  const hitWuwuExact = recallSkills(data, "五问三查", {});
+  check("完整短语触发词可命中（五问三查）", hitWuwuExact.some((h) => h.skill.name === "glm-five-whys-three-checks" && h.signals.includes("exact")), JSON.stringify(hitWuwuExact.map((h) => [h.skill.name, h.score, h.signals])));
+  for (const q of ["GLM 评审", "5 个 Why", "5个Why", "三查"]) {
+    const neg = recallSkills(data, q, {});
+    check("非完整短语不触发（" + q + "）", neg.every((h) => h.skill.name !== "glm-five-whys-three-checks"), JSON.stringify(neg.map((h) => h.skill.name)));
+  }
+  const negGlm = recallSkills(data, "查看 plugin-glm 状态与健康", {});
+  check("普通 plugin-glm 状态查询不触发", negGlm.every((h) => h.skill.name !== "glm-five-whys-three-checks"), JSON.stringify(negGlm.map((h) => h.skill.name)));
   check("泛化词不单独触发", recallSkills(data, "项目治理", {}).length === 0, "");
   check("无关文本不召回", recallSkills(data, "今天天气怎么样", {}).length === 0, "");
   check("技能清单去噪", recallSkills(data, "<available_skills>deploy-flow</available_skills>", {}).length === 0, "");

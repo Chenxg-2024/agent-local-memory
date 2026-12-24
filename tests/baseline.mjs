@@ -1,4 +1,4 @@
-// 1.5.3：基线口径不变性（P0 2400 / 单条 3000 / 冷读公式）。
+// 1.5.3：基线口径不变性（P0 2700 / 单条 3000 / 冷读公式）。
 import { MEMORY_MAX_CHARS } from "../engine/memory-gate.mjs";
 import { P0_BUDGET_TOKENS } from "../engine/p0-budget.mjs";
 import { classify } from "../engine/coldread.mjs";
@@ -11,7 +11,7 @@ const check = (name, ok, detail = "") => {
   console.log((ok ? "PASS" : "FAIL") + "  " + name + (detail ? "  :: " + detail : ""));
 };
 
-check("P0 预算 2400", P0_BUDGET_TOKENS === 2400, String(P0_BUDGET_TOKENS));
+check("P0 预算 2700", P0_BUDGET_TOKENS === 2700, String(P0_BUDGET_TOKENS));
 check("单条闸门 3000", MEMORY_MAX_CHARS === 3000, String(MEMORY_MAX_CHARS));
 const rows = [
   { s: "a", t: 1, model: "m1", prompt: 10000, cacheRead: 5000 },

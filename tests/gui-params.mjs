@@ -39,7 +39,7 @@ try {
   const c1 = await mem.p0Check();
   const r2 = await mem.config({ apply: { p0BudgetTokens: 1 } });
   const r3 = await mem.config({ clear: true });
-  check("P0 预算参数可编辑并生效（apply=3000 / clamp 下限 200 / clear 恢复默认 2400 / p0Check 使用生效值）", r1.applied.includes("p0BudgetTokens") && r1.params.p0BudgetTokens === 3000 && c1.p0Budget === 3000 && r2.params.p0BudgetTokens === 200 && r3.params.p0BudgetTokens === 2400, JSON.stringify({ p1: r1.params.p0BudgetTokens, p2: r2.params.p0BudgetTokens, p3: r3.params.p0BudgetTokens, checkBudget: c1.p0Budget }));
+  check("P0 预算参数可编辑并生效（apply=3000 / clamp 下限 200 / clear 恢复默认 2700 / p0Check 使用生效值）", r1.applied.includes("p0BudgetTokens") && r1.params.p0BudgetTokens === 3000 && c1.p0Budget === 3000 && r2.params.p0BudgetTokens === 200 && r3.params.p0BudgetTokens === 2700, JSON.stringify({ p1: r1.params.p0BudgetTokens, p2: r2.params.p0BudgetTokens, p3: r3.params.p0BudgetTokens, checkBudget: c1.p0Budget }));
 } finally {
   try { rmSync(td, { recursive: true, force: true }); } catch {}
 }

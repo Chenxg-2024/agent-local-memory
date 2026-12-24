@@ -109,7 +109,7 @@ try {
   // ---- 写闸门：源码树改动 → treeHash 不一致 → 恢复被拒且置 needs-revalidate；重签后恢复 ----
   const pBefore = pid4;
   const pp2 = await mcp.pausePlugin(dd, id, { home });
-  appendFileSync(join(e4.sourceDir, "scripts", "resume.mjs"), "\n// tree-change\n", "utf8");
+  appendFileSync(join(e4.sourceDir, "tree-change.txt"), "// tree-change\n", "utf8");
   const vTree = mcp.verifyAdmission(dd, mcp.readRegistry(dd).plugins[id]);
   const rrBad = await mcp.resumePlugin(dd, id, { home });
   const eBad = mcp.readRegistry(dd).plugins[id];

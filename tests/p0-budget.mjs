@@ -1,4 +1,4 @@
-// 1.5.0 Task 1：P0 2400 token 预算纯函数测试。
+// 1.5.0 Task 1：P0 token 预算纯函数测试（默认 2700；纯函数显式传参用例保留）。
 import { P0_BUDGET_TOKENS, estimateTokens, lineTokens, p0BudgetReport } from "../engine/p0-budget.mjs";
 
 let fail = 0;
@@ -7,7 +7,7 @@ const check = (name, ok, detail) => {
   if (!ok) fail++;
 };
 
-check("预算常量 = 2400", P0_BUDGET_TOKENS === 2400, String(P0_BUDGET_TOKENS));
+check("预算常量 = 2700", P0_BUDGET_TOKENS === 2700, String(P0_BUDGET_TOKENS));
 check("中文 1 token/字", estimateTokens("语言铁律") === 4, String(estimateTokens("语言铁律")));
 check("英文 4 字符/token", estimateTokens("abcd") === 1, String(estimateTokens("abcd")));
 check("中英混合", estimateTokens("中文ab") === 3, String(estimateTokens("中文ab")));

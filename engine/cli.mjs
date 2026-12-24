@@ -2722,13 +2722,24 @@ try {
         s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); });
       }).catch(reject);
     });
+    let oldGuiPidForAudit = 0, oldBackendPidForAudit = 0;
     if (flags.restart) {
+      // P2-7：CLI 兜底恢复（memory config --apply + memory gui --restart）同受 restart 准入校验；
+      // 不合法时不结束旧进程、保留当前运行态/风暴历史并写拒绝审计（actor=cli）。
+      const admNow = cfg.params && cfg.params.nodeMemoryRestartAdmission;
+      if (cfg.params && cfg.params.nodeMemoryRestartRequested === "restart" && admNow && admNow.applicable && !admNow.admitted) {
+        cliAudit({ type: "node.restart.recovery-rejected", action: "rejected", ok: false, agent: "cli", detail: "actor=cli source=cli-restart requestedMode=restart softMB=" + String(admNow.softMB) + " hardMB=" + String(admNow.hardMB) + " startupRssMB=" + String(admNow.startupRssMB) + " reasons=" + admNow.reasons.join(",") + " effectiveMode=warn-only history=kept blocked=kept" });
+        out("CLI 恢复被拒绝：restart 准入未通过（" + admNow.reasons.join(",") + "）；未重启旧进程，保留当前运行态与风暴历史。请先 memory config --apply 显式设置合法阈值（128≤soft<hard≤8192、hard≤物理内存75%、soft≥启动RSS×1.25）。");
+        process.exit(1);
+      }
       // 1.4.7：旧 GUI 进程可能仍带旧鉴权；显式重启以加载免凭据版本。
       try {
         const raw = JSON.parse(readFileSync(join(dataRoot, "gui.pid"), "utf8"));
         const pid = Number(raw && raw.pid);
+        oldGuiPidForAudit = pid > 0 ? pid : 0;
         if (pid > 0) process.kill(pid, "SIGTERM");
         const bpid = Number(raw && raw.backendPid);
+        oldBackendPidForAudit = bpid > 0 ? bpid : 0;
         if (bpid > 0 && bpid !== pid) process.kill(bpid, "SIGTERM");
       } catch {}
       for (let i = 0; i < 20; i++) {
@@ -2805,6 +2816,22 @@ try {
       }
       cliAudit({ type: "gui.rotate", action: "rotate", agent: "cli", detail: "port=" + portNum });
       if (!flags.json && rotatedProof) out("GUI 凭据已轮换，旧会话已失效");
+    }
+    if (flags.restart) {
+      // P2-7：新后端（网关/后端）/health 就绪后才清空风暴历史并提交恢复审计；不就绪则保留历史并记失败。
+      const histFile = join(dataRoot, "logs", "node-restarts.json");
+      let histBefore = [];
+      try { const a = JSON.parse(readFileSync(histFile, "utf8")); if (Array.isArray(a)) histBefore = a; } catch {}
+      if (await healthy()) {
+        let cleared = false;
+        try { mkdirSync(join(dataRoot, "logs"), { recursive: true }); writeFileSync(histFile, "[]", "utf8"); cleared = true; } catch {}
+        let newGuiPid = 0, newBackendPid = 0;
+        try { const rawNew = JSON.parse(readFileSync(join(dataRoot, "gui.pid"), "utf8")); newGuiPid = Number(rawNew && rawNew.pid) || 0; newBackendPid = Number(rawNew && rawNew.backendPid) || 0; } catch {}
+        cliAudit({ type: "node.restart.recovery-committed", action: "committed", agent: "cli", detail: "actor=cli source=cli-restart oldPid=" + oldGuiPidForAudit + " oldBackendPid=" + oldBackendPidForAudit + " newPid=" + newGuiPid + " newBackendPid=" + newBackendPid + " port=" + portNum + " health=ok blocked=false historyCleared=" + histBefore.length + " cleared=" + cleared });
+      } else {
+        cliAudit({ type: "node.restart.recovery-failed", action: "failed", ok: false, agent: "cli", detail: "actor=cli source=cli-restart reason=health-not-ready oldPid=" + oldGuiPidForAudit + " port=" + portNum + " history=kept count=" + histBefore.length + " blocked=kept" });
+        process.exitCode = 1;
+      }
     }
     if (flags.auth !== true) {
       // 1.4.7：默认免凭据、仅回环；不需要 browser-auth.dat，也不应因缺凭据返回非零。

@@ -1,10 +1,10 @@
-// 1.5.6 B1：预制 P0 基线 v1 写入/替换（用户修改优先；运行时自动规则不覆盖）。
+// 1.5.6 B1：预制 P0 基线 v3 写入/替换（7 条，含 GLM 五问三查；用户修改优先；新增基线键可随版本升级补入）。
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { GOVERNANCE_P0, BASELINE_P0 } from "./governance.mjs";
 
-export const BASELINE_VERSION = 2;
+export const BASELINE_VERSION = 3;
 const MAP = {
   "任务与方案：": "任务完整性：",
   "项目治理与文件：": "项目治理：",
@@ -125,7 +125,9 @@ export async function applyBaseline(mem, { dataDir, now = Date.now(), source = "
       continue;
     }
 
-    if (state.version) {
+    // 新版本 baseline 新增的键（当前 state 版本较旧）在缺失且无 tombstone 时按新增写入；
+    // 当前版本已应用后，再缺失才视为用户删除/归档，记 tombstone 防复活。
+    if (state.version && Number(state.version) >= BASELINE_VERSION) {
       tombstones.add(key);
       result.tombstones.push(key);
       audit.push({ ts: at, action: "tombstone", key, source });

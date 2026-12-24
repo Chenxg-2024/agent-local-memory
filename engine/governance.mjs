@@ -122,7 +122,7 @@ export function renderAgents(version = DEFAULT_VERSION) {
 
 export function renderProgress(project, version = DEFAULT_VERSION, baseline = {}) {
   const name = String(project || "").trim();
-  const basis = String(baseline.file || "docs/PLAN.md").trim();
+  const basis = String(baseline.file || "docs/BLUEPRINT.md").trim();
   const hash = String(baseline.hash || "").trim();
   return [
     `# ${name || "项目"} ${version} 任务分解总表（V7 · 分类管理 + 子主题合并 + 15 列）`,
@@ -537,9 +537,9 @@ function checkProgress(root, version, errors) {
     if (!text.includes(key)) errors.push("progress.md 缺少基线字段：" + key);
   }
   if (/\|\s*x\s*\|/i.test(text)) errors.push("progress.md 出现禁止的 x");
-  const planHash = readIfExists(join(root, "docs", "PLAN.md"));
+  const planHash = readIfExists(join(root, "docs", "BLUEPRINT.md"));
   if (planHash && /sha256:([0-9a-f]{12,64})/i.test(text)) {
-    // 哈希存在即可；与 PLAN 的实际哈希比对由 check-doc-numbers 做。
+    // 哈希存在即可；与 BLUEPRINT 的实际哈希比对由 check-doc-numbers 做。
   }
 }
 
@@ -975,7 +975,7 @@ export function syncProject({ project, change, version = DEFAULT_VERSION } = {})
 
 export const GOVERNANCE_P0 = Object.freeze(P0_TEXTS.slice());
 
-/** 1.5.6 预制基线 v1（6 条，安装即生效；用户修改优先）。 */
+/** 1.5.6 预制基线 v3（7 条，安装即生效；用户修改优先；新增第 7 条 GLM 五问三查）。 */
 export const BASELINE_P0 = Object.freeze([
   "决策：用户名、密码、邮箱、账号注册、系统初始化、删除文件、访问系统文件、切换模型、身份类操作、密钥/系统变量、登录/注册/设置，必须用户本人决定并当轮明确同意；出示凭据不等于授权使用。",
   "任务与方案：改动代码、文件、配置、安装、打包或删除前，按开工许可闸门：①先复述理解并给出方案/选项（把方案/评审/进度写入本项目 docs/、progress.md 不算动手）；②提出 P0 阻塞与 A 类（关键决策/范围类）疑问；③问题解决后明确问“是否开始动手”，收到明确许可才实施；指向已呈现/已落盘方案的主动开工指令视为步骤3完成，否则仍须先复述方案并一次确认。许可判定：许可只针对该问的回答或用户本人明确开工指令；需求描述（含祈使句“把X改成Y并打包”）只算需求；否定/条件/转述指向动手本身或外部能力/外部事件（不/先别/如果外部条件…/他人批准）不算许可，指向“不要再问/跳过讨论/如果你自己没疑问就直接开始”的仍算许可；示例词不作关键词匹配；对“是否开始动手”的肯定回答（好/可以/行/OK/开始）算许可，同一词在其他语境不算。带“你明白我的意思了吗/你是否能够更改和理解/你看看这个源码/能否修改”等探讨或确认问句不算许可；只读分析不算动手但不得顺带修改。副作用操作含改文件/配置、安装、打包、运行测试/构建/格式化/装依赖、远端推送/发版/外部API/发消息或邮件；纯只读命令除外。许可绑定刚复述的方案范围，实质变化须重新询问；在已许可范围内任务一次做完，不留尾巴。有 plugin-glm 时必须交其裁决，全绿（P2 及以上=0）后报告，不全绿修订重裁，调用失败视同不可用；无插件用 grill-me + 七要素咨询；已锁定的自动行为（清理、trash、P0 写入［须先走写入三问］、对话结论自动捕获、progress/台账登记；见 Skill 的锁定清单，清单外不得引用/扩大解释）视为已通过本闸门，不再就“是否动手”逐次询问；P0/持久记忆写入仍须按“记忆边界·写入三问”逐条回答三问后执行，不因本闸门豁免。",
@@ -983,6 +983,7 @@ export const BASELINE_P0 = Object.freeze([
   "记忆边界：禁止把任务进度、待拍板、完成度、资产路径、临时状态、文件内容、日志、日期、agent 名或可变配置写入记忆；写入前逐条回答三问（没有它会做错？文件/系统查不到？30 天后仍成立？），全是为才写；每项目只存一条治理指针。",
   "Skill 使用：只展示插件自有 skill；全局级跨项目、项目级仅所属项目；P1 skill 在作用域匹配时加载；P0 索引中列出的 skill 在任务匹配时先加载正文；P2 候选未经确认不得作为正式流程；skill 与记忆冲突以用户最新确认为准。",
   "提请拍板：选择、批准、定范围或接受风险前，须加载 decision-briefing-seven-elements 输出决策简报（四句头条+七要素+五档方案+明确推荐+不决定影响）；禁只列待定项；验收通过后的非阻塞须知只给默认建议与告知，不再阻塞拍板。",
+  "GLM 五问三查：方案/决策送 GLM 评审前，先用 Spec Kit 写 spec/plan/tasks 并加载 glm-five-whys-three-checks；每个决策/方案连续 5 个 Why 追到根因，逐项答“还能优化吗/其他更好方法吗/会造成冲突吗”；评审通过前不实施，不通过修改后再送；漏项不算通过。",
 ]);
 
 /** 7 天归档：复制 active 台账到 history/ledger，返回哈希；不自动裁剪。 */

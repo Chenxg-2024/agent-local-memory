@@ -1,5 +1,7 @@
 # agent-local-memory 1.5.14
 
+> 2026-12-23 更新：包含 Node 守卫恢复、全局规则「GLM 五问三查」与 P0 预算默认 2700；详见 CHANGELOG。
+
 中文 | [English](README.en.md)
 
 **跨项目本地持久记忆与 Skill 管理，面向多个 agent；OpenCode 为主，支持 Pi / WorkBuddy / Codex / Loomy / Hermes；精准召回、P0–P6 记忆分级（Skill 分层另为 0–9）、动态预算与召回、稳定注入并保住前缀缓存。基于 `opencode-local-memory` 原理升级改造。**

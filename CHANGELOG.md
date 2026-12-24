@@ -16,6 +16,12 @@
 - 需要 Node.js >= 22.5.0；既有 1.5.x 数据布局兼容；`autoCapture=prompt`、`autoConclusion=off` 默认保持不变；全局只保留 P0；公开源码仓不含运行时、模型、Rust 二进制、私有技能和内部文档。
 ## 1.5.13（2026-12-19）
 
+
+### 2026-12-23：Node 守卫恢复、全局规则「GLM 五问三查」与测试质量整改
+- **Node 内存守卫**：`restart` 模式缺显式阈值或阈值不合理时本次运行降级 `warn-only` 并告警/审计（不改写配置）；新增受控恢复端点 `POST /api/node-guard/recover` 与 GUI 恢复按钮、`dryRun` 演练；默认阈值 1024/2048；新增 `#node-guard-recovery` 说明。
+- **全局规则**：P0 基线新增「GLM 五问三查」（Spec Kit 前置、每决策 5 个 Why + 三问、通过前不实施、不通过重送、漏项不算通过）；builtin P0 技能 `glm-five-whys-three-checks`，仅触发词 `GLM 五问三查`/`五问三查` 完整短语；P0 预算默认 2700（可编辑 `p0BudgetTokens`，范围 200–20000）。
+- **质量与回归**：CLI 恢复兜底与健康后清历史、GUI 恢复按钮 DOM+HTTP 双层测试、连续 3 次全量回归 176/176 PASS；完整交付与验证以仓库发布记录为准。
+
 ### 2026-12-21：提请拍板 P0 / 新装首启自动闸门 / plugin-glm 隔离传播补测
 - **提请拍板 P0 与技能**：全局 P0 新增第 6 条「提请拍板」（需要选择、批准、定范围或接受风险前加载 `decision-briefing-seven-elements` 并输出四句头条+七要素+五档方案+明确推荐+不决定影响；禁止只列待定项；验收通过后的非阻塞须知只给默认建议与告知、不再阻塞拍板）；`decision-briefing-seven-elements` 成为内置 P0 技能（含 `references/REFERENCE.md`，description 单行可解析）；开工许可闸门与三份门禁技能同步该规则；P0 基线压缩为 1187/1200 tokens（余量 13）。
 - **新装首启自动闸门**：`install.ps1` 仅全新安装且无既有记忆数据时写 `node-auto-gate-pending.json`；`engine/gui-server.mjs` 增加 `nodeGuard.autoGate`，先 30s 稳定等待再 30s 观察窗，RSS 低于 `nodeMemorySoftMB`、事件循环 P95≤50ms、无硬线告警时先持久化 `nodeMemoryRestartMode=restart` 再原子写 `node-auto-gate.json`（`passed`）并审计 `node.restart.gate-start`/`gate-passed`；失败保持 `warn-only`、最多 3 次有限重试后 `failed-terminal`；升级/既有安装豁免，显式配置优先，`passed` 缺配置时重跑；四个测试钩子仅在 `AGENT_MEMORY_TEST=1` 生效；`tests/node-governance.mjs` 自动闸门用例扩展并独占串行，`tests/install-duplicate.mjs` 断言新装写 pending，`tests/node-policy.mjs` 断言写入顺序。

@@ -33,7 +33,7 @@ const stopOnlyMissing = { ...manifest, pauseMode: "stop-only", pauseLevel: "A" }
 const so1 = conf.validateManifestV14(stopOnlyMissing);
 check("stop-only 缺 queue.persistence 被拒", so1.ok === false && so1.blockers.some((b) => b.code === "queue-persistence-missing"), JSON.stringify(so1.blockers));
 const stopOnlyOk = { ...stopOnlyMissing, queue: { persistence: { path: "output/queue.json", format: "json" } } };
-const so2 = conf.validateManifestV14(stopOnlyOk);
+const so2 = conf.validateManifestV14(stopOnlyOk, { profile: "local" });
 check("stop-only 带合法 queue.persistence 通过", so2.ok === true, JSON.stringify(so2.blockers));
 const shellBad = { ...manifest, lifecycle: { ...manifest.lifecycle, pause: { ...manifest.lifecycle.pause, command: "cmd.exe" } } };
 const sb = conf.validateManifestV14(shellBad);

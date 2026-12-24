@@ -20,7 +20,7 @@ import { VERSION } from "./version.mjs";
 import { resolveDataDir } from "./paths.mjs";
 import { holdAlmQueue, releaseAlmQueue, drainAlmQueue } from "./alm-task-queue.mjs";
 import { verifyTicketRecord, validatePluginStatic, persistTicket, ticketHmac, appendMcpAudit } from "./mcp-admission.mjs";
-import { manifestHashOf, computeTreeHash, scriptCandidates as standardScriptCandidates } from "./mcp-manifest-v14.mjs";
+import { manifestHashOf, computeTreeHash, scriptCandidates as standardScriptCandidates, buildExecutionPlan, materializeExecutionPlan, validateRuntimePaths } from "./mcp-manifest-v14.mjs";
 
 const MCP_LOG_MAX_BYTES = 1024 * 1024;
 const MCP_LOG_KEEP = 3;
@@ -496,7 +496,7 @@ export function detectPlugin(dir) {
   } else if (!manifest.lifecycle.stop && existsSync(startBat)) {
     manifest.lifecycle.stop = { command: "cmd.exe", args: ["/c", "scripts\\start.bat", "-stop"], cwd: ".", timeoutMs: 30000, sha256: hashFile(startBat) };
   }
-  // 运行时保留清单（v1.5.1 通用）：默认 config.json + output；允许任意清单声明的安全相对路径（不再按插件 id 特判）。
+  // 运行时保留清单（A3/B4）：数据白名单 + 禁止源码/清单/已声明脚本顶层；与 validateManifestFull 同源。
   let runtimePaths = ["config.json", "output"];
   if (Array.isArray(declared.runtimePaths)) {
     const vals = [];
@@ -504,25 +504,27 @@ export function detectPlugin(dir) {
       const rel = safeRelativePath(sourceDir, rp, "mcp-plugin.json runtimePaths");
       if (!vals.includes(rel)) vals.push(rel);
     }
-    if (vals.length) runtimePaths = vals;
+    if (vals.length) {
+      const rpProbe = { lifecycle: manifest.lifecycle, installer: declared.installer, skill: manifest.skill };
+      const rpRes = validateRuntimePaths(vals, rpProbe, { sourceDir });
+      if (!rpRes.ok) throw new Error(rpRes.blockers.map((b) => b.message).join("; "));
+      runtimePaths = rpRes.rps;
+    }
   }
   manifest.runtimePaths = runtimePaths;
   if (declared.installer && typeof declared.installer === "object" && Array.isArray(declared.installer.args)) {
-    var instCands = installerScriptCandidates(declared.installer);
-    for (const c of instCands) safeRelativePath(sourceDir, c, "installer 脚本");
-    var scriptArg = instCands.find((c) => existsSync(join(sourceDir, c))) || "";
-    var declaredSha = typeof declared.installer.sha256 === "string" ? declared.installer.sha256.toLowerCase() : "";
-    if (declaredSha && !/^[a-f0-9]{64}$/.test(declaredSha)) throw new Error("installer.sha256 必须为 64 位十六进制");
-    var actualSha = scriptArg ? hashFile(join(sourceDir, scriptArg)) : "";
-    if (declaredSha && !actualSha) throw new Error("installer.sha256 已声明但未找到可校验的安装脚本文件");
-    if (declaredSha && actualSha && declaredSha !== actualSha) throw new Error("installer.sha256 与安装脚本实际哈希不一致");
-    manifest.installer = {
+    const declaredInst = {
       command: declared.installer.command || "powershell.exe",
       args: declared.installer.args.map((a) => String(a)),
       cwd: declared.installer.cwd || ".",
       timeoutMs: Number.isFinite(Number(declared.installer.timeoutMs)) ? Number(declared.installer.timeoutMs) : 180000,
-      ...(declaredSha ? { sha256: declaredSha } : {}),
+      ...(typeof declared.installer.sha256 === "string" ? { sha256: declared.installer.sha256.toLowerCase() } : {}),
     };
+    var declaredSha = typeof declared.installer.sha256 === "string" ? declared.installer.sha256.toLowerCase() : "";
+    if (declaredSha && !/^[a-f0-9]{64}$/.test(declaredSha)) throw new Error("installer.sha256 必须为 64 位十六进制");
+    const instPlan = buildExecutionPlan(declaredInst, { kind: "installer", root: sourceDir, label: "installer" });
+    if (!instPlan.ok) throw new Error("installer 声明未通过执行计划校验：" + instPlan.blockers.map((b) => b.message).join("; "));
+    manifest.installer = declaredInst;
   } else {
     const installerPs1 = join(sourceDir, "install.ps1");
     if (glmCompat && existsSync(installerPs1)) {
@@ -939,16 +941,31 @@ async function forceStopOwnedJob(dataDir, id, entry, target, pauseWanted, cause 
   return { ok: true, pids: t.pids || [] };
 }
 
+function lifecycleRequireSha(entry) {
+  const ad = entry && entry.admission;
+  return !!(ad && ad.profile === "official" && ad.carryOverOnly !== true);
+}
+function plannedStepExecution(entry, step, kind, label, requireSha) {
+  const pr = buildExecutionPlan(step || {}, { kind, root: (entry && entry.sourceDir) || "", label, requireSha: !!requireSha });
+  if (!pr.ok) return { ok: false, error: (pr.blockers || []).map((b) => b.message).join("; "), blockers: pr.blockers || [] };
+  const mt = materializeExecutionPlan(pr.plan);
+  if (!mt.ok) return { ok: false, error: String(mt.error || "无法物化执行计划"), blockers: [] };
+  return { ok: true, command: mt.command, args: mt.args };
+}
 function runLifecycle(entry, step, options = {}) {
-  const limit = Math.max(1000, Number(options.maxTimeoutMs) || Math.max(2000, Number(step.timeoutMs) || 30000));
+  const original = step && typeof step === "object" ? step : {};
+  const limit = Math.max(1000, Number(options.maxTimeoutMs) || Math.max(2000, Number(original.timeoutMs) || 30000));
+  const planned = plannedStepExecution(entry, original, "lifecycle", "lifecycle", lifecycleRequireSha(entry));
+  if (!planned.ok) return Promise.resolve({ ok: false, error: "生命周期命令/参数未通过安全校验：" + String(planned.error || ""), blockers: planned.blockers || [] });
+  const safeStep = { ...original, command: planned.command, args: planned.args || [] };
   if (rustLifecycleReady()) {
     const envObj = options.managedEnv === false ? null : buildManagedEnv({ home: options.home || homedir(), dataDir: options.dataDir || "", target: entry.sourceDir || "", lifecycle: true, extraEnv: options.extraEnv || null });
-    return runRustLifecycle(entry, step, "run", limit, options.dataDir, envObj);
+    return runRustLifecycle(entry, safeStep, "run", limit, options.dataDir, envObj);
   }
   return new Promise((finish) => {
     try {
       const childOpts = {
-        cwd: resolve(entry.sourceDir, step.cwd || "."),
+        cwd: resolve(entry.sourceDir, safeStep.cwd || "."),
         windowsHide: true,
         stdio: "ignore",
       };
@@ -958,12 +975,12 @@ function runLifecycle(entry, step, options = {}) {
         const target = entry.sourceDir || "";
         childOpts["e" + "nv"] = buildManagedEnv({ home, dataDir, target, lifecycle: true, extraEnv: options.extraEnv || null });
       }
-      const child = spawn(step.command || "cmd.exe", step.args || [], childOpts);
-      const limit = Math.max(1000, Number(options.maxTimeoutMs) || Math.max(2000, Number(step.timeoutMs) || 30000));
+      const child = spawn(safeStep.command, safeStep.args || [], childOpts);
+      const childLimit = Math.max(1000, Number(options.maxTimeoutMs) || Math.max(2000, Number(original.timeoutMs) || 30000));
       const timer = setTimeout(() => {
         try { child.kill(); } catch {}
         finish({ ok: false, error: "lifecycle 超时", timeout: true });
-      }, limit);
+      }, childLimit);
       child.on("exit", (code) => { clearTimeout(timer); finish({ ok: code === 0, code }); });
       child.on("error", (e) => { clearTimeout(timer); finish({ ok: false, error: String(e.message || e) }); });
     } catch (err) {
@@ -2163,7 +2180,8 @@ function buildManagedEnv({ home, dataDir, target, lifecycle = false, extraEnv = 
 }
 function runtimePathsFor(manifest, id) {
   if (manifest && Array.isArray(manifest.runtimePaths) && manifest.runtimePaths.length) {
-    return manifest.runtimePaths.filter((p) => typeof p === "string" && p && !/^(?:[A-Za-z]:|[\\/]|~)/.test(p) && !/(^|[\\/])\.\.([\\/]|$)/.test(p));
+    const rp = validateRuntimePaths(manifest.runtimePaths, manifest, {});
+    return rp.ok ? rp.rps : ["config.json", "output"];
   }
   return ["config.json", "output"];
 }
@@ -2505,26 +2523,18 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
       const inst = manifest.installer;
       const instArgs = [...(inst.args || [])];
       if (glmCompat && !instArgs.includes("-Managed")) instArgs.push("-Managed");
-      const instCands = installerScriptCandidates({ command: inst.command, args: instArgs });
-      const instScript = instCands.find((c) => existsSync(join(target, c))) || "";
-      if (instScript) {
-        const p = resolve(target, String(instScript));
-        let st = null;
-        try { st = statSync(p); } catch {}
-        if (!st || !st.isFile()) throw new Error("安装器脚本不存在或不是普通文件：" + instScript);
-      }
       try {
+        const requireSha = !!(compliance && compliance.state === "admitted");
+        const pr = buildExecutionPlan({ ...inst, args: instArgs }, { kind: "installer", root: target, label: "installer", requireSha });
+        if (!pr.ok) throw new Error("安装器执行计划未通过标准校验：" + (pr.blockers || []).map((b) => b.message).join("; "));
+        const mt = materializeExecutionPlan(pr.plan);
+        if (!mt.ok) throw new Error("安装器执行计划无法解析受控入口：" + String(mt.error || ""));
         const spawnOpts = {
           cwd: resolve(target, inst.cwd || "."),
           timeoutMs: Math.max(200, Math.min(600000, Number(inst.timeoutMs) || 180000)),
         };
         const managedEnv = buildManagedEnv({ home, dataDir: resolveDataDir(dataDir), target, lifecycle: false, extraEnv: options.installerProcess });
-        let instCmd = String(inst.command || "powershell.exe");
-        try {
-          const rel = instCmd.replace(/\\/g, "/");
-          if (safeRelativePath(target, rel, "installer.command") && existsSync(join(target, rel))) instCmd = join(target, rel);
-        } catch {}
-        const rr = await runInstallerProcess(instCmd, instArgs, { cwd: spawnOpts.cwd, envObj: managedEnv, timeoutMs: spawnOpts.timeoutMs });
+        const rr = await runInstallerProcess(mt.command, mt.args, { cwd: spawnOpts.cwd, envObj: managedEnv, timeoutMs: spawnOpts.timeoutMs });
         const redacted = (redactText(String(rr.out || ""), "balanced") || {}).text || "";
         installerResult = { ok: rr.ok === true, status: rr.status, ...(rr.error ? { error: rr.error } : {}), output: redacted.slice(-4000) };
         log(dataDir, "installer " + id + (rr.ok ? " exit=" + rr.status : " failed=" + (rr.error || ("exit=" + rr.status))));

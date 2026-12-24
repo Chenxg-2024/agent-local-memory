@@ -62,10 +62,12 @@ function generic(token) {
 export function scoreSkill(prompt, skill, { strict = true } = {}) {
   const pNorm = normalize(prompt);
   if (!pNorm) return { score: 0, signals: [] };
+  const pCompact = pNorm.replace(/\s+/g, "");
   const pTokens = new Set(tokensOf(prompt));
   const used = new Set();
   let score = 0;
   let triggerSignal = false;
+  let exactSignal = false;
   for (const raw of skill.triggers || []) {
     const tr = normalize(raw);
     if (!tr) continue;
@@ -84,12 +86,16 @@ export function scoreSkill(prompt, skill, { strict = true } = {}) {
       score -= 1;
       continue;
     }
+    // 用户只输入完整触发词（如“GLM 五问三查”“五问三查”）时，触发词本身即第二信号；
+    // 仅对长度≥4的完整短语生效，避免“部署”这类单词/泛化词单独注入（保留原防误触语义）。
+    if (tr.length >= 4 && (pNorm === tr || pCompact === tr.replace(/\s+/g, "")) && !bigrams(tr).some((b) => generic(b))) exactSignal = true;
     for (const b of tokensOf(tr)) used.add(b);
     score += hit;
     triggerSignal = true;
   }
   const signals = new Set();
   if (triggerSignal) signals.add("trigger");
+  if (exactSignal) signals.add("exact");
   const name = normalize(skill.name);
   if (name && (pTokens.has(name) || (name.length >= 2 && pNorm.includes(name)))) {
     score += 2;
