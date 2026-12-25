@@ -1,3 +1,21 @@
+## 1.5.14（2026-12-25：1.5.14-fixed r2 完整菜单与安装器全量加固；基础版本 1.5.14，releaseLabel `1.5.14-fixed-r2`）
+
+在 1.5.14-fixed r1 基础上完成安装器全面诊断与加固（菜单入口、10 项缺口、静态门禁、真实安装回归）；记忆引擎/数据格式不变：
+- **主菜单入口**：新增 `scripts/install.cmd`（GBK + CRLF，双击可用）：1 安装/升级、2 修复/补装（`-UpgradeOnly`）、3 状态检查（只读 `change-gate --runtime`）、4 卸载（确认后 `uninstall.ps1 -Only all`）、5 退出；支持 `/help`、`/status`。菜单 1 = OpenCode（默认）…7 = 全部检测到的宿主；手动默认目标与 `-Yes`/非交互默认统一为 `opencode`（`project-meta.json` `defaults.target="opencode"`）；`install.sh` 菜单/默认同步（1 OpenCode（默认）…7 全部，`--loomy-root` 新参数）。
+- **版本标识**：横幅/版本行、运行时 `runtime.json`、`~/.config/agent-local-memory/runtime.json` 与 `~/.agent-memory/runtime.json`（`Save-RuntimePointer` 同批刷新）、`install-state.json`、便携 `runtime.json`、pending-replace 写入 `releaseLabel=1.5.14-fixed-r2`；`runtime.json` 保留 `version` 供版本比对并新增 `releaseLabel`；GUI health、WorkBuddy `plugin.json` 的 `version` 与三段版本号比对仍用 `1.5.14`。
+- **D1 回滚完整**：`Restore-RuntimeBackup` 按 `<备份>\_meta.json` 清单还原 `engine/gui/skills/adapters/tests/tools/licenses` 与全部包根文件，先清空目录再还原（清除新版新增文件），并恢复 `runtime\node-run.cmd`、`runtime\system-node.json`；首次安装失败直接移除新建运行时。
+- **D2 宿主清理后移**：重复插件/旧插件/旧 skill/Codex 旧 MCP 清理移到共享运行时安装+校验通过（提交点）之后；复制/校验阶段失败只回滚运行时、宿主保持原样；`Disable-DuplicatePlugins` 同时保留共享运行时与目标 OpenCode 插件入口两处合法路径；新增 trap 回滚；WAL 失败保留新包 + install-state（提交点语义）。
+- **D3 Codex 旧 MCP 受控**：`Remove-CodexLegacyMcp` 函数内与调用方双重受“停用旧版本”选择控制；选“保留旧版”时不停用旧插件/旧 skill、不移除 Codex 旧 MCP。
+- **D4 GUI PID 身份校验**：`Test-AgentMemoryGuiProcess` 按命令行确认 PID 仍是 agent-memory GUI（仅认 `gui-server.mjs` 或 `cli.mjs`+`gui` 参数）；`gui.pid` 与端口 owner 都校验；读不到命令行的 PID 宁可不杀，避免 PID 复用误杀无关进程。
+- **D5 占用判断**：`Ask-CloseHost` 在共享运行时位于 OpenCode 插件目录（或包本身在 plugins 目录）时，即使目标是 Codex/WorkBuddy/Pi/Loomy 也检查 OpenCode 占用。
+- **D6 预检扩展**：安装前只读预检覆盖 Codex `hooks.json`、WorkBuddy `settings.json`、Pi `mcp.json`、Loomy `opencode.json`（`C:\Users\Public\Loomy\*\opencode\opencode.json` 与 `~/.local/share/loomy`、`~/.config/loomy-opencode`、`~/.config/loomy`，同时覆盖根布局 `<root>\opencode.json` 与子目录布局 `<root>\opencode\opencode.json`）；JSON 损坏或顶层非对象 → `[fail] … 配置预检失败，安装中止（未写盘）` exit 1；Codex `config.toml` 在 `-WithMcp` 时只查 UTF-8 可读；`-DryRun` 同样预检；`install.sh` 同步（含 `preflight_json` 与 trap 回滚）。
+- **D9 完整性校验分级**：关键文件哈希不一致、manifest 关键缺失、自包含关键缺失、OpenCode 插件关键缺失升级为 `throw`（附备份路径）；包外旧文件/泄漏引用保留 `[非阻断警告]`；同时修复源码仓布局 README 解析（`docs\<版本>-README-中文.md`/`-README.en.md`）与任意目标宿主运行时构建串注入。
+- **静态门禁**：新增 `tools/check-ps-vars.mjs`（Windows PowerShell AST 未定义变量 + 语法错误检查；自动变量白名单、`# ps-vars: ignore`、`--file`/`--json`），接入 `change-gate.mjs` 3.5 节（quick/full）；新增 `tests/ps-vars.mjs`（正例/未定义/语法错误/ignore/全仓扫描）。
+- **真实回归**：新增 `tests/install-r2.mjs`（WorkBuddy `-WithMcp` 插件清单/技能、Loomy 真实配置写入与备份、预检负例零写盘、DisableOld=false 保留/true 清理、GUI PID 守卫、后置校验失败完整回滚、WAL 失败提交点语义、`install.cmd` 结构与 `/help` 实测）；`tests/install-smoke.mjs` 对齐 opencode 默认/向导 `[1]`/releaseLabel/新预检；`tests/run-all.mjs` 注册 `ps-vars`、`install-r2`；`docs/BLUEPRINT.md` 矩阵新增 T330/T331。
+- **适配器**：`adapters/pi/install.ps1`、`adapters/loomy/install.ps1` 写 JSON/SKILL 统一 UTF-8 无 BOM。
+- **GLM 复核整改（第一轮 P2=5 → 全部关闭；第二轮 P2=1 → 已关闭）**：第一轮：① D4 删除 “agent-memory”+“gui” 宽匹配并补无关进程负例；② Loomy 预检覆盖根布局并补负例；③ `install.sh --upgrade-only` 也先备份并可回滚；④ `install.sh` WAL 通过即提交、最终交付校验失败保留新运行时（与 Windows 对齐）；⑤ `install.cmd /status` 改用系统 PowerShell 绝对路径 + 运行时自带 `node.exe`（PATH 无 node 仍可用）。第二轮：`install.sh --upgrade-only` 与 Windows `-UpgradeOnly` 一致，跳过全部宿主注册（OpenCode 软链、Codex/WorkBuddy hook、Pi/Loomy/Hermes 适配器），只刷新运行时/入口/指针/bin。顺手修 P3：`Restore-RuntimeBackup` 还原隐藏文件并清理源码仓新增 `install.cmd`；`Remove-CodexLegacyMcp` 连同安装器注释行一起移除（含 count=1 边界）；Loomy 公共路径扫描双布局；`install.cmd` 保留退出码 2；`change-gate` README 中文别名；`docs/README.md` 与版本化终稿对齐；`change-gate --full` 内部全量固定 `--concurrency 4 --timeout 120` 降抖。
+- **交付**：安装包 `output/agent-local-memory-1.5.14-fixed-r2-20261225.zip`；公开仓同步 tag `v1.5.14-fixed-r2`。
+
 ## 1.5.14（2026-12-24：1.5.14-fixed r1 缺陷修复；基础版本 1.5.14，releaseLabel `1.5.14-fixed-r1`）
 
 按《agent-local-memory 1.5.14 安装与评审报告》（D1–D10）修复并重建运行时/安装包：

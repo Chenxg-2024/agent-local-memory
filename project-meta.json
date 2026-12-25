@@ -3,7 +3,7 @@
   "name": "agent-local-memory",
   "product": "agent-memory",
   "version": "1.5.14",
-  "releaseLabel": "1.5.14-fixed-r1",
+  "releaseLabel": "1.5.14-fixed-r2",
   "description": "Cross-agent persistent memory for OpenCode / Codex / WorkBuddy / Pi / Loomy / Hermes",
   "agents": [
     "opencode",
@@ -14,7 +14,7 @@
     "hermes"
   ],
   "defaults": {
-    "target": "all",
+    "target": "opencode",
     "withMcp": false,
     "disableOld": true,
     "guiPort": 8784,

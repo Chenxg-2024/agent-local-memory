@@ -66,7 +66,11 @@ if (-not $RuntimeVersion) {
   exit 2
 }
 $ProductName = if ($Meta -and $Meta.product) { [string]$Meta.product } else { "agent-memory" }
-$DefaultTarget = if ($Meta -and $Meta.defaults -and $Meta.defaults.target) { [string]$Meta.defaults.target } else { "all" }
+# 1.5.14-fixed r2（D8）：releaseLabel 用于横幅/版本显示/标记文件；GUI health 与三段版本号比对仍用 $RuntimeVersion。
+$ReleaseLabel = if ($Meta -and $Meta.releaseLabel) { [string]$Meta.releaseLabel } else { $RuntimeVersion }
+# 1.5.14-fixed r2：手动安装默认目标改回 OpenCode（交互直接回车 = 1 = OpenCode；-Yes/非交互同）。
+$DefaultTarget = if ($Meta -and $Meta.defaults -and $Meta.defaults.target) { [string]$Meta.defaults.target } else { "opencode" }
+if ($DefaultTarget -notin @("opencode", "codex", "workbuddy", "pi", "loomy", "hermes", "all")) { $DefaultTarget = "opencode" }
 $DefaultWithMcp = [bool]($Meta -and $Meta.defaults -and $Meta.defaults.withMcp)
 $DefaultDisableOld = if ($Meta -and $Meta.defaults -and $null -ne $Meta.defaults.disableOld) { [bool]$Meta.defaults.disableOld } else { $true }
 $AgentOrder = if ($Meta -and $Meta.agents) { @($Meta.agents) } else { @("opencode", "codex", "workbuddy", "pi", "loomy", "hermes") }
@@ -86,6 +90,8 @@ $script:HardSkipHosts = @()
 $script:StepCount = 0
 $script:LastBackupPath = ""
 $script:PendingReplace = @()
+$script:InRuntimeInstall = $false
+$script:RuntimeRestored = $false
 
 # ── 0. Node 选择：1.5.11-fixed 系统 Node ≥22.5 优先，包内 node.exe 兜底 ──
 $BundledNode = Join-Path $Pkg "runtime\win32-x64\node.exe"
@@ -280,7 +286,8 @@ function Start-InstallLog {
   }
 }
 
-Write-Host ("=== " + $ProductName + " " + $RuntimeVersion + " 安装器 ===")
+$BannerVersion = if ($ReleaseLabel -ne $RuntimeVersion) { $ReleaseLabel + "（基础 " + $RuntimeVersion + "）" } else { $ReleaseLabel }
+Write-Host ("=== " + $ProductName + " " + $BannerVersion + " 安装器 ===")
 Write-Host "包目录: $Pkg"
 
 $nodeCmd = if ($NodeExe -ne "node") { Get-Item $NodeExe } else { Get-Command node -ErrorAction SilentlyContinue }
@@ -293,9 +300,9 @@ if (-not (Test-NodeSupported ([string]$nodeVersion))) {
 }
 Write-Host ("Node:   v" + $nodeVersion + $(if ($UsingSystemNode) { "（系统：" + $SystemNodePath + "）" } elseif ($NodeExe -ne "node") { "（包内）" } else { "（PATH）" }))
 
-# ── 目标宿主：-Yes 直接默认；无 -Target 时进入交互选择（直接回车 = 默认 all） ──
+# ── 目标宿主：-Yes 直接默认；无 -Target 时进入交互选择（直接回车 = 默认 1 = OpenCode 主 agent） ──
 $HostLabels = @{
-  opencode  = "OpenCode（主 agent）"
+  opencode  = "OpenCode（默认）"
   codex     = "Codex"
   workbuddy = "WorkBuddy"
   pi        = "Pi"
@@ -360,7 +367,8 @@ if (-not $Yes -and -not $UpgradeOnly) {
   $script:DisableOld = $oldAnswer -notmatch '^(n|no|false|0|否)$'
 }
 Write-Host ("目标:   " + $Target + $(if ($DryRun) { " (DryRun)" } else { "" }))
-Write-Host ("版本:   v" + $RuntimeVersion)
+$VersionLine = if ($ReleaseLabel -ne $RuntimeVersion) { "v" + $ReleaseLabel + "（基础 " + $RuntimeVersion + "）" } else { "v" + $ReleaseLabel }
+Write-Host ("版本:   " + $VersionLine)
 Write-Host ("MCP:    " + $(if ($WithMcp) { "启用" } else { "不启用（hook 优先）" }))
 Write-Host ("旧版本: " + $(if ($script:DisableOld) { "停用并归档" } else { "保留" }))
 
@@ -368,9 +376,42 @@ Start-InstallLog
 if ($script:LogPath) { Write-Host ("日志:   " + $script:LogPath) }
 
 # 1.5.10：安装前配置预检（只读）。损坏/结构异常时整体中止，避免“先装一半再失败”的混合状态。
+# 1.5.14-fixed r2（D6）：覆盖 Codex hooks.json / WorkBuddy settings.json / Pi mcp.json / Loomy opencode.json；
+# Codex config.toml（-WithMcp 时追加）只查 UTF-8 可读，不做严格 TOML 解析（避免误杀真实配置）。
 $preflightConfigs = @()
 if ($Target -eq "all" -or $Target -eq "codex") { $preflightConfigs += [pscustomobject]@{ host = "Codex"; path = (Join-Path $HomeDir ".codex\hooks.json") } }
 if ($Target -eq "all" -or $Target -eq "workbuddy") { $preflightConfigs += [pscustomobject]@{ host = "WorkBuddy"; path = (Join-Path $HomeDir ".workbuddy\settings.json") } }
+if ($Target -eq "all" -or $Target -eq "pi") { $preflightConfigs += [pscustomobject]@{ host = "Pi"; path = (Join-Path $HomeDir ".pi\agent\mcp.json") } }
+if ($Target -eq "all" -or $Target -eq "loomy") {
+  $loomyPreflightRoots = @()
+  if ($LoomyRoot) {
+    $loomyPreflightRoots += $LoomyRoot
+  } else {
+    $loomyPublic = "C:\Users\Public\Loomy"
+    if (Test-Path -LiteralPath $loomyPublic) {
+      try {
+        Get-ChildItem -LiteralPath $loomyPublic -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+          # 1.5.14-fixed r2（GLM r2 复核 P3）：公共路径同时接受子目录布局与根布局。
+          if ((Test-Path -LiteralPath (Join-Path $_.FullName "opencode\opencode.json")) -or (Test-Path -LiteralPath (Join-Path $_.FullName "opencode.json"))) { $loomyPreflightRoots += $_.FullName }
+        }
+      } catch {}
+    }
+    foreach ($candidate in @(
+        (Join-Path $HomeDir ".local\share\loomy"),
+        (Join-Path $HomeDir ".config\loomy-opencode"),
+        (Join-Path $HomeDir ".config\loomy")
+      )) {
+      if ((Test-Path -LiteralPath (Join-Path $candidate "opencode.json")) -or (Test-Path -LiteralPath (Join-Path $candidate "opencode\opencode.json"))) { $loomyPreflightRoots += $candidate }
+    }
+  }
+  foreach ($lr in @($loomyPreflightRoots | Select-Object -Unique)) {
+    # 1.5.14-fixed r2（GLM r2 复核 P2-2）：Loomy 根布局（<root>\opencode.json）与子目录布局（<root>\opencode\opencode.json）都预检。
+    foreach ($lrRel in @("opencode\opencode.json", "opencode.json")) {
+      $lrCfg = Join-Path $lr $lrRel
+      if (Test-Path -LiteralPath $lrCfg) { $preflightConfigs += [pscustomobject]@{ host = "Loomy"; path = $lrCfg } }
+    }
+  }
+}
 foreach ($cfg in $preflightConfigs) {
   if (-not (Test-Path -LiteralPath $cfg.path)) { continue }
   try {
@@ -380,6 +421,17 @@ foreach ($cfg in $preflightConfigs) {
   } catch {
     Write-Host ("[fail] " + $cfg.host + " 配置预检失败，安装中止（未写盘）：" + $cfg.path + " :: " + $_.Exception.Message) -ForegroundColor Red
     exit 1
+  }
+}
+if ($WithMcp -and ($Target -eq "all" -or $Target -eq "codex")) {
+  $codexToml = Join-Path $HomeDir ".codex\config.toml"
+  if (Test-Path -LiteralPath $codexToml) {
+    try {
+      [void][IO.File]::ReadAllText($codexToml, [Text.Encoding]::UTF8)
+    } catch {
+      Write-Host ("[fail] Codex 配置预检失败（config.toml 不可读），安装中止（未写盘）：" + $codexToml + " :: " + $_.Exception.Message) -ForegroundColor Red
+      exit 1
+    }
   }
 }
 
@@ -476,11 +528,19 @@ function Get-InstalledPluginEntries {
   return @($entries | Sort-Object entry -Unique)
 }
 
-function Disable-DuplicatePlugins([string]$canonical) {
+function Disable-DuplicatePlugins([string]$canonical, [string]$alsoKeep = "") {
   $entries = @(Get-InstalledPluginEntries)
   # 路径归一化后比较：$SharedRuntime 可能是正斜杠形态，Get-ChildItem 给反斜杠，直比会误判主目录为重复。
-  $canonNorm = ([IO.Path]::GetFullPath($canonical)).TrimEnd('\').ToLowerInvariant()
-  $dups = @($entries | Where-Object { ([IO.Path]::GetFullPath($_.dir)).TrimEnd('\').ToLowerInvariant() -ne $canonNorm })
+  # 1.5.14-fixed r2：支持同时保留共享运行时与目标 OpenCode 插件入口两处合法路径。
+  $keepPaths = @{}
+  foreach ($k in @($canonical, $alsoKeep)) {
+    if (-not $k) { continue }
+    try { $keepPaths[([IO.Path]::GetFullPath($k)).TrimEnd('\').ToLowerInvariant()] = $true } catch {}
+  }
+  $dups = @($entries | Where-Object {
+      $key = ([IO.Path]::GetFullPath($_.dir)).TrimEnd('\').ToLowerInvariant()
+      -not $keepPaths.ContainsKey($key)
+    })
   if (-not $dups.Count) {
     Write-Ok ("插件入口唯一（" + $entries.Count + " 个，全部指向 " + $canonical + "）")
     return
@@ -658,13 +718,19 @@ function Save-RuntimePointer {
   New-Item -ItemType Directory -Force -Path (Split-Path $PointerFile) | Out-Null
   $marker = Join-Path $SharedRuntime "runtime.json"
   $obj = [pscustomobject]@{
-    version   = $RuntimeVersion
-    host      = $Target
-    updatedAt = (Get-Date).ToString("o")
-    path      = $SharedRuntime
+    version      = $RuntimeVersion
+    releaseLabel = $ReleaseLabel
+    host         = $Target
+    updatedAt    = (Get-Date).ToString("o")
+    path         = $SharedRuntime
   }
   Write-Utf8NoBom $marker (ConvertTo-JsonText $obj)
-  Write-Utf8NoBom $PointerFile (ConvertTo-JsonText ([pscustomobject]@{ version = $RuntimeVersion; path = $SharedRuntime }))
+  Write-Utf8NoBom $PointerFile (ConvertTo-JsonText ([pscustomobject]@{ version = $RuntimeVersion; releaseLabel = $ReleaseLabel; path = $SharedRuntime }))
+  # 1.5.14-fixed r2（D8）：便携指针 ~/.agent-memory/runtime.json 与 .config 指针同批刷新（hook-launcher 优先读它）；
+  # 否则仅安装 OpenCode 时该指针会停在旧版本且缺 releaseLabel。
+  $hookPointer = Join-Path $HomeDir ".agent-memory\runtime.json"
+  New-Item -ItemType Directory -Force -Path (Split-Path $hookPointer) | Out-Null
+  Write-Utf8NoBom $hookPointer (ConvertTo-JsonText ([pscustomobject]@{ version = $RuntimeVersion; releaseLabel = $ReleaseLabel; path = $SharedRuntime; updatedAt = (Get-Date).ToString("o") }))
 }
 
 trap {
@@ -672,6 +738,11 @@ trap {
   Write-Host ("[fail] " + $_.Exception.Message) -ForegroundColor Red
   Write-Log "ERROR" "fail" $_.Exception.Message ($_.ScriptStackTrace)
   Write-Log "ERROR" "summary" ("ok=" + $script:OkCount + " warn=" + $script:WarnCount + " err=1") ""
+  # 1.5.14-fixed r2（D1/D2）：运行时安装尚未提交即失败时自动回滚运行时备份；
+  # 宿主清理批次已后移到运行时校验通过之后，因此此时宿主环境未改动。
+  if ($script:InRuntimeInstall -and -not $script:RuntimeRestored -and $script:LastBackupPath -and (Get-Command Restore-RuntimeBackup -ErrorAction SilentlyContinue)) {
+    try { Restore-RuntimeBackup | Out-Null } catch {}
+  }
   if ($script:LastBackupPath) { Write-Host ("可回滚备份: " + $script:LastBackupPath) }
   if ($script:LogPath) { Write-Host ("日志: " + $script:LogPath) }
   exit 1
@@ -708,8 +779,8 @@ function Get-NormalizedSha256([string]$path) {
 function Write-Dry([string]$text) { Write-Host ("[dry ] " + $text); Write-Log "DEBUG" "plan" $text "" }
 function Write-Warn([string]$text) { $script:WarnCount++; Write-Host ("[warn] " + $text); Write-Log "WARN" "warn" $text "" }
 function Write-Skip([string]$text) { Write-Host ("[skip] " + $text); Write-Log "DEBUG" "skip" $text "" }
-Write-Step "扫描新旧插件并存"
-Disable-DuplicatePlugins $SharedRuntime
+# 1.5.14-fixed r2（D2）：Disable-DuplicatePlugins 调用移到 Install-SharedRuntime 成功之后（提交点后移），
+# 失败回滚时不再动宿主插件目录。
 
 # 写文件统一走显式编码：JSON/TOML/MD 一律 UTF-8 无 BOM（PS 5.1 的 Set-Content -Encoding UTF8 会带 BOM，
 # 部分宿主的 JSON/TOML 解析器会因此失败）；.cmd 入口用系统 ANSI 代码页，避免中文路径被 ASCII 写成 '?'。
@@ -793,6 +864,24 @@ function Get-GuiHealth([int]$port) {
     return $null
   }
 }
+function Test-AgentMemoryGuiProcess([int]$procId) {
+  # 1.5.14-fixed r2（D4）：PID 会被系统复用；必须确认命令行仍是 agent-memory GUI 才允许终止。
+  # 无权限读取命令行（CommandLine 为空）时返回 false：宁可不杀，也不误杀无关进程。
+  if ($procId -le 0) { return $false }
+  try {
+    $proc = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $procId) -ErrorAction Stop
+    if (-not $proc) { return $false }
+    $cmd = [string]$proc.CommandLine
+    if (-not $cmd) { return $false }
+    # 1.5.14-fixed r2（GLM r2 复核 P2-1）：只认明确的 GUI 入口，删除“agent-memory + gui”宽匹配，
+    # 避免命令行恰好含这两个词的无关进程（如编辑器打开 agent-memory/gui-notes.txt）被误杀。
+    if ($cmd -match 'gui-server\.mjs') { return $true }
+    if (($cmd -match 'cli\.mjs') -and ($cmd -match '(^|\s)gui(\s|$)')) { return $true }
+    return $false
+  } catch {
+    return $false
+  }
+}
 function Stop-OldGui([int]$port) {
   $health = Get-GuiHealth $port
   if (-not $health -or [string]$health.name -ne "agent-memory") { return $false }
@@ -808,14 +897,20 @@ function Stop-OldGui([int]$port) {
       if ($pj -and $pj.pid) { $targetPid = [int]$pj.pid }
     } catch {}
   }
+  if ($targetPid -and -not (Test-AgentMemoryGuiProcess $targetPid)) {
+    Write-Warn ("gui.pid 中的 pid " + $targetPid + " 已不是 agent-memory GUI（PID 可能被复用），忽略该 pid")
+    $targetPid = 0
+  }
   if (-not $targetPid) {
     try {
       $conn = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction Stop | Select-Object -First 1
-      $targetPid = [int]$conn.OwningProcess
+      $ownerPid = [int]$conn.OwningProcess
+      if (Test-AgentMemoryGuiProcess $ownerPid) { $targetPid = $ownerPid }
+      else { Write-Warn ("端口 " + $port + " 的监听进程 pid " + $ownerPid + " 不是 agent-memory GUI，不终止") }
     } catch {}
   }
   if (-not $targetPid) {
-    Write-Warn ("发现旧 GUI（v" + $health.version + "）但找不到进程号；请手动关闭后重启宿主")
+    Write-Warn ("发现旧 GUI（v" + $health.version + "）但找不到可确认的进程号；请手动关闭后重启宿主")
     return $false
   }
   try {
@@ -1014,15 +1109,23 @@ function Copy-TreeResilient([string]$src, [string]$dst) {
 }
 
 function Stop-GuiForUpgrade {
+  # 1.5.14-fixed r2（D4）：按 gui.pid 终止前先校验该 PID 仍是 agent-memory GUI，避免 PID 复用误杀无关进程。
   $pidFile = Join-Path $HomeDir ".agent-memory\gui.pid"
   if (-not (Test-Path -LiteralPath $pidFile)) { return }
+  $targetPid = 0
   try {
     $j = Get-Content -LiteralPath $pidFile -Raw | ConvertFrom-Json
-    if ($j -and $j.pid) {
-      Stop-Process -Id ([int]$j.pid) -Force -ErrorAction Stop
-      Write-Ok ("已停止旧 GUI（pid " + $j.pid + "），释放 onnxruntime.dll 占用")
-      Start-Sleep -Milliseconds 800
-    }
+    if ($j -and $j.pid) { $targetPid = [int]$j.pid }
+  } catch {}
+  if (-not $targetPid) { return }
+  if (-not (Test-AgentMemoryGuiProcess $targetPid)) {
+    Write-Skip ("gui.pid 中的 pid " + $targetPid + " 已不是 agent-memory GUI（PID 可能被复用），不终止该进程")
+    return
+  }
+  try {
+    Stop-Process -Id $targetPid -Force -ErrorAction Stop
+    Write-Ok ("已停止旧 GUI（pid " + $targetPid + "），释放 onnxruntime.dll 占用")
+    Start-Sleep -Milliseconds 800
   } catch {
     # 进程已退出或无权限：继续，复制阶段会做重命名/跳过容错
   }
@@ -1057,22 +1160,103 @@ function Stop-HostProcesses {
 }
 
 function Restore-RuntimeBackup {
+  # 1.5.14-fixed r2（D1）：按备份清单完整回滚——
+  # ① 代码目录（engine/gui/skills/adapters/tests/tools/licenses）先清空本次内容再还原，新版新增文件随之一并清除；
+  # ② 根文件还原，并清掉本次新增的包根文件（排除 gui.pid/opts.json/备份/日志等状态文件）；
+  # ③ runtime\node-run.cmd 与 system-node.json 还原旧值，原来没有的新标记清除；
+  # ④ 首次安装（备份时运行时不存在）失败则直接移除新建目录。
   if (-not $script:LastBackupPath -or -not (Test-Path -LiteralPath $script:LastBackupPath)) { return $false }
+  $bak = $script:LastBackupPath
   try {
-    foreach ($sub in @("engine", "gui", "skills", "adapters", "tests")) {
-      $from = Join-Path $script:LastBackupPath $sub
-      if (Test-Path -LiteralPath $from) {
-        $to = Join-Path $SharedRuntime $sub
-        if (-not (Test-Path -LiteralPath $to)) { New-Item -ItemType Directory -Force -Path $to | Out-Null }
-        # 复制目录内容，不能把目录本身复制进去（否则变成 engine\engine）。
-        Copy-Item (Join-Path $from "*") $to -Recurse -Force
+    $meta = $null
+    $metaPath = Join-Path $bak "_meta.json"
+    if (Test-Path -LiteralPath $metaPath) {
+      try { $meta = Get-Content -LiteralPath $metaPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
+    }
+    if ($meta -and $meta.freshInstall -eq $true) {
+      try {
+        if (Test-Path -LiteralPath $SharedRuntime) { [System.IO.Directory]::Delete($SharedRuntime, $true) }
+        $script:RuntimeRestored = $true
+        Write-Ok ("已回滚（清掉首次安装的运行时）-> " + $bak)
+        return $true
+      } catch {
+        Write-Warn ("首次安装回滚未能清掉运行时目录（可能被占用）: " + $SharedRuntime + " :: " + $_.Exception.Message)
+        return $false
       }
     }
-    foreach ($file in @("local-memory.ts", "package.json", "project-meta.json", "install.ps1", "uninstall.ps1")) {
-      $from = Join-Path $script:LastBackupPath $file
-      if (Test-Path -LiteralPath $from) { Copy-Item -LiteralPath $from (Join-Path $SharedRuntime $file) -Force }
+    $codeDirs = @("engine", "gui", "skills", "adapters", "tests", "tools", "licenses")
+    $rootFiles = @("local-memory.ts", "package.json", "project-meta.json", "install.ps1", "uninstall.ps1", ("REVIEW-" + $RuntimeVersion + ".md"))
+    $runtimeFiles = @()
+    if ($meta) {
+      $codeDirs = @($meta.dirs | ForEach-Object { [string]$_ })
+      $rootFiles = @($meta.rootFiles | ForEach-Object { [string]$_ })
+      $runtimeFiles = @($meta.runtimeFiles | ForEach-Object { [string]$_ })
     }
-    Write-Ok ("已回滚运行时 -> " + $script:LastBackupPath)
+    foreach ($sub in $codeDirs) {
+      $from = Join-Path $bak $sub
+      if (-not (Test-Path -LiteralPath $from)) { continue }
+      $to = Join-Path $SharedRuntime $sub
+      if (Test-Path -LiteralPath $to) {
+        try {
+          Get-ChildItem -LiteralPath $to -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+              if ($_.PSIsContainer) { [System.IO.Directory]::Delete($_.FullName, $true) }
+              else { [System.IO.File]::Delete($_.FullName) }
+            } catch {}
+          }
+        } catch {}
+      }
+      if (-not (Test-Path -LiteralPath $to)) { New-Item -ItemType Directory -Force -Path $to | Out-Null }
+      # 复制目录内容，不能把目录本身复制进去（否则变成 engine\engine）。
+      # 1.5.14-fixed r2（GLM r2 复核 P3）：用 -Force 枚举，隐藏文件（.xxx）也一并还原。
+      Get-ChildItem -LiteralPath $from -Force | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $to -Recurse -Force
+      }
+    }
+    foreach ($name in $rootFiles) {
+      $from = Join-Path $bak $name
+      if (Test-Path -LiteralPath $from) { Copy-Item -LiteralPath $from (Join-Path $SharedRuntime $name) -Force }
+    }
+    $keep = @{}
+    foreach ($n in $rootFiles) { $keep[$n.ToLowerInvariant()] = $true }
+    $stateAllow = @("gui.pid", "opts.json")
+    $pkgTop = @{}
+    try {
+      Get-ChildItem -LiteralPath $Pkg -File -Force -ErrorAction SilentlyContinue | ForEach-Object { $pkgTop[$_.Name.ToLowerInvariant()] = $true }
+    } catch {}
+    # 1.5.14-fixed r2（GLM r2 复核 P3）：固定清单覆盖包内全部根文件（含源码仓 scripts/ 下的 install.cmd/install.sh），
+    # 回滚时删除“本次新增且备份清单里没有”的根文件，保证源码仓安装失败也完全回到原状。
+    foreach ($extra in @(
+        "local-memory.ts", "package.json", "project-meta.json", "package-lock.json", "runtime.json", "SBOM.json", "THIRD-PARTY-NOTICES.md",
+        "install.ps1", "install.sh", "install.cmd", "uninstall.ps1", "README.md", "README.en.md", "BLUEPRINT.md", "CHANGELOG.md",
+        "VERSIONING.md", "LICENSE", "1.4.8-ACCEPTANCE.md", "consistency.json", ("REVIEW-" + $RuntimeVersion + ".md"),
+        "memory.cmd", "start-gui.cmd", "start-mcp-http.cmd", "memory.sh", "start-gui.sh", "linux-setup.sh"
+      )) { $pkgTop[$extra.ToLowerInvariant()] = $true }
+    try {
+      foreach ($f in @(Get-ChildItem -LiteralPath $SharedRuntime -File -Force -ErrorAction SilentlyContinue)) {
+        $key = $f.Name.ToLowerInvariant()
+        if ($keep.ContainsKey($key)) { continue }
+        if ($stateAllow -contains $f.Name) { continue }
+        if ($f.Name -match '\.bak-' -or $f.Name -match '\.log$') { continue }
+        if (-not $pkgTop.ContainsKey($key)) { continue }
+        try { [System.IO.File]::Delete($f.FullName) } catch {}
+      }
+    } catch {}
+    $rtDir = Join-Path $SharedRuntime "runtime"
+    if (-not (Test-Path -LiteralPath $rtDir)) { New-Item -ItemType Directory -Force -Path $rtDir | Out-Null }
+    $rtBak = Join-Path $bak "_runtime"
+    foreach ($name in @("node-run.cmd", "system-node.json")) {
+      $had = ($runtimeFiles -contains $name) -and (Test-Path -LiteralPath (Join-Path $rtBak $name))
+      $dst = Join-Path $rtDir $name
+      if ($had) {
+        Copy-Item -LiteralPath (Join-Path $rtBak $name) -Destination $dst -Force
+      } elseif ($meta -and (Test-Path -LiteralPath $dst)) {
+        # 仅当备份清单可用（说明是本次安装写入的新标记）才清除；无清单的旧备份不动。
+        try { [System.IO.File]::Delete($dst) } catch {}
+      }
+    }
+    $script:RuntimeRestored = $true
+    Write-Ok ("已回滚运行时 -> " + $bak)
     return $true
   } catch {
     Write-Warn ("回滚失败: " + $_.Exception.Message)
@@ -1088,9 +1272,24 @@ function Ask-CloseHost {
     Write-Warn "AllowRunningHost：宿主正在运行；不关闭进程，锁定文件将跳过并记录 pending"
     return $true
   }
-  # 安装 Codex/WorkBuddy/Pi/Loomy 时不应被当前 OpenCode 进程误挡；
-  # 只有目标包含 OpenCode（或 all）才需要关闭它来替换 DLL。
-  if ($Target -and $Target -notin @("opencode", "all")) { return $true }
+  # 安装 Codex/WorkBuddy/Pi/Loomy 时通常不应被当前 OpenCode 进程误挡；
+  # 1.5.14-fixed r2（D5）：但共享运行时可能正位于 OpenCode 插件目录（或包本身在 plugins 目录），
+  # 此时复制 node_modules 会撞 onnxruntime.dll 占用，仍必须检查并处理 OpenCode 进程。
+  $runtimeInOpenCode = $false
+  try {
+    $ocPrefix = [IO.Path]::GetFullPath((Join-Path $HomeDir ".config\opencode\plugins")).TrimEnd('\') + '\'
+    $rtFull = [IO.Path]::GetFullPath($SharedRuntime)
+    $runtimeInOpenCode = $rtFull.StartsWith($ocPrefix, [StringComparison]::OrdinalIgnoreCase)
+  } catch {}
+  $needsOpenCodeCheck = ($Target -in @("opencode", "all")) -or $runtimeInOpenCode
+  if (-not $needsOpenCodeCheck) {
+    try {
+      $pkgFull = [IO.Path]::GetFullPath($Pkg)
+      $ocPrefix2 = [IO.Path]::GetFullPath((Join-Path $HomeDir ".config\opencode\plugins")).TrimEnd('\') + '\'
+      if ($pkgFull.StartsWith($ocPrefix2, [StringComparison]::OrdinalIgnoreCase)) { $needsOpenCodeCheck = $true }
+    } catch {}
+  }
+  if (-not $needsOpenCodeCheck) { return $true }
   $procs = Get-HostProcesses
   if ($procs.Count -eq 0) { return $true }
   if ($NoCloseHost) {
@@ -1161,20 +1360,67 @@ function Install-SharedRuntime([switch]$WithPlugin) {
   # 复制前先停 GUI，释放 onnxruntime.dll；停不下来时复制阶段会重命名/跳过。
   Stop-GuiForUpgrade
   # 1.4.4 评审修复（P2-7）：覆盖前先把现有代码备份到 backups/runtime-<时间戳>；
-  # 复制中断可回滚。只备份代码/文档，不复制 models/node_modules（体积大且可重下）。
+  # 1.5.14-fixed r2（D1）：备份范围 = 清单内非二进制代码目录（engine/gui/skills/adapters/tests/tools/licenses）
+  # + 运行时根文件 + runtime\node-run.cmd / system-node.json 标记；不复制 models/node_modules/runtime 大项。
+  # 写入 _meta.json 供 Restore-RuntimeBackup 精确还原并清除新版新增文件。
   if ($Pkg -ne $SharedRuntime) {
     try {
       $bakRoot = Join-Path $HomeDir ".config\agent-local-memory\backups"
       $bak = Join-Path $bakRoot ("runtime-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+      $runtimeExisted = Test-Path -LiteralPath $SharedRuntime
       New-Item -ItemType Directory -Force -Path $bak | Out-Null
       $script:LastBackupPath = $bak
-      foreach ($sub in @("engine", "gui", "skills", "adapters", "tests", "tools")) {
-        $from = Join-Path $SharedRuntime $sub
-        if (Test-Path -LiteralPath $from) { Copy-Item -LiteralPath $from (Join-Path $bak $sub) -Recurse -Force }
-      }
-      foreach ($file in @("local-memory.ts", "package.json", "project-meta.json", "install.ps1", "uninstall.ps1", ("REVIEW-" + $RuntimeVersion + ".md"))) {
-        $from = Join-Path $SharedRuntime $file
-        if (Test-Path -LiteralPath $from) { Copy-Item -LiteralPath $from (Join-Path $bak $file) -Force }
+      if (-not $runtimeExisted) {
+        $metaFresh = [pscustomobject]@{
+          schema       = 1
+          freshInstall = $true
+          createdAt    = (Get-Date).ToString("o")
+          version      = $RuntimeVersion
+          releaseLabel = $ReleaseLabel
+          dirs         = @()
+          rootFiles    = @()
+          runtimeFiles = @()
+        }
+        Write-Utf8NoBom (Join-Path $bak "_meta.json") (ConvertTo-JsonText $metaFresh)
+      } else {
+        $backupDirs = @("engine", "gui", "skills", "adapters", "tests", "tools", "licenses")
+        $backedDirs = @()
+        foreach ($sub in $backupDirs) {
+          $from = Join-Path $SharedRuntime $sub
+          if (Test-Path -LiteralPath $from) {
+            Copy-Item -LiteralPath $from (Join-Path $bak $sub) -Recurse -Force
+            $backedDirs += $sub
+          }
+        }
+        $backedRootFiles = @()
+        $stateNames = @("gui.pid", "opts.json")
+        foreach ($f in @(Get-ChildItem -LiteralPath $SharedRuntime -File -Force -ErrorAction SilentlyContinue)) {
+          if ($stateNames -contains $f.Name) { continue }
+          if ($f.Name -match '\.bak-' -or $f.Name -match '\.log$') { continue }
+          Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $bak $f.Name) -Force
+          $backedRootFiles += $f.Name
+        }
+        $backedRuntimeFiles = @()
+        $rtBak = Join-Path $bak "_runtime"
+        foreach ($name in @("node-run.cmd", "system-node.json")) {
+          $srcRt = Join-Path $SharedRuntime ("runtime\" + $name)
+          if (Test-Path -LiteralPath $srcRt) {
+            New-Item -ItemType Directory -Force -Path $rtBak | Out-Null
+            Copy-Item -LiteralPath $srcRt -Destination (Join-Path $rtBak $name) -Force
+            $backedRuntimeFiles += $name
+          }
+        }
+        $metaObj = [pscustomobject]@{
+          schema       = 1
+          freshInstall = $false
+          createdAt    = (Get-Date).ToString("o")
+          version      = $RuntimeVersion
+          releaseLabel = $ReleaseLabel
+          dirs         = @($backedDirs)
+          rootFiles    = @($backedRootFiles)
+          runtimeFiles = @($backedRuntimeFiles)
+        }
+        Write-Utf8NoBom (Join-Path $bak "_meta.json") (ConvertTo-JsonText $metaObj)
       }
       Write-Log "INFO" "runtime.backup" "升级前备份" $bak
       Write-Ok ("运行时已备份 -> " + $bak + "（回滚：把该目录内容复制回 " + $SharedRuntime + "）")
@@ -1185,7 +1431,7 @@ function Install-SharedRuntime([switch]$WithPlugin) {
           Sort-Object Name -Descending |
           Select-Object -Skip 3
         foreach ($d in $old) {
-          try { [IO.Directory]::Delete($d.FullName, $true) } catch {}
+          try { [System.IO.Directory]::Delete($d.FullName, $true) } catch {}
         }
       } catch {}
     } catch {
@@ -1197,6 +1443,8 @@ function Install-SharedRuntime([switch]$WithPlugin) {
       }
     }
   }
+  $script:InRuntimeInstall = $true
+  $script:RuntimeRestored = $false
   # 安装清单唯一事实源：tools/install-manifest.json（包/运行时/源码仓共用）。
   # 新增或删除运行时要复制的目录/文件，先改清单，安装器、自检、门禁、沙盘自动跟随。
   $InstallManifest = $null
@@ -1373,8 +1621,16 @@ function Install-SharedRuntime([switch]$WithPlugin) {
       (Join-Path (Split-Path $PSScriptRoot -Parent) ("docs\" + $doc))
     )
     $srcDoc = $null
-    foreach ($c in $candidates) {
-      if (Test-Path -LiteralPath $c) { $srcDoc = $c; break }
+    # 1.5.14-fixed r2：源码仓布局下根 README 使用版本化终稿（docs\<version>-README-中文.md / -README.en.md），
+    # 与 repack 的包根 README 命名对齐，避免 D9 清单校验误报 README.en.md 缺失。
+    $versionedDoc = $null
+    if ($doc -eq "README.md") { $versionedDoc = Join-Path $repoDocs ($RuntimeVersion + "-README-中文.md") }
+    elseif ($doc -eq "README.en.md") { $versionedDoc = Join-Path $repoDocs ($RuntimeVersion + "-README.en.md") }
+    if ($versionedDoc -and (Test-Path -LiteralPath $versionedDoc)) { $srcDoc = $versionedDoc }
+    if (-not $srcDoc) {
+      foreach ($c in $candidates) {
+        if (Test-Path -LiteralPath $c) { $srcDoc = $c; break }
+      }
     }
     if ($srcDoc -and ($Pkg -ne $SharedRuntime)) {
       $docDst = Join-Path $SharedRuntime $doc
@@ -1408,6 +1664,12 @@ function Install-SharedRuntime([switch]$WithPlugin) {
       Set-BuildString (Join-Path $SharedRuntime "local-memory.ts")
     }
   }
+  # 1.5.14-fixed r2：源码仓 local-memory.ts 只写 dev；无论目标宿主是否含 OpenCode，
+  # 运行时根入口都必须注入构建串，否则 Codex/WorkBuddy/Pi/Loomy 目标收尾 change-gate --post-install 会报 dev。
+  if ($Pkg -ne $SharedRuntime) {
+    $rtEntry = Join-Path $SharedRuntime "local-memory.ts"
+    if (Test-Path -LiteralPath $rtEntry) { Set-BuildString $rtEntry }
+  }
   # 1.5.11：复制后先做包完整性/交付校验，再做 WAL 数据校验；全通过才允许后续写宿主配置。
   $DeliveryPost = Join-Path $SharedRuntime "tools\delivery-governance-check.mjs"
   if (Test-Path -LiteralPath $DeliveryPost) {
@@ -1431,16 +1693,19 @@ function Install-SharedRuntime([switch]$WithPlugin) {
         $reasonText = ($walText.Trim() -replace "\s+", " ")
         $reasonOut = if ($reasonText.Length -gt 1200) { $reasonText.Substring(0, 1200) } else { $reasonText }
         $stateObj = [pscustomobject]@{
-          version = $RuntimeVersion
-          status  = "data-repair-needed"
-          reason  = $reasonOut
-          at      = (Get-Date).ToString("o")
-          runtime = $SharedRuntime
+          version      = $RuntimeVersion
+          releaseLabel = $ReleaseLabel
+          status       = "data-repair-needed"
+          reason       = $reasonOut
+          at           = (Get-Date).ToString("o")
+          runtime      = $SharedRuntime
         }
         Write-Utf8NoBom $InstallState (ConvertTo-JsonText $stateObj)
       } catch {
         Write-Warn ("写 install-state 失败: " + $_.Exception.Message)
       }
+      # WAL 失败语义：保留新包 + install-state，不回滚运行时、不写宿主（trap 不触发回滚）。
+      $script:InRuntimeInstall = $false
       throw "WAL 数据校验失败：新包文件已保留，未写宿主配置；修复数据后重跑安装器（详见 install-state.json）"
     }
     if (Test-Path -LiteralPath $InstallState) { [IO.File]::Delete($InstallState) }
@@ -1450,8 +1715,14 @@ function Install-SharedRuntime([switch]$WithPlugin) {
   }
   if (Test-Path -LiteralPath $DeliveryPost) {
     & $NodeExe $DeliveryPost --installer --home $HomeDir | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "最终交付校验失败：install-state 仍存在或未清理" }
+    if ($LASTEXITCODE -ne 0) {
+      # 已到提交点之后：保留现场供排查，不自动回滚（change-gate 会硬失败）。
+      $script:InRuntimeInstall = $false
+      throw "最终交付校验失败：install-state 仍存在或未清理"
+    }
   }
+  # 运行时提交点已通过：后续阶段失败不再回滚运行时（宿主清理从下一阶段才开始）。
+  $script:InRuntimeInstall = $false
   Write-Ok ("共享运行时 -> " + $SharedRuntime)
 }
 
@@ -1597,6 +1868,8 @@ function Disable-OldSkills {
 }
 
 function Remove-CodexLegacyMcp {
+  # 1.5.14-fixed r2（D3）：选“保留旧版”时不得移除旧 Codex MCP 段（调用方与函数内双重守卫）。
+  if (-not $script:DisableOld) { Write-Skip "按选择保留 Codex 旧 MCP 段（未移除）"; return }
   $cfg = Join-Path $HomeDir ".codex\config.toml"
   if (-not (Test-Path -LiteralPath $cfg)) { return }
   $lines = Get-Content -LiteralPath $cfg
@@ -1606,6 +1879,11 @@ function Remove-CodexLegacyMcp {
   foreach ($line in $lines) {
     # 旧 MCP 段（含各子表）整段移除，避免留下孤儿子表。
     if ($line -match '^\s*\[mcp_servers\.(agent_memory|agent-local-memory|agent_local_memory)(\.[^\]]*)?\]\s*$') {
+      # 1.5.14-fixed r2（GLM r2 复核 P3）：同时移除紧邻在前的安装器注释行，避免用户误以为旧 MCP 配置仍在。
+      if ($out.Count -gt 0 -and $out[$out.Count - 1] -match '^\s*#.*agent-local-memory.*(安装器写入|可整段删除)') {
+        # Count=1 时 $out[0..-1] 会取回两个元素，单独处理。
+        if ($out.Count -gt 1) { $out = @($out[0..($out.Count - 2)]) } else { $out = @() }
+      }
       $skipping = $true
       $changed = $true
       continue
@@ -1624,19 +1902,23 @@ function Remove-CodexLegacyMcp {
 }
 
 # ── 1.5 共享运行时 + OpenCode 原生插件 ──
-if ($script:DisableOld) {
-  Write-Step "清理旧插件 / 重复引用"
-  Disable-OldPlugins
-  Disable-OldSkills
-} else {
-  Write-Skip "按选择保留旧插件 / 旧 skill（未停用）"
-}
-if ($Target -eq "all" -or $Target -eq "codex") { Remove-CodexLegacyMcp }
 Write-Step "安装共享运行时"
 $ocDir = ($RuntimeCandidates | Where-Object { $_.host -eq "opencode" }).path
 if ($SharedRuntime -like (Join-Path $HomeDir ".config\opencode\plugins\*")) { $ocDir = $SharedRuntime }
 $withPlugin = ($Target -eq "all" -or $Target -eq "opencode") -and ($SharedRuntime -eq $ocDir)
 Install-SharedRuntime -WithPlugin:$withPlugin
+# 1.5.14-fixed r2（D2/D3）：运行时安装 + 校验全部通过后才清理/改动宿主环境（提交点之后）；
+# 复制/校验阶段失败由 Install-SharedRuntime / trap 回滚运行时，宿主保持原样。
+Write-Step "清理旧插件 / 重复引用"
+# 保留 SharedRuntime 与目标 OpenCode 插件入口两处合法路径；其余重复入口（含旧版目录）停用。
+Disable-DuplicatePlugins $SharedRuntime $ocDir
+if ($script:DisableOld) {
+  Disable-OldPlugins
+  Disable-OldSkills
+  if ($Target -eq "all" -or $Target -eq "codex") { Remove-CodexLegacyMcp }
+} else {
+  Write-Skip "按选择保留旧插件 / 旧 skill / Codex 旧 MCP（未停用、未移除）"
+}
 if (($Target -eq "all" -or $Target -eq "opencode") -and ($SharedRuntime -ne $ocDir)) {
   Install-OpenCodePlugin
 }
@@ -1722,7 +2004,7 @@ function Install-HookLauncher {
     Copy-Item -LiteralPath $src -Destination $launcher -Force
   }
   $pointer = Join-Path $HomeDir ".agent-memory\runtime.json"
-  $payload = [pscustomobject]@{ version = $RuntimeVersion; path = $SharedRuntime; updatedAt = (Get-Date).ToString("o") }
+  $payload = [pscustomobject]@{ version = $RuntimeVersion; releaseLabel = $ReleaseLabel; path = $SharedRuntime; updatedAt = (Get-Date).ToString("o") }
   Write-Utf8NoBom $pointer (ConvertTo-JsonText $payload)
   return $launcher
 }
@@ -2205,7 +2487,8 @@ if (-not $DryRun -and ($Pkg -ne $SharedRuntime)) {
     if ($ha -ne $hb) { $stale += $rel }
   }
   if ($stale.Count) {
-    Write-Warn ("运行时与安装包不一致: " + ($stale -join ", "))
+    # 1.5.14-fixed r2（D9）：关键文件哈希不一致属硬失败（exit 1），不再只告警。
+    throw ("运行时与安装包关键文件哈希不一致（校验失败）: " + ($stale -join ", ") + "；备份: " + $script:LastBackupPath)
   } else {
     Write-Ok "运行时与安装包一致（关键文件哈希相同）"
   }
@@ -2253,9 +2536,11 @@ if (-not $DryRun -and ($Pkg -ne $SharedRuntime)) {
   if ($UsingSystemNode) { $mustHave += "runtime\system-node.json" } else { $mustHave += "runtime\win32-x64\node.exe" }
   $missing = @($mustHave | Where-Object { -not (Test-Path -LiteralPath (Join-Path $SharedRuntime $_)) })
   if ($missing.Count) {
-    Write-Warn ("运行时缺少文件: " + ($missing -join ", "))
+    # 1.5.14-fixed r2（D9）：安装清单关键文件缺失 = 硬失败。
+    throw ("运行时缺少清单要求的关键文件（校验失败）: " + ($missing -join ", ") + "；备份: " + $script:LastBackupPath)
   } elseif ($extraTop.Count) {
-    Write-Warn ("运行时存在包外旧文件: " + ($extraTop -join ", "))
+    # 非阻断警告：包外旧文件/用户文件不单独判失败，由 change-gate 兜底。
+    Write-Warn ("[非阻断警告] 运行时存在包外旧文件: " + ($extraTop -join ", "))
   } else {
     Write-Ok "运行时清单核对通过（关键文件齐全，无包外旧文件）"
   }
@@ -2292,7 +2577,8 @@ if ($DryRun) {
   if ($UsingSystemNode) { $required += "runtime\system-node.json" } else { $required += "runtime\win32-x64\node.exe" }
   $missing = @($required | Where-Object { -not (Test-Path (Join-Path $SharedRuntime $_)) })
   if ($missing.Count) {
-    Write-Warn ("运行时缺少关键文件: " + ($missing -join ", "))
+    # 1.5.14-fixed r2（D9）：自包含关键文件缺失 = 硬失败。
+    throw ("运行时缺少自包含关键文件（校验失败）: " + ($missing -join ", ") + "；备份: " + $script:LastBackupPath)
   } else {
     Write-Ok "运行时关键文件齐全（engine/models/node_modules）"
   }
@@ -2308,7 +2594,8 @@ if ($DryRun) {
     )
     $pluginMissing = @($pluginNeeds | Where-Object { -not (Test-Path (Join-Path $ocDir $_)) })
     if ($pluginMissing.Count) {
-      Write-Warn ("OpenCode 插件缺少关键文件: " + ($pluginMissing -join ", "))
+      # 1.5.14-fixed r2（D9）：目标 OpenCode 插件关键文件缺失 = 硬失败。
+      throw ("OpenCode 插件缺少关键文件（校验失败）: " + ($pluginMissing -join ", ") + "；备份: " + $script:LastBackupPath)
     } else {
       Write-Ok "OpenCode 插件自包含（engine/gui/models/node_modules）"
     }
@@ -2339,7 +2626,8 @@ if ($DryRun) {
     }
   }
   if ($leaks.Count) {
-    Write-Warn ("以下文件仍引用安装包路径，请检查: " + ($leaks -join ", "))
+    # 非阻断警告：仅提示包路径引用，由 change-gate --post-install 兜底。
+    Write-Warn ("[非阻断警告] 以下文件仍引用安装包路径，请检查: " + ($leaks -join ", "))
   } else {
     Write-Ok "宿主配置/skill 未引用安装包路径"
   }
@@ -2350,7 +2638,7 @@ if (-not $DryRun -and $script:PendingReplace.Count -gt 0) {
   $pendingFile = Join-Path $HomeDir ".agent-memory\pending-replace.json"
   try {
     New-Item -ItemType Directory -Force -Path (Split-Path $pendingFile) | Out-Null
-    Write-Utf8NoBom $pendingFile (ConvertTo-JsonText ([pscustomobject]@{ at = (Get-Date).ToString("o"); version = $RuntimeVersion; files = @($script:PendingReplace) }))
+    Write-Utf8NoBom $pendingFile (ConvertTo-JsonText ([pscustomobject]@{ at = (Get-Date).ToString("o"); version = $RuntimeVersion; releaseLabel = $ReleaseLabel; files = @($script:PendingReplace) }))
     Write-Warn ("有 " + $script:PendingReplace.Count + " 个文件被占用，清单: " + $pendingFile + "（重启宿主后重跑安装器可补齐）")
   } catch {}
 }
@@ -2416,7 +2704,7 @@ if ($DryRun) {
 } else {
   Write-Host "=== 安装完成（成功） ===" -ForegroundColor Green
 }
-Write-Host ("  版本: v" + $RuntimeVersion)
+Write-Host ("  版本: " + $VersionLine)
 Write-Host ("  目标: " + $Target)
 Write-Host ("  运行时: " + $SharedRuntime)
 Write-Host ("  数据目录: " + (Join-Path $HomeDir ".agent-memory") + "（未改动）")

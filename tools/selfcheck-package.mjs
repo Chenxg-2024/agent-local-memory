@@ -52,6 +52,7 @@ for (const rel of [
   "engine/memory-gate.mjs",
   "tests/run-all.mjs",
   "install.ps1",
+  "install.cmd",
   "tools/change-gate.mjs",
   "tools/selfcheck-package.mjs",
   "REVIEW-" + version + ".md",

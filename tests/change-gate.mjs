@@ -1,8 +1,3 @@
-import { existsSync as __pubExists } from "node:fs";
-if (!__pubExists(new URL("../docs/PLAN.md", import.meta.url)) && !__pubExists(new URL("../PLAN.md", import.meta.url))) {
-  console.log("SKIP change-gate 依赖内部治理文档（PLAN/REVIEW，公开源码仓未分发）");
-  process.exit(77);
-}
 // 变更门禁自身测试：quick/package 必须通过；版本被篡改、post-install 不符必须失败。
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, cpSync, readFileSync, existsSync, rmSync } from "node:fs";
@@ -13,7 +8,7 @@ import { findDoc, scriptsDirOf } from "../engine/project-paths.mjs";
 
 const W = dirname(dirname(fileURLToPath(import.meta.url)));
 const GATE = join(W, "tools", "change-gate.mjs");
-const docs = dirname(findDoc(W, "PLAN.md"));
+const docs = dirname(findDoc(W, "BLUEPRINT.md"));
 const meta = JSON.parse(readFileSync(join(W, "project-meta.json"), "utf8"));
 let fail = 0;
 const check = (name, ok, detail) => {
@@ -97,7 +92,7 @@ for (const rel of ["project-meta.json", "package.json", "local-memory.ts"]) {
     cpSync(join(W, rel), join(tmp, rel));
   } catch {}
 }
-for (const rel of ["PLAN.md", `REVIEW-${meta.version}.md`, "UPGRADE-SPEC.md"]) {
+for (const rel of ["BLUEPRINT.md", `REVIEW-${meta.version}.md`, "UPGRADE-SPEC.md"]) {
   try {
     cpSync(join(docs, rel), join(tmp, rel));
   } catch {}

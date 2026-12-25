@@ -42,12 +42,13 @@ const throws = (fn, match) => {
 
 try {
   const reg = registerBuiltins(data, builtinRoot);
-  check("注册 7 个 builtin", reg.added.length === 7 && reg.total === 7, JSON.stringify(reg));
+  check("注册 8 个 builtin", reg.added.length === 8 && reg.total === 8, JSON.stringify(reg));
   check("decision 技能描述解析正常（非 >）", String(getSkill(data, "decision-briefing-seven-elements").description || "").includes("需要用户拍板"), String(getSkill(data, "decision-briefing-seven-elements").description || "").slice(0, 60));
   const list0 = listSkills(data);
-  check("库只含 builtin", list0.length === 7 && list0.every((s) => s.source === "builtin"), JSON.stringify(list0.map((s) => s.name)));
-  check("glm-five-whys-three-checks 已收录 P0 且触发词仅完整短语", list0.some((s) => s.name === "glm-five-whys-three-checks" && s.level === 0 && ["GLM 五问三查", "五问三查"].every((t) => (s.triggers || []).includes(t)) && !["GLM 评审", "5 个 Why", "5个Why", "三查"].some((t) => (s.triggers || []).includes(t))), JSON.stringify((list0.find((s) => s.name === "glm-five-whys-three-checks") || {}).triggers));
+  check("库只含 builtin", list0.length === 8 && list0.every((s) => s.source === "builtin"), JSON.stringify(list0.map((s) => s.name)));
+  check("yumeng-work-context 已收录 P1", list0.some((s) => s.name === "yumeng-work-context" && s.level === 1), "");
   check("grill-me 已收录", list0.some((s) => s.name === "grill-me" && s.level === 0), "");
+  check("glm-five-whys-three-checks 已收录 P0 且触发词仅完整短语", list0.some((s) => s.name === "glm-five-whys-three-checks" && s.level === 0 && ["GLM 五问三查", "五问三查"].every((t) => (s.triggers || []).includes(t)) && !["GLM 评审", "5 个 Why", "5个Why", "三查"].some((t) => (s.triggers || []).includes(t))), JSON.stringify(list0.find((s) => s.name === "glm-five-whys-three-checks") ? list0.find((s) => s.name === "glm-five-whys-three-checks").triggers : null));
   check("project-file-governance 已收录", list0.some((s) => s.name === "project-file-governance" && s.level === 0), "");
   check("journal 为 P0", list0.find((s) => s.name === "agent-local-memory-journal").level === 0, "");
   const got = getSkill(data, "agent-local-memory-journal");

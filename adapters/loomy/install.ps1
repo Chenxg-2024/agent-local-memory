@@ -212,7 +212,8 @@ foreach ($root in $roots) {
     agent   = "loomy"
     managed = $true
   } | ConvertTo-Json
-  Set-Content -Path $runtimeSidecar -Value $side -Encoding UTF8
+  # 1.5.14-fixed r2：统一 UTF-8 无 BOM。
+  [IO.File]::WriteAllText($runtimeSidecar, $side, (New-Object Text.UTF8Encoding($false)))
 
   # 2) Loomy 侧只放 loader，转发到运行时适配器（不复制实现，避免分叉）
   $loaderText = @"
@@ -223,7 +224,7 @@ export default plugin;
 "@
   New-Item -ItemType Directory -Force -Path (Split-Path $loader -Parent) | Out-Null
   Unprotect-File $loader
-  Set-Content -Path $loader -Value $loaderText -Encoding UTF8
+  [IO.File]::WriteAllText($loader, $loaderText, (New-Object Text.UTF8Encoding($false)))
 
   # 3) 清理错误位置的旧副本（含其他 agent 手工改过的版本）
   foreach ($p in $legacy) { Archive-Path $p $archiveDir "legacy" }

@@ -21,7 +21,7 @@ try {
   mkdirSync(projectDir, { recursive: true });
   const mem = openMemory({ projectDir, dataDir, detectRoot: false });
   const first = await bootstrapP0(mem);
-  check("空库 bootstrap 写六条", first.added.length === 6, JSON.stringify(first));
+  check("空库 bootstrap 写七条", first.added.length === 7, JSON.stringify(first));
   const second = await bootstrapP0(mem);
   check("重复 bootstrap 不覆盖", second.added.length === 0, JSON.stringify(second));
   const p0 = await mem.p0Check();

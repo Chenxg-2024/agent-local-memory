@@ -1,4 +1,4 @@
-# agent-local-memory 1.5.14-fixed r1（基础版本 1.5.14）
+# agent-local-memory 1.5.14-fixed r2（基础版本 1.5.14）
 
 中文 | [English](README.en.md)
 
@@ -6,11 +6,19 @@
 
 它是本机运行的一套记忆与技能基础设施：把对话里的项目约定、事实、偏好、决策和可复用流程保存下来，下次自动召回；把 P0 铁律稳定放进上下文；用 Skill 把重复经验沉淀成可复用能力。
 
-> 当前版本：**1.5.14-fixed r1**（基础版本 1.5.14；releaseLabel `1.5.14-fixed-r1`） · 见 [CHANGELOG.md](CHANGELOG.md)
+> 当前版本：**1.5.14-fixed r2**（基础版本 1.5.14；releaseLabel `1.5.14-fixed-r2`） · 见 [CHANGELOG.md](CHANGELOG.md)
 >
-> 2026-12-24 更新（1.5.14-fixed r1）：按 1.5.14 评审报告修复安装器 `$skillSrc`（D1）、Loomy 适配器 `$Pkg`（D2）、一致性/变更门禁误报（D4/D5）、一致性清单 GLM 外部工具残留（D6）与 README/SKILL 外部插件说明（D7）；运行时与安装包已重建。
+> 2026-12-25 更新（1.5.14-fixed r2）：新增 Windows 主菜单入口 `install.cmd`（安装/升级、修复/补装、状态检查、卸载、退出）；手动与 `-Yes`/非交互默认目标统一为 OpenCode；修复安装器 10 项缺口（完整回滚、宿主清理后移、Codex 旧 MCP 受控、GUI PID 身份校验、占用判断、Pi/Loomy/Codex 预检、releaseLabel 贯通、完整性校验分级、静态变量门禁、真实安装回归）；运行时与安装包已重建。
 
 ## 功能特性
+
+### 1.5.14-fixed r2 安装器加固（2026-12-25）
+
+- **完整菜单入口**：Windows 双击或运行 `install.cmd` 打开主菜单：1 安装/升级、2 修复/补装、3 状态检查（只读）、4 卸载、5 退出；也支持 `install.cmd /help`、`install.cmd /status`。选择宿主时 1 = OpenCode（默认）、2 Codex、3 WorkBuddy、4 Pi、5 Loomy、6 Hermes、7 全部检测到的宿主；不选或 `-Yes`/非交互时默认 OpenCode。
+- **安装更稳、可回滚**：升级前备份覆盖代码目录、根文件与 `runtime\node-run.cmd`/`system-node.json`；复制或校验阶段失败自动完整回滚并清除本次新增文件，宿主插件/配置保持原样；WAL 数据校验失败时保留新包并写 `install-state.json` 供修复后重试。
+- **配置预检**：安装前只读检查 Codex `hooks.json`、WorkBuddy `settings.json`、Pi `mcp.json`、Loomy `opencode.json`（`-WithMcp` 时另查 Codex `config.toml` 可读）；JSON 损坏即中止且不写盘（`-DryRun` 同样预检）。
+- **安全与分级**：终止旧 GUI 前按命令行确认 PID 身份，读不到命令行宁可不杀；共享运行时位于 OpenCode 插件目录时，安装其他宿主也会检查 OpenCode 占用；“停用旧版本”选择同时控制旧插件/旧 skill 与 Codex 旧 MCP；关键文件哈希/清单缺失硬失败，包外旧文件仅告警。
+- **版本标识**：安装包、运行时 `runtime.json`、`~/.config/agent-local-memory/runtime.json` 与 `~/.agent-memory/runtime.json`（两处指针同批刷新）、`install-state.json`、横幅写入 `releaseLabel=1.5.14-fixed-r2`（同时保留 `version=1.5.14`）；GUI `/health` 与 WorkBuddy `plugin.json` 的 `version` 仍为 `1.5.14`。
 
 ### 1.5.14 新增
 
@@ -129,7 +137,8 @@ memory doctor
 Windows：
 
 ```powershell
-# 解压安装包后进入目录
+# 解压安装包后进入目录：双击 install.cmd 打开主菜单（安装/升级、修复/补装、状态检查、卸载、退出）
+# 或命令行直接安装（默认目标 OpenCode）
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Target opencode -Yes
 
 # 其它宿主
@@ -137,6 +146,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Target openco
 .\install.ps1 -Target workbuddy -Yes
 .\install.ps1 -Target codex -Yes
 ```
+
+`install.cmd` 菜单：1 安装/升级、2 修复/补装（`-UpgradeOnly`）、3 状态检查（只读）、4 卸载、5 退出；`install.cmd /help` 查看用法，`install.cmd /status` 只读检查。宿主编号：1 OpenCode（默认）、2 Codex、3 WorkBuddy、4 Pi、5 Loomy、6 Hermes、7 全部检测到的宿主。
 
 Linux / macOS：
 

@@ -1,8 +1,3 @@
-import { existsSync as __pubExists } from "node:fs";
-if (!__pubExists(new URL("../docs/PLAN.md", import.meta.url)) && !__pubExists(new URL("../PLAN.md", import.meta.url))) {
-  console.log("SKIP plan-selfcheck 依赖内部治理文档（PLAN/REVIEW，公开源码仓未分发）");
-  process.exit(77);
-}
 // 1.5.1 PLAN 自洽检查：结构断言 + 验收矩阵脚本存在性。
 // 运行：node tests/plan-selfcheck.mjs [--structure-only]
 import { readFileSync, existsSync } from "node:fs";
@@ -13,9 +8,9 @@ import { repoRootOf, isPackaged } from "../engine/project-paths.mjs";
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
 const planCandidates = [
-  join(root, "PLAN.md"),
-  join(root, "docs", "PLAN.md"),
-  join(root, "..", "..", "docs", "PLAN.md"),
+  join(root, "BLUEPRINT.md"),
+  join(root, "docs", "BLUEPRINT.md"),
+  join(root, "..", "..", "docs", "BLUEPRINT.md"),
 ];
 const planPath = planCandidates.find((p) => existsSync(p)) || planCandidates[0];
 const metaPath = join(root, "project-meta.json");
@@ -34,7 +29,7 @@ function check(name, ok, detail) {
 }
 
 if (!existsSync(planPath)) {
-  console.log("FAIL  PLAN.md 不存在: " + planPath);
+  console.log("FAIL  BLUEPRINT.md 不存在: " + planPath);
   process.exit(1);
 }
 

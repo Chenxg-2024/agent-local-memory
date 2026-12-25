@@ -1,8 +1,3 @@
-import { existsSync as __pubExists } from "node:fs";
-if (!__pubExists(new URL("../docs/PLAN.md", import.meta.url)) && !__pubExists(new URL("../PLAN.md", import.meta.url))) {
-  console.log("SKIP governance-1511 依赖内部治理文档（PLAN/REVIEW，公开源码仓未分发）");
-  process.exit(77);
-}
 // 1.5.11：交付治理 + WAL 治理检查（install-state 默认拒绝 / installer 重试 / no-store 跳过）。
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";

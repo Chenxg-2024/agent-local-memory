@@ -1,8 +1,3 @@
-import { existsSync as __pubExists } from "node:fs";
-if (!__pubExists(new URL("../docs/PLAN.md", import.meta.url)) && !__pubExists(new URL("../PLAN.md", import.meta.url))) {
-  console.log("SKIP install-duplicate 依赖内部治理文档（PLAN/REVIEW，公开源码仓未分发）");
-  process.exit(77);
-}
 // 真实重复入口安装验收：临时 HomeRoot 放旧 agent-local-memory 入口，安装器必须移入 plugins-disabled。
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";

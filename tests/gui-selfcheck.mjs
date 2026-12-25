@@ -1,9 +1,3 @@
-import { existsSync as __pubExists } from "node:fs";
-if (!__pubExists(new URL("../models/bge-small-zh-v1.5/onnx/model_quantized.onnx", import.meta.url))) {
-  console.log("SKIP gui-selfcheck 需要可选向量模型 models/bge-small-zh-v1.5（公开源码仓不含模型）");
-  process.exit(77);
-}
-
 // gui-selfcheck：GUI「自检 / 一键修复」端到端——标准检查项齐全、修复真实生效。
 // 覆盖：doctor 问题（计数漂移）+ P0 同题冲突 → 一键修复后问题清零、P0 只留最新、冲突记 resolved。
 import { mkdtempSync } from "node:fs";

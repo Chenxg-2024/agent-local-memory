@@ -74,7 +74,7 @@ if (existsSync(stageEntry)) {
 // 1.5.0：包内需要治理文档与安装/启动脚本（源码仓在 docs/、scripts/）。
 const docs = join(REPO, "docs");
 if (existsSync(docs)) {
-  for (const name of ["PLAN.md", "README.md", "CHANGELOG.md", "REVIEW-" + VERSION + ".md", "VERSIONING.md", "1.4.8-ACCEPTANCE.md", "UPGRADE-SPEC.md", "consistency.json", "CONTRIBUTING.md", "SECURITY.md"]) {
+  for (const name of ["BLUEPRINT.md", "README.md", "CHANGELOG.md", "REVIEW-" + VERSION + ".md", "VERSIONING.md", "1.4.8-ACCEPTANCE.md", "UPGRADE-SPEC.md", "consistency.json", "CONTRIBUTING.md", "SECURITY.md"]) {
     const src = join(docs, name);
     if (existsSync(src)) copyFileSync(src, join(STAGE, name));
   }
@@ -82,6 +82,23 @@ if (existsSync(docs)) {
   mkdirSync(docsSub, { recursive: true });
   const archSrc = join(docs, "ARCHITECTURE.md");
   if (existsSync(archSrc)) copyFileSync(archSrc, join(docsSub, "ARCHITECTURE.md"));
+  // A19/1.5.14：内部交付包收录 alm-mcp-v1 v1.5 规范/版本取代说明/schema/spec-compliance（不含内部评审与签字记录原文）。
+  for (const [srcName, dstName] of [
+    ["1.5.14-alm-mcp-v1-规范-v1.5.md", "alm-mcp-v1-v1.5.md"],
+    ["1.5.14-alm-mcp-v1-v1.5-版本取代说明.md", "alm-mcp-v1-v1.5-版本取代说明.md"],
+    ["1.5.14-alm-mcp-v1-manifest-schema-v1.5.json", "alm-mcp-v1-manifest-schema-v1.5.json"],
+    ["1.5.14-alm-mcp-v1-v1.5-spec-compliance.md", "alm-mcp-v1-v1.5-spec-compliance.md"],
+    ["1.5.14-alm-mcp-v1-v1.5.1-勘误.md", "alm-mcp-v1-v1.5.1-勘误.md"],
+    ["1.5.14-alm-mcp-v1-v1.5.2-勘误草案.md", "alm-mcp-v1-v1.5.2-勘误草案.md"],
+    ["1.5.14-alm-mcp-v1-v2.0-规范修订草案.md", "alm-mcp-v1-v2.0-规范修订草案.md"],
+    ["1.5.13-alm-mcp-v1-规范-v1.4.md", "alm-mcp-v1-v1.4.md"],
+    ["1.5.13-alm-mcp-v1-v1.4-版本取代说明.md", "alm-mcp-v1-v1.4-版本取代说明.md"],
+    ["1.5.13-alm-mcp-v1-manifest-schema-v1.4.json", "alm-mcp-v1-manifest-schema-v1.4.json"],
+    ["1.5.13-alm-mcp-v1-v1.4-spec-compliance.md", "alm-mcp-v1-v1.4-spec-compliance.md"],
+  ]) {
+    const src = join(docs, srcName);
+    if (existsSync(src)) copyFileSync(src, join(docsSub, dstName));
+  }
   const consistencySrc = join(docs, "consistency.json");
   console.log("CONSISTENCY_MANIFEST=" + consistencySrc + " exists=" + existsSync(consistencySrc));
   // 1.5.12：包根 README 使用对外的中英终稿（中文主文档 + 英文副文档），避免交付包继续带旧版内部 README。
@@ -95,7 +112,7 @@ if (existsSync(scripts)) {
   // 包根已有 package-local 启动器（memory.cmd/start-mcp-http.cmd）；scripts/ 下是开发入口，
   // 不能覆盖包根，否则 ZIP 内入口会检查 ../programfiles 的开发路径（1.5.10 复核 P3-8）。
   const keepRootEntries = new Set(["memory.cmd", "start-mcp-http.cmd"]);
-  for (const name of ["install.ps1", "install.sh", "uninstall.ps1", "linux-setup.sh", "memory.cmd", "memory.sh", "start-gui.cmd", "start-gui.sh", "start-mcp-http.cmd"]) {
+  for (const name of ["install.ps1", "install.sh", "install.cmd", "uninstall.ps1", "linux-setup.sh", "memory.cmd", "memory.sh", "start-gui.cmd", "start-gui.sh", "start-mcp-http.cmd"]) {
     const dest = join(STAGE, name);
     if (keepRootEntries.has(name) && existsSync(dest)) continue;
     const src = join(scripts, name);

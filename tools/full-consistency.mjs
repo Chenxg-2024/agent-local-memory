@@ -48,8 +48,8 @@ const cmp = (name, paths) => {
 const accept = [findDoc(W, "REVIEW-" + String(META.version) + ".md")];
 if (PKG) accept.push(join(PKG, "REVIEW-" + String(META.version) + ".md"));
 cmp("REVIEW 工作副本" + (PKG ? "↔包" : ""), accept);
-cmp("PLAN 工作副本" + (PKG ? "↔包" : ""), [findDoc(W, "PLAN.md"), ...(PKG ? [join(PKG, "PLAN.md")] : [])]);
-for (const file of ["CHANGELOG.md", "README.md", "PLAN.md", "VERSIONING.md"]) {
+cmp("BLUEPRINT 工作副本" + (PKG ? "↔包" : ""), [findDoc(W, "BLUEPRINT.md"), ...(PKG ? [join(PKG, "BLUEPRINT.md")] : [])]);
+for (const file of ["CHANGELOG.md", "README.md", "BLUEPRINT.md", "VERSIONING.md"]) {
   cmp(file + " 工作副本↔包", PKG ? [findDoc(W, file), join(PKG, file)] : [findDoc(W, file)]);
 }
 cmp("SKILL(local-memory) 工作副本↔包", PKG ? [join(W, "skills/local-memory/SKILL.md"), join(PKG, "skills/local-memory/SKILL.md")] : [join(W, "skills/local-memory/SKILL.md")]);
@@ -72,7 +72,7 @@ if (PREDEPLOY) {
   console.log("SKIP  运行时安装目录（--predeploy：待部署；部署后去掉本参数重跑）");
 } else {
   cmp("CHANGELOG 运行时↔工作副本", [join(RT, "CHANGELOG.md"), findDoc(W, "CHANGELOG.md")]);
-  cmp("PLAN 运行时↔工作副本", [join(RT, "PLAN.md"), findDoc(W, "PLAN.md")]);
+  cmp("BLUEPRINT 运行时↔工作副本", [join(RT, "BLUEPRINT.md"), findDoc(W, "BLUEPRINT.md")]);
   cmp("install.ps1 运行时↔工作副本", [join(RT, "install.ps1"), join(scriptsDirOf(W), "install.ps1")]);
   cmp("gui/app.js 运行时↔工作副本", [join(RT, "gui/app.js"), join(W, "gui/app.js")]);
   for (const s of ["local-memory", "agent-local-memory-journal", "project-governance"]) {

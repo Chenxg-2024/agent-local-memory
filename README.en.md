@@ -1,4 +1,4 @@
-# agent-local-memory 1.5.14-fixed r1 (base 1.5.14)
+# agent-local-memory 1.5.14-fixed r2 (base 1.5.14)
 
 [简体中文](README.md) | English
 
@@ -6,11 +6,19 @@
 
 A local memory and skill infrastructure: it stores project conventions, facts, preferences, decisions and reusable workflows on your own machine, recalls the relevant context for the next request, keeps P0 rules stable in context, and turns repeated experience into reusable skills.
 
-> Current version: **1.5.14-fixed r1** (base version 1.5.14; releaseLabel `1.5.14-fixed-r1`) · See [CHANGELOG.md](CHANGELOG.md)
+> Current version: **1.5.14-fixed r2** (base version 1.5.14; releaseLabel `1.5.14-fixed-r2`) · See [CHANGELOG.md](CHANGELOG.md)
 >
-> Updated 2026-12-24 (1.5.14-fixed r1): per the 1.5.14 review report, fixed installer `$skillSrc` (D1), Loomy adapter `$Pkg` (D2), false positives in consistency/change-gate (D4/D5), GLM external-tool residue in the consistency manifest (D6) and external-plugin notes in README/SKILL (D7); runtime and package rebuilt.
+> Updated 2026-12-25 (1.5.14-fixed r2): added the Windows main-menu entry `install.cmd` (install/upgrade, repair, status check, uninstall, exit); manual, `-Yes` and non-interactive installs now all default to OpenCode; fixed 10 installer gaps (complete rollback, host cleanup moved after the runtime commit point, Codex legacy MCP controlled by the keep-old choice, GUI PID identity check, host-in-use detection, Pi/Loomy/Codex preflight, releaseLabel propagation, integrity check severity levels, static PowerShell variable gate, real install regression); runtime and package rebuilt.
 
 ## Features
+
+### 1.5.14-fixed r2 installer hardening (2026-12-25)
+
+- **Full menu entry**: double-click or run `install.cmd` on Windows to open the main menu: 1 install/upgrade, 2 repair/reinstall (incremental), 3 read-only status check, 4 uninstall, 5 exit; `install.cmd /help` and `install.cmd /status` also work. Host menu: 1 OpenCode (default), 2 Codex, 3 WorkBuddy, 4 Pi, 5 Loomy, 6 Hermes, 7 all detected hosts; pressing Enter, `-Yes` or a non-interactive run defaults to OpenCode.
+- **Safer upgrade with real rollback**: the pre-upgrade backup covers code directories, root files and `runtime\node-run.cmd`/`system-node.json`; failures during copy or validation roll back completely and remove files added by this run, leaving host plugins/config untouched; WAL validation failure keeps the new package plus `install-state.json` for retry after repair.
+- **Config preflight**: read-only checks before installing for Codex `hooks.json`, WorkBuddy `settings.json`, Pi `mcp.json`, Loomy `opencode.json` (plus Codex `config.toml` readability with `-WithMcp`); malformed JSON aborts without writing anything (`-DryRun` performs the same preflight).
+- **Safety and severity levels**: before stopping an old GUI the installer verifies the PID identity from its command line (if it cannot read the command line it does not kill); when the shared runtime lives under OpenCode's plugins directory, installing other hosts still checks for a running OpenCode; the "disable old versions" choice controls old plugins/skills and legacy Codex MCP together; hash/manifest mismatches fail hard while extra files outside the package only warn.
+- **Release label everywhere**: the package, runtime `runtime.json`, both pointers (`~/.config/agent-local-memory/runtime.json` and `~/.agent-memory/runtime.json`, refreshed together), `install-state.json` and the banner now carry `releaseLabel=1.5.14-fixed-r2` while keeping `version=1.5.14`; GUI `/health` and the WorkBuddy `plugin.json` `version` stay `1.5.14`.
 
 ### New in 1.5.14
 
@@ -113,11 +121,15 @@ memory doctor
 Windows:
 
 ```powershell
+# After extracting: double-click install.cmd for the main menu (install/upgrade, repair, status, uninstall, exit)
+# Or install from the command line (OpenCode is the default target)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Target opencode -Yes
 .\install.ps1 -Target pi -Yes
 .\install.ps1 -Target workbuddy -Yes
 .\install.ps1 -Target codex -Yes
 ```
+
+`install.cmd` menu: 1 install/upgrade, 2 repair/reinstall (`-UpgradeOnly`), 3 read-only status check, 4 uninstall, 5 exit; `install.cmd /help` shows usage, `install.cmd /status` runs the read-only check. Host numbers: 1 OpenCode (default), 2 Codex, 3 WorkBuddy, 4 Pi, 5 Loomy, 6 Hermes, 7 all detected hosts.
 
 Linux / macOS:
 

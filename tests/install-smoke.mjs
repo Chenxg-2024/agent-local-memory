@@ -30,13 +30,13 @@ if (process.platform !== "win32") {
 const home = mkdtempSync(join(tmpdir(), "am-install-home-"));
 const loomy = mkdtempSync(join(tmpdir(), "am-install-loomy-"));
 
-function runInstallAt(h, extra) {
+function runInstallAt(h, extra, loomyRoot = loomy) {
   const args = [
     "-NoProfile",
     "-ExecutionPolicy",
     "Bypass",
     "-Command",
-    `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; & '${install}' -HomeRoot '${h}' -LoomyRoot '${loomy}' -DryRun -NoLog ${extra.join(" ")}`,
+    `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; & '${install}' -HomeRoot '${h}' -LoomyRoot '${loomyRoot}' -DryRun -NoLog ${extra.join(" ")}`,
   ];
   const r = spawnSync("powershell", args, { encoding: "utf8", timeout: 120000 });
   return { code: r.status, out: String(r.stdout || "") + String(r.stderr || "") };
@@ -58,9 +58,14 @@ function snapshot(dir, base = dir, out = []) {
 
 const before = snapshot(home);
 const direct = runInstall(["-Yes"]);
+const releaseLabel = String(meta.releaseLabel || meta.version);
 check("直接安装 -Yes 退出码 0", direct.code === 0, "code=" + direct.code);
-check("直接安装使用默认目标 all", /目标:\s+all/.test(direct.out), direct.out.slice(0, 180));
-check("直接安装显示版本/旧版本策略", direct.out.includes(meta.version) && direct.out.includes("旧版本:"), "");
+check("直接安装使用默认目标 opencode", /目标:\s+opencode/.test(direct.out), direct.out.slice(0, 220));
+check(
+  "直接安装显示 releaseLabel/基础版本/旧版本策略",
+  direct.out.includes(releaseLabel) && direct.out.includes(meta.version) && direct.out.includes("旧版本:"),
+  direct.out.slice(0, 260),
+);
 check("直接安装不落盘运行时", !existsSync(join(home, ".config", "agent-local-memory", "runtime", "engine", "cli.mjs")));
 check("直接安装优先系统 Node", direct.out.includes("（系统："), direct.out.match(/Node:.*/)?.[0] || "");
 const bundledRun = runInstall(["-Yes", "-UseBundledNode"]);
@@ -72,10 +77,11 @@ check("DryRun 全量快照零写盘（路径/大小/mtime）", JSON.stringify(sn
 
 const wizard = runInstall(["-WizardDefaults"]);
 check("向导模式退出码 0", wizard.code === 0, "code=" + wizard.code);
-check("向导提供默认选项 [7]", /请输入编号 \[7\]/.test(wizard.out), wizard.out.slice(0, 220));
+check("向导提供默认选项 [1]", /请输入编号 \[1\]/.test(wizard.out), wizard.out.slice(0, 260));
+check("向导菜单 1) OpenCode（默认）", /1\) OpenCode（默认）/.test(wizard.out), wizard.out.slice(0, 260));
 check("向导默认 MCP=N", /是否安装 MCP 工具.*\[N\]/.test(wizard.out), "");
 check("向导默认停用旧版=Y", /升级时停用旧版本插件.*\[Y\]/.test(wizard.out), "");
-check("向导默认一路走完", /目标:\s+all/.test(wizard.out) && /MCP:\s+不启用/.test(wizard.out), "");
+check("向导默认一路走完", /目标:\s+opencode/.test(wizard.out) && /MCP:\s+不启用/.test(wizard.out), "");
 check("向导后仍零写盘（全量快照）", JSON.stringify(snapshot(home)) === JSON.stringify(before), "");
 
 // 1.5.10：损坏配置预检必须在写盘前中止，原文件字节不变。
@@ -84,7 +90,7 @@ mkdirSync(codexDir, { recursive: true });
 const corruptPath = join(codexDir, "hooks.json");
 const corruptText = "{ this is not json";
 writeFileSync(corruptPath, corruptText, "utf8");
-const corrupt = runInstall(["-Yes"]);
+const corrupt = runInstall(["-Yes", "-Target", "all"]);
 check("损坏配置预检退出非 0", corrupt.code !== 0, "code=" + corrupt.code);
 check("损坏配置原文件未改", readFileSync(corruptPath, "utf8") === corruptText, "");
 check("损坏配置输出可读", /配置预检失败|配置解析失败/.test(corrupt.out), corrupt.out.slice(0, 220));
@@ -96,10 +102,45 @@ check("损坏配置不生成 .bak", baks.length === 0, baks.join(","));
 const homeNull = mkdtempSync(join(tmpdir(), "am-install-null-"));
 mkdirSync(join(homeNull, ".workbuddy"), { recursive: true });
 writeFileSync(join(homeNull, ".workbuddy", "settings.json"), JSON.stringify({ hooks: null, keep: 1 }), "utf8");
-const nullRun = runInstallAt(homeNull, ["-Yes"]);
+const nullRun = runInstallAt(homeNull, ["-Yes", "-Target", "workbuddy"]);
 const nullText = readFileSync(join(homeNull, ".workbuddy", "settings.json"), "utf8");
 check("hooks:null HardSkip 且原文件未改", /hooks 结构异常|HardSkip|跳过该宿主 hook/.test(nullRun.out) && nullText.includes('"hooks":null'), nullRun.out.slice(-300));
 check("hooks:null 不生成 .bak", !readdirSync(join(homeNull, ".workbuddy")).some((n) => n.includes(".bak")), "");
+
+// 1.5.14-fixed r2（D6）：预检扩展 Pi mcp.json / Loomy opencode.json / Codex config.toml（-WithMcp）。
+const homePi = mkdtempSync(join(tmpdir(), "am-install-pi-"));
+mkdirSync(join(homePi, ".pi", "agent"), { recursive: true });
+const piMcp = join(homePi, ".pi", "agent", "mcp.json");
+const piBad = "{ broken mcp";
+writeFileSync(piMcp, piBad, "utf8");
+const piRun = runInstallAt(homePi, ["-Yes", "-Target", "pi"]);
+check("Pi 损坏 mcp.json 预检退出非 0", piRun.code !== 0 && /Pi 配置预检失败/.test(piRun.out), piRun.out.slice(0, 240));
+check("Pi 损坏配置原文件未改", readFileSync(piMcp, "utf8") === piBad, "");
+
+const homeLoomy = mkdtempSync(join(tmpdir(), "am-install-loomyh-"));
+const loomyBadRoot = mkdtempSync(join(tmpdir(), "am-install-loomybad-"));
+mkdirSync(join(loomyBadRoot, "opencode"), { recursive: true });
+const loomyCfg = join(loomyBadRoot, "opencode", "opencode.json");
+const loomyBad = "[1,2,3]";
+writeFileSync(loomyCfg, loomyBad, "utf8");
+const loomyRun = runInstallAt(homeLoomy, ["-Yes", "-Target", "loomy"], loomyBadRoot);
+check(
+  "Loomy 顶层非对象 opencode.json 预检退出非 0",
+  loomyRun.code !== 0 && /Loomy 配置预检失败/.test(loomyRun.out),
+  loomyRun.out.slice(0, 240),
+);
+check("Loomy 损坏配置原文件未改", readFileSync(loomyCfg, "utf8") === loomyBad, "");
+
+const homeToml = mkdtempSync(join(tmpdir(), "am-install-toml-"));
+mkdirSync(join(homeToml, ".codex"), { recursive: true });
+writeFileSync(join(homeToml, ".codex", "hooks.json"), "{}", "utf8");
+writeFileSync(join(homeToml, ".codex", "config.toml"), 'model = "test"\n', "utf8");
+const tomlRun = runInstallAt(homeToml, ["-Yes", "-Target", "codex", "-WithMcp"]);
+check(
+  "Codex -WithMcp 可读 config.toml 预检通过（DryRun）",
+  tomlRun.code === 0 && /MCP:\s+启用/.test(tomlRun.out),
+  tomlRun.out.slice(0, 280),
+);
 
 // 1.5.11 P3#5：GBK（chcp 936）控制台中文仍可读。
 const gbk = spawnSync("cmd", ["/c", "chcp", "936"], { encoding: "utf8", timeout: 30000 });

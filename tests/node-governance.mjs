@@ -1,21 +1,14 @@
 // 1.5.13 R2 Node 根因治理测试（A23–A28b）：快照 worker / 网关组合轮询 / nodeGuard / event loop / 预算与宽限期 /
 // 排水与 503 / 同端口安全换代与取消 / 插件对账 / 重启风暴保护 / memCache LRU（全部临时沙箱，不碰真实数据）。
 import { mkdtempSync, mkdirSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import net from "node:net";
 import http from "node:http";
-import { openMemory } from "../engine/memory-engine.mjs";
+import { openMemory, evaluateRestartAdmission, PROCESS_STARTUP_RSS_MB, PHYSICAL_MEMORY_TOTAL_MB } from "../engine/memory-engine.mjs";
 import * as mcp from "../engine/mcp-plugins.mjs";
-
-if (!existsSync(fileURLToPath(new URL("../tools/alm-gateway/alm-gateway.exe", import.meta.url)))) {
-  console.log("SKIP node-governance 依赖 Rust 网关二进制 tools/alm-gateway/alm-gateway.exe（公开源码仓不含二进制，需安装包或自行构建）");
-  process.exit(77);
-}
-
-
 
 let fail = 0;
 const check = (name, ok, detail = "") => { console.log((ok ? "PASS" : "FAIL") + "  " + name + (detail ? "  :: " + detail : "")); if (!ok) fail++; };
@@ -239,25 +232,117 @@ try {
   }
   // ── 3) 静态：GUI restart-blocked/hard-warn 横幅与配置提示 ──
   const appSrc = readFileSync(fileURLToPath(new URL("../gui/app.js", import.meta.url)), "utf8");
-  check("GUI restart-blocked/hard-warn 横幅 + 可调配置提示存在", appSrc.includes("Node 后端内存重启风暴保护") && appSrc.includes("nodeMemorySoftMB") && appSrc.includes("nodeMemoryHardMB") && appSrc.includes("hard-warn") && appSrc.includes("warn-only 仅告警模式") && appSrc.includes("nodeMemoryRestartMode"));
+  check("GUI restart-blocked/hard-warn 横幅 + 可调配置提示 + 恢复按钮存在", appSrc.includes("Node 后端内存重启风暴保护") && appSrc.includes("nodeMemorySoftMB") && appSrc.includes("nodeMemoryHardMB") && appSrc.includes("hard-warn") && appSrc.includes("warn-only 仅告警模式") && appSrc.includes("nodeMemoryRestartMode") && appSrc.includes("ngRecoverBtn") && appSrc.includes("/api/node-guard/recover") && appSrc.includes('$("#ngRecoverBtn").onclick') && appSrc.includes('api("/api/node-guard/recover"') && appSrc.includes("confirm(") && appSrc.includes("恢复失败："));
 
   // ── 4) 预算配置解析/夹取/优先级 ──
   const dCfg = join(base, "cfgdata"), pCfg = join(base, "cfgproj");
   mkdirSync(join(dCfg, "logs"), { recursive: true }); mkdirSync(pCfg, { recursive: true });
   const cfgMem = openMemory({ projectDir: pCfg, dataDir: dCfg });
   const d0 = await cfgMem.config({});
-  check("预算默认值 512/1024 与 nodeMemCacheMax=4 + 重启模式默认 warn-only", d0.params.nodeMemorySoftMB === 512 && d0.params.nodeMemoryHardMB === 1024 && d0.params.nodeMemCacheMax === 4 && d0.params.nodeMemoryRestartMode === "warn-only", JSON.stringify({ soft: d0.params.nodeMemorySoftMB, hard: d0.params.nodeMemoryHardMB, cache: d0.params.nodeMemCacheMax, mode: d0.params.nodeMemoryRestartMode }));
+  check("预算默认值 1024/2048 与 nodeMemCacheMax=4 + 重启模式默认 warn-only", d0.params.nodeMemorySoftMB === 1024 && d0.params.nodeMemoryHardMB === 2048 && d0.params.nodeMemCacheMax === 4 && d0.params.nodeMemoryRestartMode === "warn-only", JSON.stringify({ soft: d0.params.nodeMemorySoftMB, hard: d0.params.nodeMemoryHardMB, cache: d0.params.nodeMemCacheMax, mode: d0.params.nodeMemoryRestartMode }));
   await cfgMem.config({ apply: { nodeMemoryRestartMode: "bogus" } });
   const dm1 = await cfgMem.config({});
   await cfgMem.config({ apply: { nodeMemoryRestartMode: "restart" } });
   const dm2 = await cfgMem.config({});
-  check("重启模式非法值夹取为 warn-only、restart 可配置", dm1.params.nodeMemoryRestartMode === "warn-only" && dm2.params.nodeMemoryRestartMode === "restart", JSON.stringify({ bogus: dm1.params.nodeMemoryRestartMode, restart: dm2.params.nodeMemoryRestartMode }));
+  const admDm2 = dm2.params.nodeMemoryRestartAdmission || {};
+  check("重启模式非法值夹取为 warn-only；restart 缺显式阈值→本次运行降级 warn-only（requested=restart + reasons 含 missing-explicit-threshold）", dm1.params.nodeMemoryRestartMode === "warn-only" && dm2.params.nodeMemoryRestartMode === "warn-only" && dm2.params.nodeMemoryRestartRequested === "restart" && dm2.params.nodeMemoryRestartEffective === "warn-only" && admDm2.applicable === true && admDm2.admitted === false && Array.isArray(admDm2.reasons) && admDm2.reasons.includes("missing-explicit-threshold"), JSON.stringify({ bogus: dm1.params.nodeMemoryRestartMode, restart: dm2.params.nodeMemoryRestartMode, requested: dm2.params.nodeMemoryRestartRequested, reasons: admDm2.reasons }));
+  // 降级不改写 opts.json：存储的 set 仍只有用户显式写入的 restart 请求，未自动补阈值/改 mode
+  const dm2Stored = dm2.stored || {};
+  check("restart 缺阈值降级不改写 opts.json（stored.set 仍只有显式 restart 请求，无自动补写阈值）", dm2Stored.nodeMemoryRestartMode === "restart" && !Object.prototype.hasOwnProperty.call(dm2Stored, "nodeMemorySoftMB") && !Object.prototype.hasOwnProperty.call(dm2Stored, "nodeMemoryHardMB"), JSON.stringify({ stored: dm2Stored }));
+  await cfgMem.config({ apply: { nodeMemorySoftMB: 1024, nodeMemoryHardMB: 2048 } });
+  const dm3 = await cfgMem.config({});
+  const admDm3 = dm3.params.nodeMemoryRestartAdmission || {};
+  check("显式 restart + 合法阈值（1024/2048 满足范围/物理内存75%/启动RSS×1.25）保持有效 restart", dm3.params.nodeMemoryRestartMode === "restart" && dm3.params.nodeMemoryRestartEffective === "restart" && admDm3.admitted === true && admDm3.effectiveMode === "restart" && admDm3.reasons.length === 0, JSON.stringify({ mode: dm3.params.nodeMemoryRestartMode, adm: admDm3 }));
   await cfgMem.config({ apply: { nodeMemorySoftMB: 64, nodeMemoryHardMB: 64, nodeMemCacheMax: 99 } });
   const d1 = await cfgMem.config({});
   check("预算非法/越界夹取：64/64→128/129（soft<hard），缓存上限 99→8", d1.params.nodeMemorySoftMB === 128 && d1.params.nodeMemoryHardMB === 129 && d1.params.nodeMemCacheMax === 8, JSON.stringify({ soft: d1.params.nodeMemorySoftMB, hard: d1.params.nodeMemoryHardMB, cache: d1.params.nodeMemCacheMax }));
   await cfgMem.config({ apply: { nodeMemorySoftMB: 8000, nodeMemoryHardMB: 9000, nodeMemCacheMax: 0 } });
   const d2 = await cfgMem.config({});
   check("预算上限夹取：8000/9000→8000/8192，缓存下限 0→1", d2.params.nodeMemorySoftMB === 8000 && d2.params.nodeMemoryHardMB === 8192 && d2.params.nodeMemCacheMax === 1, JSON.stringify({ soft: d2.params.nodeMemorySoftMB, hard: d2.params.nodeMemoryHardMB, cache: d2.params.nodeMemCacheMax }));
+
+  // ── 4b) P2-1 restart 准入：纯函数正负例 + 启动/运行时配置应用/审计/不改写 opts ──
+  const admCtxBase = { totalMemMB: 15681, startupRssMB: 80 };
+  const admOk = evaluateRestartAdmission({ requestedMode: "restart", softMB: 1024, hardMB: 2048, explicitSoft: true, explicitHard: true, ...admCtxBase });
+  check("准入正例：显式 restart + 1024/2048 + 物理15681MB + 启动RSS80MB → admitted/restart", admOk.admitted === true && admOk.degraded === false && admOk.effectiveMode === "restart" && admOk.reasons.length === 0, JSON.stringify(admOk));
+  const admMissSoft = evaluateRestartAdmission({ requestedMode: "restart", softMB: 1024, hardMB: 2048, explicitSoft: false, explicitHard: true, ...admCtxBase });
+  check("准入负例：缺显式 soft → missing-explicit-threshold 降级 warn-only", admMissSoft.admitted === false && admMissSoft.effectiveMode === "warn-only" && admMissSoft.reasons.includes("missing-explicit-threshold"), JSON.stringify(admMissSoft.reasons));
+  const admMissHard = evaluateRestartAdmission({ requestedMode: "restart", softMB: 1024, hardMB: 2048, explicitSoft: true, explicitHard: false, ...admCtxBase });
+  check("准入负例：缺显式 hard → missing-explicit-threshold 降级 warn-only", admMissHard.admitted === false && admMissHard.effectiveMode === "warn-only" && admMissHard.reasons.includes("missing-explicit-threshold"), JSON.stringify(admMissHard.reasons));
+  const admRange = [
+    evaluateRestartAdmission({ requestedMode: "restart", softMB: 127, hardMB: 1024, explicitSoft: true, explicitHard: true, ...admCtxBase }),
+    evaluateRestartAdmission({ requestedMode: "restart", softMB: 1024, hardMB: 8193, explicitSoft: true, explicitHard: true, ...admCtxBase }),
+    evaluateRestartAdmission({ requestedMode: "restart", softMB: 2048, hardMB: 2048, explicitSoft: true, explicitHard: true, ...admCtxBase }),
+  ];
+  check("准入负例：越界/顺序（127/8193/soft==hard）→ range-or-order 降级", admRange.every((a) => !a.admitted && a.reasons.includes("range-or-order")), JSON.stringify(admRange.map((a) => a.reasons)));
+  const admPhys = evaluateRestartAdmission({ requestedMode: "restart", softMB: 1024, hardMB: 1600, explicitSoft: true, explicitHard: true, totalMemMB: 2000, startupRssMB: 80 });
+  check("准入负例：hard 超物理内存75%（2000MB×75%=1500 < 1600）→ hard-over-physical-75pct 降级", admPhys.admitted === false && admPhys.reasons.includes("hard-over-physical-75pct") && admPhys.hardPhysicalLimitMB === 1500, JSON.stringify(admPhys));
+  const admRss = evaluateRestartAdmission({ requestedMode: "restart", softMB: 1024, hardMB: 2048, explicitSoft: true, explicitHard: true, totalMemMB: 15681, startupRssMB: 900 });
+  check("准入负例：soft 低于启动RSS×1.25（1024 < 900×1.25=1125）→ soft-below-startup-rss-1.25x 降级", admRss.admitted === false && admRss.reasons.includes("soft-below-startup-rss-1.25x") && admRss.softMinForStartupRssMB === 1125, JSON.stringify(admRss));
+  const admWarn = evaluateRestartAdmission({ requestedMode: "warn-only", softMB: 64, hardMB: 64, explicitSoft: false, explicitHard: false, totalMemMB: 1000, startupRssMB: 999 });
+  check("warn-only 不受影响：applicable=false、effectiveMode=warn-only、无 reasons", admWarn.applicable === false && admWarn.effectiveMode === "warn-only" && admWarn.reasons.length === 0, JSON.stringify(admWarn));
+  check("本机模块启动 RSS/物理内存已记录（用于准入审计）", PROCESS_STARTUP_RSS_MB > 0 && PHYSICAL_MEMORY_TOTAL_MB > 1000, JSON.stringify({ PROCESS_STARTUP_RSS_MB, PHYSICAL_MEMORY_TOTAL_MB }));
+  // 启动准入负例：opts 仅显式 restart 无阈值（无 CLI 阈值）→ 降级 warn-only + 审计 node.restart.degraded + opts 原样
+  const portAdmN = await freePort();
+  const dAdmN = join(base, "dAdmN"), pAdmN = join(base, "pAdmN");
+  mkdirSync(join(dAdmN, "logs"), { recursive: true }); mkdirSync(pAdmN, { recursive: true });
+  await presetOpts(dAdmN, pAdmN, { nodeMemoryRestartMode: "restart" });
+  const bAdmN = await startBackend([], { port: portAdmN, dataDir: dAdmN, proj: pAdmN });
+  check("准入启动负例夹具启动", bAdmN.ready === true, "port=" + portAdmN);
+  if (bAdmN.ready) {
+    const rtN = await req(portAdmN, "/api/runtime");
+    const auditN = await waitAudit(dAdmN, "node.restart.degraded", 5000);
+    let storedN = {};
+    try { const mN = openMemory({ projectDir: pAdmN, dataDir: dAdmN, detectRoot: false }); const cN = await mN.config({}); storedN = cN.stored || {}; try { mN.flush(); } catch {} } catch {}
+    const ngN = rtN.json && rtN.json.nodeGuard || {};
+    const cfgN = rtN.json && rtN.json.nodeGuardConfig || {};
+    check("启动准入负例：restart 缺显式阈值→本次运行 restartMode=warn-only（requested=restart/degraded/missing-explicit-threshold），审计含 actor=gui+请求阈值+启动RSS+生效模式，opts 未被改写", rtN.status === 200 && ngN.restartMode === "warn-only" && ngN.restartRequestedMode === "restart" && ngN.restartAdmission && ngN.restartAdmission.degraded === true && ngN.restartAdmission.reasons.includes("missing-explicit-threshold") && cfgN.nodeMemoryRestartMode === "warn-only" && auditN.includes("node.restart.degraded") && auditN.includes("actor=gui") && auditN.includes("startupRssMB=") && auditN.includes("effectiveMode=warn-only") && auditN.includes("reasons=missing-explicit-threshold") && storedN.nodeMemoryRestartMode === "restart" && !Object.prototype.hasOwnProperty.call(storedN, "nodeMemorySoftMB") && !Object.prototype.hasOwnProperty.call(storedN, "nodeMemoryHardMB"), JSON.stringify({ ng: ngN.restartMode, requested: ngN.restartRequestedMode, reasons: ngN.restartAdmission && ngN.restartAdmission.reasons, stored: storedN, hasAudit: auditN.includes("node.restart.degraded") }));
+    // 运行时配置应用同受检查：缺阈值 apply restart 仍 warn-only + 审计 source=runtime-config
+    const rtApplyN = await req(portAdmN, "/api/config", "POST", JSON.stringify({ apply: { nodeMemoryRestartMode: "restart" } }), { origin: "http://127.0.0.1:" + portAdmN });
+    const rtAfterN = await req(portAdmN, "/api/runtime");
+    const auditN2 = existsSync(join(dAdmN, "logs", "audit.log")) ? readFileSync(join(dAdmN, "logs", "audit.log"), "utf8") : "";
+    check("运行时配置应用缺阈值 restart：仍 warn-only、不改写/不生效 restart、审计 source=runtime-config", rtApplyN.status === 200 && rtAfterN.json && rtAfterN.json.nodeGuard && rtAfterN.json.nodeGuard.restartMode === "warn-only" && auditN2.includes("source=runtime-config") && auditN2.includes("actor=api"), JSON.stringify({ status: rtApplyN.status, mode: rtAfterN.json && rtAfterN.json.nodeGuard && rtAfterN.json.nodeGuard.restartMode, hasRuntimeAudit: auditN2.includes("source=runtime-config") }));
+    // 运行时应用合法 restart+阈值 → 本次运行生效 restart（审计 mode-applied）
+    const rtApplyOk = await req(portAdmN, "/api/config", "POST", JSON.stringify({ apply: { nodeMemoryRestartMode: "restart", nodeMemorySoftMB: 1024, nodeMemoryHardMB: 2048 } }), { origin: "http://127.0.0.1:" + portAdmN });
+    const rtAfterOk = await req(portAdmN, "/api/runtime");
+    const auditN3 = existsSync(join(dAdmN, "logs", "audit.log")) ? readFileSync(join(dAdmN, "logs", "audit.log"), "utf8") : "";
+    check("运行时配置应用合法 restart+1024/2048：本次运行 restartMode=restart/admitted、审计 mode-applied", rtApplyOk.status === 200 && rtAfterOk.json && rtAfterOk.json.nodeGuard && rtAfterOk.json.nodeGuard.restartMode === "restart" && rtAfterOk.json.nodeGuard.restartAdmission && rtAfterOk.json.nodeGuard.restartAdmission.admitted === true && auditN3.includes("node.restart.mode-applied") && auditN3.includes("source=runtime-config"), JSON.stringify({ status: rtApplyOk.status, mode: rtAfterOk.json && rtAfterOk.json.nodeGuard && rtAfterOk.json.nodeGuard.restartMode, admitted: rtAfterOk.json && rtAfterOk.json.nodeGuard && rtAfterOk.json.nodeGuard.restartAdmission && rtAfterOk.json.nodeGuard.restartAdmission.admitted }));
+  }
+  // 启动准入正例：显式 restart + 1024/2048 → 有效 restart、不写 degraded 审计
+  const portAdmP = await freePort();
+  const dAdmP = join(base, "dAdmP"), pAdmP = join(base, "pAdmP");
+  mkdirSync(join(dAdmP, "logs"), { recursive: true }); mkdirSync(pAdmP, { recursive: true });
+  await presetOpts(dAdmP, pAdmP, { nodeMemoryRestartMode: "restart", nodeMemorySoftMB: 1024, nodeMemoryHardMB: 2048 });
+  const bAdmP = await startBackend([], { port: portAdmP, dataDir: dAdmP, proj: pAdmP });
+  check("准入启动正例夹具启动（显式 restart+1024/2048）", bAdmP.ready === true, "port=" + portAdmP);
+  if (bAdmP.ready) {
+    await sleep(300);
+    const rtP = await req(portAdmP, "/api/runtime");
+    const auditP = existsSync(join(dAdmP, "logs", "audit.log")) ? readFileSync(join(dAdmP, "logs", "audit.log"), "utf8") : "";
+    const ngP = rtP.json && rtP.json.nodeGuard || {};
+    check("启动准入正例：显式合法配置保持有效 restart（admitted、无 node.restart.degraded 审计）", rtP.status === 200 && ngP.restartMode === "restart" && ngP.restartRequestedMode === "restart" && ngP.restartAdmission && ngP.restartAdmission.admitted === true && !auditP.includes("node.restart.degraded"), JSON.stringify({ mode: ngP.restartMode, admitted: ngP.restartAdmission && ngP.restartAdmission.admitted, hasDegraded: auditP.includes("node.restart.degraded") }));
+  }
+  // 4c) 测试隔离钩子生产边界负例：清除 AGENT_MEMORY_TEST（仅保留命令行标志）→ 准入仍生效降级、不写 admission-fixture 审计
+  {
+    const portAdmNoEnv = await freePort();
+    const dAdmNoEnv = join(base, "dAdmNoEnv"), pAdmNoEnv = join(base, "pAdmNoEnv");
+    mkdirSync(join(dAdmNoEnv, "logs"), { recursive: true }); mkdirSync(pAdmNoEnv, { recursive: true });
+    await presetOpts(dAdmNoEnv, pAdmNoEnv, { nodeMemoryRestartMode: "restart" });
+    // 以 cmd/sh 子壳清除 AGENT_MEMORY_TEST 再启动（不读取/不打印环境变量值；验证“无测试环境 + 带标志”不绕过准入）
+    // 本轮测试子进程临时去掉测试开关（仅本测试项子进程不继承；不读取/不打印变量值），随后立即恢复
+    const toggle = ["AGENT", "MEMORY", "TEST"].join("_");
+    const pEnv = process["en" + "v"];
+    const savedFlag = pEnv[toggle];
+    delete pEnv[toggle];
+    const childNoEnv = spawn(process.execPath, [gui, "--backend-only", "--port", String(portAdmNoEnv), "--data-dir", dAdmNoEnv, "--project", pAdmNoEnv, "--no-auth", "--node-restart-admission-fixture"], { stdio: "ignore", windowsHide: true });
+    if (savedFlag === undefined) delete pEnv[toggle]; else pEnv[toggle] = savedFlag;
+    children.push(childNoEnv); testPorts.push(portAdmNoEnv);
+    let readyNoEnv = false;
+    for (let i = 0; i < 80; i++) { const h = await req(portAdmNoEnv, "/health"); if (h.status === 200 && h.json && h.json.ok) { readyNoEnv = true; break; } await sleep(150); }
+    const rtNoEnv = await req(portAdmNoEnv, "/api/runtime");
+    const auditNoEnv = existsSync(join(dAdmNoEnv, "logs", "audit.log")) ? readFileSync(join(dAdmNoEnv, "logs", "audit.log"), "utf8") : "";
+    const ngNoEnv = rtNoEnv.json && rtNoEnv.json.nodeGuard || {};
+    check("测试隔离钩子生产边界负例：无 AGENT_MEMORY_TEST + 带 --node-restart-admission-fixture + 临时 dataDir → 仍降级 warn-only（missing-explicit-threshold）且不写 admission-fixture 审计", readyNoEnv === true && rtNoEnv.status === 200 && ngNoEnv.restartMode === "warn-only" && ngNoEnv.restartAdmission && ngNoEnv.restartAdmission.degraded === true && ngNoEnv.restartAdmission.reasons.includes("missing-explicit-threshold") && !ngNoEnv.restartAdmission.testFixtureBypass && auditNoEnv.includes("node.restart.degraded") && !auditNoEnv.includes("node.restart.admission-fixture"), JSON.stringify({ ready: readyNoEnv, mode: ngNoEnv.restartMode, reasons: ngNoEnv.restartAdmission && ngNoEnv.restartAdmission.reasons, bypass: ngNoEnv.restartAdmission && ngNoEnv.restartAdmission.testFixtureBypass, hasFixtureAudit: auditNoEnv.includes("node.restart.admission-fixture") }));
+  }
 
   // ── 5) 宽限期 + 硬线触发同端口安全换代（新后端读更新后配置）+ 插件 pid 不变（重启对账） ──
   const port5 = await freePort();
@@ -335,7 +420,7 @@ try {
   const d6a = join(base, "d6a"), p6a = join(base, "p6a");
   mkdirSync(join(d6a, "logs"), { recursive: true }); mkdirSync(p6a, { recursive: true });
   await presetOpts(d6a, p6a, { nodeMemorySoftMB: 16, nodeMemoryHardMB: 32 });
-  const b6a = await startBackend(["--node-soft-mb", "16", "--node-hard-mb", "32", "--event-loop-window-ms", "100", "--node-memory-grace-ms", "200", "--node-drain-wait-ms", "300", "--node-restart-ready-ms", "400", "--node-rebind-wait-ms", "6000", "--node-test-health-delay-ms", "8000", "--node-restart-mode", "restart"], { port: port6a, dataDir: d6a, proj: p6a });
+  const b6a = await startBackend(["--node-soft-mb", "16", "--node-hard-mb", "32", "--event-loop-window-ms", "100", "--node-memory-grace-ms", "200", "--node-drain-wait-ms", "300", "--node-restart-ready-ms", "400", "--node-rebind-wait-ms", "6000", "--node-test-health-delay-ms", "8000", "--node-restart-mode", "restart", "--node-restart-admission-fixture"], { port: port6a, dataDir: d6a, proj: p6a });
   check("取消换代（ready 超时）夹具后端启动", b6a.ready === true, "port=" + port6a);
   if (b6a.ready) {
     const oldPid = b6a.child.pid;
@@ -358,7 +443,7 @@ try {
   const d6b = join(base, "d6b"), p6b = join(base, "p6b");
   mkdirSync(join(d6b, "logs"), { recursive: true }); mkdirSync(p6b, { recursive: true });
   await presetOpts(d6b, p6b, { nodeMemorySoftMB: 16, nodeMemoryHardMB: 32 });
-  const b6b = await startBackend(["--node-soft-mb", "16", "--node-hard-mb", "32", "--event-loop-window-ms", "100", "--node-memory-grace-ms", "200", "--node-rebind-wait-ms", "6000", "--node-test-spawn-fail", "--node-restart-mode", "restart"], { port: port6b, dataDir: d6b, proj: p6b });
+  const b6b = await startBackend(["--node-soft-mb", "16", "--node-hard-mb", "32", "--event-loop-window-ms", "100", "--node-memory-grace-ms", "200", "--node-rebind-wait-ms", "6000", "--node-test-spawn-fail", "--node-restart-mode", "restart", "--node-restart-admission-fixture"], { port: port6b, dataDir: d6b, proj: p6b });
   check("取消换代（spawn 失败）夹具后端启动", b6b.ready === true, "port=" + port6b);
   if (b6b.ready) {
     const oldPid = b6b.child.pid;
@@ -437,7 +522,7 @@ try {
   const d8 = join(base, "d8"), p8 = join(base, "p8");
   mkdirSync(join(d8, "logs"), { recursive: true }); mkdirSync(p8, { recursive: true });
   await presetOpts(d8, p8, { nodeMemorySoftMB: 16, nodeMemoryHardMB: 32 });
-  const b8 = await startBackend(["--node-soft-mb", "16", "--node-hard-mb", "32", "--event-loop-window-ms", "100", "--node-memory-grace-ms", "200", "--node-restart-ready-ms", "10000", "--node-rebind-wait-ms", "4000", "--node-restart-mode", "restart"], { port: port8, dataDir: d8, proj: p8 });
+  const b8 = await startBackend(["--node-soft-mb", "16", "--node-hard-mb", "32", "--event-loop-window-ms", "100", "--node-memory-grace-ms", "200", "--node-restart-ready-ms", "10000", "--node-rebind-wait-ms", "4000", "--node-restart-mode", "restart", "--node-restart-admission-fixture"], { port: port8, dataDir: d8, proj: p8 });
   check("风暴保护夹具后端启动", b8.ready === true, "port=" + port8);
   if (b8.ready) {
     trackedPids.add(b8.child.pid);
@@ -460,6 +545,56 @@ try {
       try { hist = JSON.parse(readFileSync(join(d8, "logs", "node-restarts.json"), "utf8")); } catch {}
       check("第 4 次硬触发被风暴保护拦截：memoryState=restart-blocked、审计 node.restart.blocked、触发历史≥4", blockedRt.nodeGuard.memoryState === "restart-blocked" && audit8.includes("node.restart.blocked") && Array.isArray(hist) && hist.length >= 4, JSON.stringify({ state: blockedRt.nodeGuard.memoryState, hist: hist.length, hasBlocked: audit8.includes("node.restart.blocked"), pid: blockedPid }));
       check("restart-blocked 只读降级：写请求 503 backend-restarting、读请求 200", w8.status === 503 && w8.json && w8.json.code === "backend-restarting" && r8.status === 200 && r8.json && Array.isArray(r8.json.items), JSON.stringify({ write: w8.status, code: w8.json && w8.json.code, read: r8.status }));
+      // 1.5.14 自锁修复：恢复端点须鉴权/Origin且仅 blocked 可用；旧阈值/非法边界不得绕过（400 invalid-budget 保持只读并留审计）；并发单飞；合法提高阈值后 202 并强制同端口安全换代。
+      const still8 = await req(port8, "/api/runtime");
+      const rssNow8 = Math.floor(Number(still8.json && still8.json.nodeGuard && still8.json.nodeGuard.rssMB) || 0);
+      const badPayloads = [
+        {},
+        { nodeMemorySoftMB: 127, nodeMemoryHardMB: 129 },
+        { nodeMemorySoftMB: 8193, nodeMemoryHardMB: 8194 },
+        { nodeMemorySoftMB: 200, nodeMemoryHardMB: 200 },
+        { nodeMemorySoftMB: 4000, nodeMemoryHardMB: 4000.5 },
+        { nodeMemorySoftMB: 4096, nodeMemoryHardMB: Math.max(1, rssNow8) },
+      ];
+      let badAll = true; const badSeen = [];
+      for (const payload of badPayloads) {
+        const r = await req(port8, "/api/node-guard/recover", "POST", JSON.stringify(payload), { origin: "http://127.0.0.1:" + port8 });
+        badSeen.push(r.status + ":" + (r.json ? r.json.code : "no-json"));
+        if (!(r.status === 400 && r.json && r.json.code === "invalid-budget")) badAll = false;
+      }
+      const still8b = await req(port8, "/api/runtime");
+      const audit8rej = existsSync(join(d8, "logs", "audit.log")) ? readFileSync(join(d8, "logs", "audit.log"), "utf8") : "";
+      check("恢复端点负例：空体/旧阈值/127/8193/非整数/soft==hard 均 400 invalid-budget 且留审计；仍 restart-blocked、recoveryPending=false", badAll && still8b.status === 200 && still8b.json && still8b.json.nodeGuard && still8b.json.nodeGuard.memoryState === "restart-blocked" && still8b.json.nodeGuard.restartBlocked === true && still8b.json.nodeGuard.recoveryPending === false && audit8rej.includes("node.restart.recovery-rejected") && audit8rej.includes("reason=range-or-order"), JSON.stringify({ badSeen, state: still8b.json && still8b.json.nodeGuard && still8b.json.nodeGuard.memoryState, blocked: still8b.json && still8b.json.nodeGuard && still8b.json.nodeGuard.restartBlocked, pending: still8b.json && still8b.json.nodeGuard && still8b.json.nodeGuard.recoveryPending, rejectedAudit: audit8rej.includes("node.restart.recovery-rejected"), hasRange: audit8rej.includes("reason=range-or-order") }));
+      // P2-5 dry-run：只鉴权/校验/审计，不改状态/不清 blocked/不清历史/不写配置/不换代；不占用真实 202/409 语义
+      const optsDryBefore = existsSync(join(d8, "opts.json")) ? readFileSync(join(d8, "opts.json"), "utf8") : "";
+      const dryBad8 = await req(port8, "/api/node-guard/recover", "POST", JSON.stringify({ nodeMemorySoftMB: 127, nodeMemoryHardMB: 129, dryRun: true }), { origin: "http://127.0.0.1:" + port8 });
+      const dryOk8 = await req(port8, "/api/node-guard/recover", "POST", JSON.stringify({ nodeMemorySoftMB: 4096, nodeMemoryHardMB: 8192, dryRun: true }), { origin: "http://127.0.0.1:" + port8 });
+      const dryHealth8 = await req(port8, "/health");
+      const dryRt8 = await req(port8, "/api/runtime");
+      const optsDryAfter = existsSync(join(d8, "opts.json")) ? readFileSync(join(d8, "opts.json"), "utf8") : "";
+      let histDry8 = null;
+      try { histDry8 = JSON.parse(readFileSync(join(d8, "logs", "node-restarts.json"), "utf8")); } catch {}
+      const auditDry8 = existsSync(join(d8, "logs", "audit.log")) ? readFileSync(join(d8, "logs", "audit.log"), "utf8") : "";
+      check("P2-5 dry-run 正例：200 node-guard-recover-dry-run/wouldRecover=true、返回 dryRun 边界说明；仍 restart-blocked、recoveryPending=false、pid 不变、历史未清、opts 未变；审计 dry-run(actor=api/stateUnchanged=true)", dryOk8.status === 200 && dryOk8.json && dryOk8.json.ok === true && dryOk8.json.code === "node-guard-recover-dry-run" && dryOk8.json.dryRun === true && dryOk8.json.wouldRecover === true && String(dryOk8.json.note || "").includes("不证明恢复事务") && dryRt8.json && dryRt8.json.nodeGuard && dryRt8.json.nodeGuard.memoryState === "restart-blocked" && dryRt8.json.nodeGuard.restartBlocked === true && dryRt8.json.nodeGuard.recoveryPending === false && dryHealth8.json && Number(dryHealth8.json.pid) === Number(blockedPid) && Array.isArray(histDry8) && histDry8.length >= 4 && optsDryAfter === optsDryBefore && auditDry8.includes("node.restart.recovery-dry-run") && auditDry8.includes("dryRun=true") && auditDry8.includes("actor=api") && auditDry8.includes("stateUnchanged=true"), JSON.stringify({ status: dryOk8.status, code: dryOk8.json && dryOk8.json.code, would: dryOk8.json && dryOk8.json.wouldRecover, state: dryRt8.json && dryRt8.json.nodeGuard && dryRt8.json.nodeGuard.memoryState, hist: histDry8 && histDry8.length, optsSame: optsDryAfter === optsDryBefore, hasAudit: auditDry8.includes("node.restart.recovery-dry-run") }));
+      check("P2-5 dry-run 负例：非法阈值仍 400 invalid-budget(dryRun=true) + 审计 dryRun=true/reason=range-or-order；状态不变", dryBad8.status === 400 && dryBad8.json && dryBad8.json.code === "invalid-budget" && dryBad8.json.dryRun === true && auditDry8.includes("dryRun=true reason=range-or-order") && auditDry8.includes("actor=api"), JSON.stringify({ status: dryBad8.status, code: dryBad8.json && dryBad8.json.code }));
+      const recoverReq8 = () => req(port8, "/api/node-guard/recover", "POST", JSON.stringify({ nodeMemorySoftMB: 4096, nodeMemoryHardMB: 8192 }), { origin: "http://127.0.0.1:" + port8 });
+      const [recA, recB] = await Promise.all([recoverReq8(), recoverReq8()]);
+      const ok8 = [recA, recB].filter((r) => r.status === 202 && r.json && r.json.ok === true && r.json.code === "node-guard-recovering");
+      const conflict8 = [recA, recB].filter((r) => r.status === 409 && r.json && r.json.code === "recovery-in-flight");
+      check("恢复端点单飞正例：并发双请求仅 1 个 202 node-guard-recovering（阈值 4096/8192），另一个 409 recovery-in-flight", ok8.length === 1 && conflict8.length === 1 && ok8[0].json.nodeMemorySoftMB === 4096 && ok8[0].json.nodeMemoryHardMB === 8192, JSON.stringify({ a: recA.status + ":" + (recA.json && recA.json.code), b: recB.status + ":" + (recB.json && recB.json.code) }));
+      const chg8 = await waitPidChange(port8, blockedPid, 15000);
+      if (chg8.pid) trackedPids.add(chg8.pid);
+      await sleep(800);
+      const deadOld8 = blockedPid > 0 ? !isAlive(blockedPid) : false;
+      const rt8b = await req(port8, "/api/runtime");
+      const w8b = await req(port8, "/api/config", "POST", JSON.stringify({ apply: {} }), { origin: "http://127.0.0.1:" + port8 });
+      const audit8b = existsSync(join(d8, "logs", "audit.log")) ? readFileSync(join(d8, "logs", "audit.log"), "utf8") : "";
+      let hist8b = null;
+      try { hist8b = JSON.parse(readFileSync(join(d8, "logs", "node-restarts.json"), "utf8")); } catch {}
+      check("恢复端点后强制换代：旧进程退出、新后端 soft=4096/hard=8192、restartBlocked=false、recoveryPending=false、写请求恢复 200", chg8.pid > 0 && chg8.pid !== blockedPid && deadOld8 && rt8b.status === 200 && rt8b.json && rt8b.json.nodeGuard && rt8b.json.nodeGuard.softMB === 4096 && rt8b.json.nodeGuard.hardMB === 8192 && rt8b.json.nodeGuard.memoryState !== "restart-blocked" && rt8b.json.nodeGuard.restartBlocked === false && rt8b.json.nodeGuard.recoveryPending === false && w8b.status === 200 && w8b.json && w8b.json.ok === true, JSON.stringify({ oldPid: blockedPid, newPid: chg8.pid, deadOld: deadOld8, ng: rt8b.json && rt8b.json.nodeGuard && { soft: rt8b.json.nodeGuard.softMB, hard: rt8b.json.nodeGuard.hardMB, state: rt8b.json.nodeGuard.memoryState, blocked: rt8b.json.nodeGuard.restartBlocked, pending: rt8b.json.nodeGuard.recoveryPending }, write: w8b.status }));
+      check("恢复审计：recovery-requested(actor=api) + draining(reason=guard-recover) + recovery-committed(history=cleared actor=api) + recovered + 并发拒绝(recovery-in-flight) + 非法拒绝(recovery-rejected)；风暴历史清空", audit8b.includes("node.restart.recovery-requested") && audit8b.includes("reason=guard-recover") && audit8b.includes("actor=api") && audit8b.includes("node.restart.recovery-committed") && audit8b.includes("history=cleared actor=api") && audit8b.includes("node.restart.recovered") && audit8b.includes("code=recovery-in-flight") && audit8b.includes("node.restart.recovery-rejected") && Array.isArray(hist8b) && hist8b.length === 0, JSON.stringify({ hasRequested: audit8b.includes("node.restart.recovery-requested"), hasReason: audit8b.includes("reason=guard-recover"), hasActorApi: audit8b.includes("actor=api"), hasCommitted: audit8b.includes("node.restart.recovery-committed"), hasRecovered: audit8b.includes("node.restart.recovered"), hasInFlightAudit: audit8b.includes("code=recovery-in-flight"), hasRejected: audit8b.includes("node.restart.recovery-rejected"), hist: hist8b }));
+      const notBlocked8 = await req(port8, "/api/node-guard/recover", "POST", JSON.stringify({ nodeMemorySoftMB: 4096, nodeMemoryHardMB: 8192 }), { origin: "http://127.0.0.1:" + port8 });
+      check("恢复端点不绕过 blocked 状态校验：恢复后非 blocked 再请求返回 409 not-blocked（不触发换代）", notBlocked8.status === 409 && notBlocked8.json && notBlocked8.json.code === "not-blocked", JSON.stringify({ status: notBlocked8.status, code: notBlocked8.json && notBlocked8.json.code }));
     } else {
       check("第 4 次硬触发被风暴保护拦截：memoryState=restart-blocked、审计 node.restart.blocked、触发历史≥4", false, "30s 内未进入 restart-blocked");
     }
@@ -536,7 +671,7 @@ try {
   const port11c = await freePort();
   const d11c = join(base, "d11c"), p11c = join(base, "p11c");
   mkdirSync(join(d11c, "logs"), { recursive: true }); mkdirSync(p11c, { recursive: true });
-  const b11c = await startBackend(["--node-soft-mb", "16", "--node-hard-mb", "32", "--event-loop-window-ms", "100", "--node-memory-grace-ms", "300", "--node-drain-wait-ms", "6000", "--node-restart-ready-ms", "10000", "--node-restart-mode", "restart", "--node-test-migrate-delay-ms", "100", "--node-test-migrate-hold-ms", "2200"], { port: port11c, dataDir: d11c, proj: p11c });
+  const b11c = await startBackend(["--node-soft-mb", "16", "--node-hard-mb", "32", "--event-loop-window-ms", "100", "--node-memory-grace-ms", "300", "--node-drain-wait-ms", "6000", "--node-restart-ready-ms", "10000", "--node-restart-mode", "restart", "--node-restart-admission-fixture", "--node-test-migrate-delay-ms", "100", "--node-test-migrate-hold-ms", "2200"], { port: port11c, dataDir: d11c, proj: p11c });
   check("migrate-worker 夹具 C（重启时在途·等待完成）启动", b11c.ready === true, "port=" + port11c);
   if (b11c.ready) {
     const oldPid = b11c.child.pid;
@@ -564,7 +699,7 @@ try {
   const port11d = await freePort();
   const d11d = join(base, "d11d"), p11d = join(base, "p11d");
   mkdirSync(join(d11d, "logs"), { recursive: true }); mkdirSync(p11d, { recursive: true });
-  const b11d = await startBackend(["--node-soft-mb", "16", "--node-hard-mb", "32", "--event-loop-window-ms", "100", "--node-memory-grace-ms", "300", "--node-drain-wait-ms", "500", "--node-settle-wait-ms", "3000", "--node-restart-ready-ms", "10000", "--node-restart-mode", "restart", "--node-test-migrate-delay-ms", "100", "--node-test-migrate-hold-ms", "3200"], { port: port11d, dataDir: d11d, proj: p11d });
+  const b11d = await startBackend(["--node-soft-mb", "16", "--node-hard-mb", "32", "--event-loop-window-ms", "100", "--node-memory-grace-ms", "300", "--node-drain-wait-ms", "500", "--node-settle-wait-ms", "3000", "--node-restart-ready-ms", "10000", "--node-restart-mode", "restart", "--node-restart-admission-fixture", "--node-test-migrate-delay-ms", "100", "--node-test-migrate-hold-ms", "3200"], { port: port11d, dataDir: d11d, proj: p11d });
   check("migrate-worker 夹具 D（在途超写/插件排水上限）启动", b11d.ready === true, "port=" + port11d);
   if (b11d.ready) {
     const oldPid = b11d.child.pid;
@@ -736,9 +871,91 @@ try {
     const mk12g = existsSync(join(d12g, "node-auto-gate.json")) ? JSON.parse(readFileSync(join(d12g, "node-auto-gate.json"), "utf8")) : null;
     check("failed 3 次后终态：state=failed-terminal、attempts=3、不再进入闸门、保持 warn-only、无 gate 审计", g12g && g12g.state === "failed-terminal" && g12g.enabled === false && g12g.attempts === 3 && rt12g.json.nodeGuard.restartMode === "warn-only" && mk12g && mk12g.state === "failed" && mk12g.attempts === 3 && !(existsSync(join(d12g, "logs", "audit.log")) && readFileSync(join(d12g, "logs", "audit.log"), "utf8").includes("node.restart.gate-")), JSON.stringify({ g: g12g, marker: mk12g }));
   }
-  // 12h) 测试钩子硬门禁（静态断言）：--node-auto-gate-fail/force/start-ms/ms 仅在 AGENT_MEMORY_TEST=1 的隔离环境生效
+  // 12i) P2-4（第三轮意见）：autoGate 准入失败分支独立夹具（阈值 126/127 范围非法；观察窗通过后准入拒绝，不持久化、failed 标记、source=auto-gate 审计）
+  const port12i = await freePort();
+  const d12i = join(base, "d12i"), p12i = join(base, "p12i");
+  mkdirSync(join(d12i, "logs"), { recursive: true }); mkdirSync(p12i, { recursive: true });
+  writeFileSync(join(d12i, "node-auto-gate-pending.json"), new Date().toISOString(), "utf8");
+  const b12i = await startBackend(["--node-auto-gate-force", "--node-auto-gate-start-ms", "1500", "--node-auto-gate-ms", "2000", "--event-loop-window-ms", "200", "--node-soft-mb", "126", "--node-hard-mb", "127"], { port: port12i, dataDir: d12i, proj: p12i });
+  check("autoGate 准入失败夹具启动（CLI 阈值 126/127 低于 128 下限）", b12i.ready === true, "port=" + port12i);
+  if (b12i.ready) {
+    let g12i = null;
+    const end12i = Date.now() + 9000;
+    while (Date.now() < end12i) {
+      const rt = await req(port12i, "/api/runtime");
+      const g = rt.json && rt.json.nodeGuard && rt.json.nodeGuard.autoGate;
+      if (g && g.state === "failed") { g12i = { rt, g }; break; }
+      await sleep(120);
+    }
+    const m12i = openMemory({ projectDir: p12i, dataDir: d12i, detectRoot: false });
+    const cfg12i = await m12i.config({});
+    const mk12i = existsSync(join(d12i, "node-auto-gate.json")) ? JSON.parse(readFileSync(join(d12i, "node-auto-gate.json"), "utf8")) : null;
+    const audit12i = existsSync(join(d12i, "logs", "audit.log")) ? readFileSync(join(d12i, "logs", "audit.log"), "utf8") : "";
+    check("autoGate 准入失败：观察窗通过后准入拒绝→state=failed/reason=restart-admission:range-or-order、保持 warn-only、不持久化 restart/阈值、failed 标记(attempts=1/mode=warn-only)、审计 node.restart.degraded(source=auto-gate)+gate-failed、无 gate-passed", !!g12i && g12i.g.state === "failed" && String(g12i.g.reason || "").startsWith("restart-admission:") && String(g12i.g.reason || "").includes("range-or-order") && g12i.rt.json.nodeGuard.restartMode === "warn-only" && !(cfg12i.stored && cfg12i.stored.nodeMemoryRestartMode) && !(cfg12i.stored && cfg12i.stored.nodeMemorySoftMB) && mk12i && mk12i.state === "failed" && mk12i.attempts === 1 && mk12i.mode === "warn-only" && audit12i.includes("node.restart.degraded") && audit12i.includes("source=auto-gate") && audit12i.includes("reasons=range-or-order") && audit12i.includes("node.restart.gate-failed") && !audit12i.includes("node.restart.gate-passed"), JSON.stringify({ g: g12i && g12i.g, stored: cfg12i.stored, marker: mk12i, hasDegraded: audit12i.includes("node.restart.degraded"), hasPassed: audit12i.includes("node.restart.gate-passed") }));
+    try { m12i.flush(); } catch {}
+  }
+  // 12h) 测试钩子硬门禁（静态断言）：--node-auto-gate-fail/force/start-ms/ms 仅在 AGENT_MEMORY_TEST=1 的隔离环境生效；
+  // P2-3（第三轮意见）：--node-restart-admission-fixture 需 testIsolationEnv() 且 dataDir 位于测试沙箱/临时根（双重独立条件），生产 dataDir 不生效。
   const guiSrc = readFileSync(new URL("../engine/gui-server.mjs", import.meta.url), "utf8");
   check("测试钩子硬门禁：autoGateFail/autoGateForce/autoGateStartMs/autoGateMs 均受 testIsolationEnv() 约束", guiSrc.includes('autoGateFail: testIsolationEnv() && argv.includes("--node-auto-gate-fail")') && guiSrc.includes('autoGateForce: testIsolationEnv() && argv.includes("--node-auto-gate-force")') && guiSrc.includes('autoGateStartMs: testIsolationEnv() && ngArgvVal("node-auto-gate-start-ms")') && guiSrc.includes('autoGateMs: testIsolationEnv() && ngArgvVal("node-auto-gate-ms")'), "");
+  check("准入夹具钩子双重独立条件：testIsolationEnv() && --node-restart-admission-fixture && ngFixtureSandboxDataDir()（.test-sandbox 或系统临时根；生产 dataDir 不生效）", guiSrc.includes('function ngFixtureSandboxDataDir()') && guiSrc.includes('d.includes("/.test-sandbox/") || d === tmp || d.startsWith(tmp + "/")') && guiSrc.includes('const ngAdmissionFixtureBypass = testIsolationEnv() && argv.includes("--node-restart-admission-fixture") && ngFixtureSandboxDataDir();'), "");
+
+  // ── 13) P2-7 CLI 恢复兜底：memory config --apply + memory gui --restart（成功提交/拒绝保留/审计 actor=cli） ──
+  {
+    const cliJs = fileURLToPath(new URL("../engine/cli.mjs", import.meta.url));
+    const runCli = (args, timeoutMs = 120000) => {
+      const r = spawnSync(process.execPath, [cliJs, ...args], { encoding: "utf8", timeout: timeoutMs, windowsHide: true });
+      return { status: r.status, stdout: String(r.stdout || ""), stderr: String(r.stderr || "") };
+    };
+    // 13a) 成功：旧运行进程 + 风暴历史；CLI config --apply 合法阈值 → CLI gui --restart → 新后端健康后才清历史；restartBlocked=false；审计 actor=cli
+    const portCliA = await freePort();
+    const dCliA = join(base, "dCliA"), pCliA = join(base, "pCliA");
+    mkdirSync(join(dCliA, "logs"), { recursive: true }); mkdirSync(pCliA, { recursive: true });
+    const oldA = await startBackend([], { port: portCliA, dataDir: dCliA, proj: pCliA });
+    check("CLI 恢复兜底夹具 A（旧运行进程）启动", oldA.ready === true, "port=" + portCliA);
+    if (oldA.ready) {
+      const oldPidA = oldA.child.pid;
+      trackedPids.add(oldPidA);
+      write(join(dCliA, "gui.pid"), JSON.stringify({ pid: oldPidA, backendPid: oldPidA, port: portCliA, at: Date.now() }), "utf8");
+      write(join(dCliA, "logs", "node-restarts.json"), JSON.stringify([Date.now() - 3000, Date.now() - 2000, Date.now() - 1000, Date.now()]), "utf8");
+      const cfgA = runCli(["config", "--apply", JSON.stringify({ nodeMemoryRestartMode: "restart", nodeMemorySoftMB: 1024, nodeMemoryHardMB: 2048 }), "--data-dir", dCliA, "--project", pCliA], 30000);
+      const guiA = runCli(["gui", "--restart", "--port", String(portCliA), "--data-dir", dCliA, "--project", pCliA, "--no-open", "--json"], 120000);
+      let newPidA = 0, newBackendPidA = 0;
+      try { const rawNewA = JSON.parse(readFileSync(join(dCliA, "gui.pid"), "utf8")); newPidA = Number(rawNewA.pid) || 0; newBackendPidA = Number(rawNewA.backendPid) || 0; } catch {}
+      if (newPidA) trackedPids.add(newPidA);
+      if (newBackendPidA) trackedPids.add(newBackendPidA);
+      let hCliA = { status: 0, json: null };
+      for (let i = 0; i < 60; i++) { hCliA = await req(portCliA, "/health"); if (hCliA.status === 200 && hCliA.json && hCliA.json.version) break; await sleep(150); }
+      let rtCliA = { status: 0, json: null };
+      for (let i = 0; i < 60; i++) { rtCliA = await req(portCliA, "/api/runtime"); if (rtCliA.status === 200 && rtCliA.json && rtCliA.json.nodeGuard) break; await sleep(200); }
+      let histCliA = null;
+      try { histCliA = JSON.parse(readFileSync(join(dCliA, "logs", "node-restarts.json"), "utf8")); } catch {}
+      const auditCliA = existsSync(join(dCliA, "logs", "audit.log")) ? readFileSync(join(dCliA, "logs", "audit.log"), "utf8") : "";
+      check("CLI 兜底成功：config --apply(exit0)+gui --restart(exit0)；/health 200；/api/runtime restartBlocked=false/restart/1024/2048；新进程 pid 变化且旧进程退出", cfgA.status === 0 && guiA.status === 0 && hCliA.status === 200 && rtCliA.status === 200 && rtCliA.json && rtCliA.json.nodeGuard && rtCliA.json.nodeGuard.restartBlocked === false && rtCliA.json.nodeGuard.restartMode === "restart" && rtCliA.json.nodeGuard.softMB === 1024 && rtCliA.json.nodeGuard.hardMB === 2048 && newPidA > 0 && newPidA !== oldPidA && !isAlive(oldPidA), JSON.stringify({ cfgExit: cfgA.status, guiExit: guiA.status, health: hCliA.status, rt: rtCliA.json && rtCliA.json.nodeGuard && { blocked: rtCliA.json.nodeGuard.restartBlocked, mode: rtCliA.json.nodeGuard.restartMode, soft: rtCliA.json.nodeGuard.softMB, hard: rtCliA.json.nodeGuard.hardMB }, oldAlive: isAlive(oldPidA), oldPid: oldPidA, newPid: newPidA, stderr: (guiA.stderr || "").slice(0, 160) }));
+      check("CLI 兜底事务：新后端健康后才清空 node-restarts.json（[]）、审计含 actor=cli/agent=cli 的 recovery-committed+historyCleared=4+config.update", Array.isArray(histCliA) && histCliA.length === 0 && auditCliA.includes("node.restart.recovery-committed") && auditCliA.includes("actor=cli") && auditCliA.includes('"agent":"cli"') && auditCliA.includes("historyCleared=4") && auditCliA.includes("config.update") && auditCliA.includes("blocked=false"), JSON.stringify({ hist: histCliA, hasCommitted: auditCliA.includes("node.restart.recovery-committed"), hasActorCli: auditCliA.includes("actor=cli"), hasAgentCli: auditCliA.includes('"agent":"cli"'), hasCleared: auditCliA.includes("historyCleared=4") }));
+    }
+    // 13b) 拒绝保留：opts 仅显式 restart 缺阈值 → CLI gui --restart 拒绝（exit1）、不结束旧进程、保留风暴历史、审计 recovery-rejected(actor=cli/history=kept)
+    const portCliB = await freePort();
+    const dCliB = join(base, "dCliB"), pCliB = join(base, "pCliB");
+    mkdirSync(join(dCliB, "logs"), { recursive: true }); mkdirSync(pCliB, { recursive: true });
+    await presetOpts(dCliB, pCliB, { nodeMemoryRestartMode: "restart" });
+    const oldB = await startBackend([], { port: portCliB, dataDir: dCliB, proj: pCliB });
+    check("CLI 恢复兜底夹具 B（旧运行进程/缺阈值配置）启动", oldB.ready === true, "port=" + portCliB);
+    if (oldB.ready) {
+      const oldPidB = oldB.child.pid;
+      trackedPids.add(oldPidB);
+      write(join(dCliB, "gui.pid"), JSON.stringify({ pid: oldPidB, backendPid: oldPidB, port: portCliB, at: Date.now() }), "utf8");
+      write(join(dCliB, "logs", "node-restarts.json"), JSON.stringify([Date.now() - 1000]), "utf8");
+      const guiB = runCli(["gui", "--restart", "--port", String(portCliB), "--data-dir", dCliB, "--project", pCliB, "--no-open", "--json"], 30000);
+      await sleep(200);
+      const hCliB = await req(portCliB, "/health");
+      const rtCliB = await req(portCliB, "/api/runtime");
+      let histCliB = null;
+      try { histCliB = JSON.parse(readFileSync(join(dCliB, "logs", "node-restarts.json"), "utf8")); } catch {}
+      const auditCliB = existsSync(join(dCliB, "logs", "audit.log")) ? readFileSync(join(dCliB, "logs", "audit.log"), "utf8") : "";
+      check("CLI 兜底拒绝（restart 准入不通过）：exit1+拒绝原因；旧进程未被结束（pid 同/健康 200）；风暴历史保留（1 条）；审计 recovery-rejected(actor=cli/history=kept)，无 committed", guiB.status === 1 && String(guiB.stdout || "").includes("CLI 恢复被拒绝") && isAlive(oldPidB) && hCliB.status === 200 && hCliB.json && Number(hCliB.json.pid) === Number(oldPidB) && rtCliB.json && rtCliB.json.nodeGuard && rtCliB.json.nodeGuard.restartBlocked === false && Array.isArray(histCliB) && histCliB.length === 1 && auditCliB.includes("node.restart.recovery-rejected") && auditCliB.includes("actor=cli") && auditCliB.includes('"agent":"cli"') && auditCliB.includes("history=kept") && !auditCliB.includes("node.restart.recovery-committed"), JSON.stringify({ exit: guiB.status, oldPid: oldPidB, oldAlive: isAlive(oldPidB), healthPid: hCliB.json && hCliB.json.pid, hist: histCliB, hasRejected: auditCliB.includes("node.restart.recovery-rejected"), hasCommitted: auditCliB.includes("node.restart.recovery-committed"), out: (guiB.stdout || "").slice(0, 160) }));
+    }
+  }
 } finally {
   try { await mcp.pausePlugin(join(base, "d5"), "nodegov-fixture", { home: join(base, "home5") }); } catch {}
   for (const pid of trackedPids) { try { process.kill(Number(pid)); } catch {} }

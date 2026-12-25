@@ -22,7 +22,7 @@
     "uninstall.ps1",
     "README.md",
     "README.en.md",
-    "PLAN.md",
+    "BLUEPRINT.md",
     "CHANGELOG.md",
     "VERSIONING.md",
     "LICENSE",
@@ -39,6 +39,7 @@
   ],
   "optionalFiles": [
     "install.sh",
+    "install.cmd",
     "memory.sh",
     "start-gui.sh",
     "linux-setup.sh",

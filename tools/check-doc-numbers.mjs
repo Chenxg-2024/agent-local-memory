@@ -1,5 +1,5 @@
 // U-14 收敛版：文档数字只有一个事实源和一个入口。
-// - 事实源：tests/run-all.mjs（LOCAL 数）、docs/PLAN.md（矩阵行数）、progress.md（任务统计）、docs/资产台账.md（资产行数）、output 最新包（大小/哈希）。
+// - 事实源：tests/run-all.mjs（LOCAL 数）、docs/BLUEPRINT.md（矩阵行数）、progress.md（任务统计）、docs/资产台账.md（资产行数）、output 最新包（大小/哈希）。
 // - 用法：
 //     node tools/check-doc-numbers.mjs         校验 REVIEW/DELIVERY 的自动数字块是否与事实源一致
 //     node tools/check-doc-numbers.mjs --fix   重新生成数字块（唯一允许的改数字方式）
@@ -48,7 +48,7 @@ check("构建串为 dev 或版本前缀", build === "dev" || build.startsWith(ve
 const src = read(join(W, "tests", "run-all.mjs"));
 const local = [...((src.match(/const LOCAL = \[([\s\S]*?)\];/) || [])[1] || "").matchAll(/"([^"]+)"/g)].map((m) => m[1]);
 const N = local.length;
-const plan = read(findDoc(W, "PLAN.md"));
+const plan = read(findDoc(W, "BLUEPRINT.md"));
 const rows = (plan.match(/^\| T\d+ \|/gm) || []).length;
 
 const progress = read(progressPathOf(W));
@@ -81,19 +81,19 @@ const coreRows = [
   "|---|---|",
   `| 版本 | **${version}**（唯一事实源：project-meta.json） |`,
   `| 默认回归 | **${N}/${N}** |`,
-  `| PLAN 矩阵 | \`tests=${N} rows=${rows} missing=none\` |`,
+  `| BLUEPRINT 矩阵 | \`tests=${N} rows=${rows} missing=none\` |`,
   `| 资产台账 | ${assets} 行 |`,
 ];
 const blockBody = [
   "<!-- DOC-NUMBERS:BEGIN -->",
-  "> 本块由 `node tools/check-doc-numbers.mjs --fix` 生成，唯一事实源为 run-all.mjs / PLAN.md / 资产台账.md；禁止手改计数。",
+  "> 本块由 `node tools/check-doc-numbers.mjs --fix` 生成，唯一事实源为 run-all.mjs / BLUEPRINT.md / 资产台账.md；禁止手改计数。",
   ...coreRows,
   "<!-- DOC-NUMBERS:END -->",
 ].join("\n");
 // DELIVERY 额外含进度与包信息；REVIEW 进包，不能含包哈希（否则改块→重打包→哈希变→再改块的自指循环）。
 const deliveryBlockBody = [
   "<!-- DOC-NUMBERS:BEGIN -->",
-  "> 本块由 `node tools/check-doc-numbers.mjs --fix` 生成，唯一事实源为 run-all.mjs / PLAN.md / progress.md / 资产台账.md / output 最新包；禁止手改计数。",
+  "> 本块由 `node tools/check-doc-numbers.mjs --fix` 生成，唯一事实源为 run-all.mjs / BLUEPRINT.md / progress.md / 资产台账.md / output 最新包；禁止手改计数。",
   ...coreRows,
   `| progress | rows=${pTotal} pass=${pPass} |`,
   `| 交付包 | ${zipBytes || "缺失"} bytes；SHA-256 \`${zipSha || "缺失"}\` |`,

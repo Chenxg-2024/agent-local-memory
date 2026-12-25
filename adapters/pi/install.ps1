@@ -162,7 +162,8 @@ if (-not $NoMcp) {
   }
   $entry = [pscustomobject]@{ command = "node"; args = @($Mcp, "--agent", "pi", "--data-dir", $McpData) }
   $j.mcpServers | Add-Member -NotePropertyName "agent-local-memory" -NotePropertyValue $entry -Force
-  $j | ConvertTo-Json -Depth 20 | Set-Content $McpJson -Encoding UTF8
+  # 1.5.14-fixed r2：统一 UTF-8 无 BOM（PS 5.1 的 Set-Content -Encoding UTF8 会带 BOM，Pi 的 JSON 解析可能失败）。
+  [IO.File]::WriteAllText($McpJson, (ConvertTo-Json -InputObject $j -Depth 20), (New-Object Text.UTF8Encoding($false)))
   Write-Host "[ ok ] MCP -> $McpJson"
 }
 

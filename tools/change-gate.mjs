@@ -128,7 +128,9 @@ const manifestFileExists = (name) =>
   existsSync(join(TARGET, name)) ||
   existsSync(join(scriptsDirOf(TARGET), name)) ||
   existsSync(join(ROOT, "docs", name)) ||
-  (/^README(\.[A-Za-z0-9_-]+)?\.md$/.test(name) && existsSync(join(ROOT, "docs", version + "-" + name)));
+  (/^README(\.[A-Za-z0-9_-]+)?\.md$/.test(name) &&
+    (existsSync(join(ROOT, "docs", version + "-" + name)) ||
+      (name === "README.md" && existsSync(join(ROOT, "docs", version + "-README-中文.md")))));
 if (PACKAGE_MODE || RUNTIME_MODE) {
   check("安装清单存在 tools/install-manifest.json", Object.keys(installManifest).length > 0);
   for (const rel of installManifest.dirs || []) {
@@ -197,6 +199,18 @@ if (!RUNTIME_MODE) {
   check("每个测试有归属（LOCAL/extra/登记）", unowned.length === 0, unowned.join(",") || "none");
 } else {
   check("运行时模式：测试矩阵", true, "跳过（只校验安装完整性）");
+}
+
+// 3.5) PowerShell 静态门禁（1.5.14-fixed r2）：未定义变量 + 语法错误（AST）。
+// 源码仓/包模式必须跑；运行时模式不要求携带 scripts/，跳过。
+if (!RUNTIME_MODE) {
+  const psv = spawnSync(process.execPath, [join(W, "tools", "check-ps-vars.mjs")], { cwd: W, encoding: "utf8", timeout: 180000 });
+  const psvBad = String(psv.stdout || "")
+    .split(/\r?\n/)
+    .filter((l) => /FAIL|未定义|语法/.test(l))
+    .slice(0, 4)
+    .join(" | ");
+  check("PowerShell 静态变量/语法检查", psv.status === 0, "exit=" + psv.status + (psv.status === 0 ? "" : psvBad ? " :: " + psvBad : ""));
 }
 
 // 4) 文档数字（源码仓严格；包内校验包内 REVIEW；运行时跳过源码仓文档）
@@ -275,7 +289,8 @@ if (RUNTIME_MODE) {
 // 7) full：全量回归 + harness + 四件套
 if (has("full")) {
   const run = (file, extraArgs = [], timeout = 1800000) => spawnSync(process.execPath, [join(W, "tests", file), ...extraArgs], { cwd: W, encoding: "utf8", timeout });
-  const full = run("run-all.mjs", ["--no-log"]);
+  // 1.5.14-fixed r2（GLM r2 复核）：全量回归固定并发 4 + 单测 120s 预算，避免高并发/宿主占用时独占测试（如 v143b）偶发超时。
+  const full = run("run-all.mjs", ["--no-log", "--concurrency", "4", "--timeout", "120"]);
   check("全量回归", full.status === 0, "exit=" + full.status);
   if (full.status !== 0) {
     const lines = String(full.stdout || "").split(/\r?\n/).filter((l) => /FAIL|TIMEOUT/.test(l));

@@ -29,6 +29,7 @@ const BUILTIN_LEVEL = {
   "project-file-governance": 0,
   "grill-me": 0,
   "local-memory": 1,
+  "yumeng-work-context": 1,
 };
 // 1.5.6 C3：builtin 召回触发词（SKILL.md frontmatter 未声明 triggers，随包内置）。
 const BUILTIN_TRIGGERS = {
@@ -39,6 +40,7 @@ const BUILTIN_TRIGGERS = {
   "project-file-governance": ["文件治理", "日志归位", "临时文件", "命名规范"],
   "grill-me": ["grill-me", "七要素", "决策咨询", "方案评审", "反方挑刺", "重大决策"],
   "local-memory": ["记忆插件", "记忆安装", "向量模型", "local-memory"],
+  "yumeng-work-context": ["与梦", "与梦同行", "999", "O2O", "代运营", "零售客户", "厂牌客户", "玖宫格", "数据边界", "口径"],
 };
 
 export function skillPaths(dataDir) {
