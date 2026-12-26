@@ -130,7 +130,6 @@ const LOCAL = [
   "p0-candidates",
   "p0-quarantine",
   "priority-recall",
-  "yumeng-skill",
   "global-triage",
   "channel-matrix",
   "auto-capture-sandbox",

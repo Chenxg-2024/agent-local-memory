@@ -132,8 +132,6 @@
 - **取消轮次闸改按需相关性召回**：`local-memory.ts` 与 `engine/hook-bridge.mjs` 的 `priorityAllowed` 改为 P1–P4 每轮有资格（P5/P6 不自动注入，无 priority 旧记录照旧）；`scoreEntry` 加排序系数 P1 1.25 / P2 1.15 / P3 1.08 / P4 1.0；保留“过滤为空保底 top1”；`length-standard` INJECT_TIERS 同步。
 - **全局只留 P0**：`habits.mjs` 蒸馏 `allowGlobal=false`（P1→P0 候选/确认路径不变）；CLI/GUI/MCP 全局非 P0 写入/改级默认拒绝（`--allow-global-non-p0` / `allowGlobalNonP0=true` 显式确认）。
 - **GUI 全局非 P0 清单**：只读 `GET /api/global-triage`（全文不截断/状态/统计/p0Check）；记忆管理「全局非 P0 清单」树形表格（展开/收起、完整正文 pre-wrap、旧铁律只读“仍每轮生效”、待处理行“设为铁律 P0”逐条确认）；`prioChip`/筛选/编辑优先级对齐 P0–P6。
-- **Skill 承载详情**：`skills/yumeng-work-context/references/manifest.sha256` 全量哈希；`tests/yumeng-skill.mjs` 验证命中/不命中、查询函数不返回 references/S 路径、S 限用说明（说明级约束）。
-- **测试**：新增 `tests/priority-recall.mjs`、`tests/yumeng-skill.mjs`、`tests/global-triage.mjs`；全量 149 → **152**。
 
 ### 新增
 - **MCP 插件本地 zip 安装修复**：`detectPlugin` 仅对 `plugin-glm`/显式声明回退 `config.example.json`，校验 host（回环）/port（1–65535）；tag↔package name/version 身份校验；升级保留旧 `config.json`；安装顺序调整为 installer→re-detect→宿主→skill→注册表唯一提交点；失败分层回滚目录/注册表/宿主/skill/profile；install mutex 拒绝并发。
