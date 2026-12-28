@@ -202,7 +202,7 @@ try {
   const noShaIns = await mcp.installPlugin(dd, srcNoSha, { home, agents: [], confirmed: true, dryRun: true });
   check("R5 official 缺 installer.sha256 / lifecycle.resume sha256 必拒（声明必填，不靠自动补算）", noShaVal.ok === false && (noShaVal.blockers || []).some((b) => b.field === "installer.sha256") && (noShaVal.blockers || []).some((b) => b.field === "lifecycle.resume.sha256") && noShaIns.ok === false, JSON.stringify({ ok: noShaVal.ok, b: (noShaVal.blockers || []).map((b) => b.code + ":" + b.field), insOk: noShaIns.ok }));
   const otherPort = await freePort();
-  const fakeSrv = http.createServer((req, res) => { if (req.url === "/health") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, plugin: "acme-generic", version: "1.0.0", pid: process.pid, port: otherPort, root: "X:/other-instance", ready: true })); } else { res.writeHead(404); res.end(); } });
+  const fakeSrv = http.createServer((req, res) => { if (req.url === "/health") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, plugin: "acme-generic", version: "1.0.0", pid: process.pid, port: otherPort, root: "<local-path>", ready: true })); } else { res.writeHead(404); res.end(); } });
   await new Promise((r) => fakeSrv.listen(otherPort, "127.0.0.1", r));
   try {
     const otherSrc = join(base, "src-other");

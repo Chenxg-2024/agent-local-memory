@@ -34,7 +34,7 @@ export function basePriority(name, description, category) {
   const n = String(name || "").toLowerCase();
   const blob = n + " " + String(description || "").toLowerCase();
   const hit = (list) => list.some((k) => n === k || n.startsWith(k + "-") || n.endsWith("-" + k));
-  if (hit(["guard-safe", "local-memory", "agent-local-memory-journal", "using-superpowers", "iron-rule"]) || /铁律|底线|安全策略/.test(blob)) return 0;
+  if (hit(["guard-safe", "agent-local-memory-journal", "using-superpowers", "iron-rule"]) || /铁律|底线|安全策略/.test(blob)) return 0;
   if (
     hit([
       "brainstorming",

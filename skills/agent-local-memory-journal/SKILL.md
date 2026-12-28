@@ -1,7 +1,7 @@
 ---
 name: agent-local-memory-journal
 description: 本机跨 agent 持久记忆：项目/全局分域、记忆分级 P0–P6（P0 铁律置顶注入；P1–P4 每轮有资格按需相关性召回；P5/P6 不自动注入）、蒸馏阶梯 P4 明细→P3 要点→P2 专题→P1 规律→P0 铁律（蒸馏产物只落项目域，P0 仅候选/用户确认）、相似记忆合并蒸馏（GUI 勾选/CLI merge）、事实层不衰减、关键词+向量混合召回、结构化版本与两跳实体、Web GUI、autoGui 自启动、MEMORY.md 摘要、备份与自愈、Hindsight bank 发现。适用于 OpenCode / WorkBuddy / Codex / Hermes / Pi / Loomy 及任何支持 MCP 或 shell 的 agent。需要跨会话记住事情、沉淀长期事实、检索历史上下文、迁移 Hindsight 记忆或排查记忆问题时使用。
-version: 1.5.14
+version: 1.6.0
 platforms: [windows, linux, macos]
 metadata:
   hermes:
@@ -249,7 +249,7 @@ memory config --agent pi --clear
 - Codex：`~/.codex/sessions/**/rollout-*.jsonl` 的 `token_usage_record`
 - WorkBuddy：`~/.workbuddy/projects/**/*.jsonl` 的 `providerData.rawUsage`
 - Pi：`~/.pi/agent/sessions/**/*.jsonl` 的 `message.usage.cacheRead`
-- Loomy：`C:\Users\Public\Loomy\*\share\opencode\opencode.db` 的 `message` 表（OpenCode 1.x 新结构）
+- Loomy：`<local-path> 的 `message` 表（OpenCode 1.x 新结构）
 
 判定按 1.4.7 动态 target：`1 − (Δ_user + Δ_plugin)/P − 0.5pp`，按 `agent × 档位 × Δ` 计算；覆盖优先，固定 98.5% 只作历史基线。`steady` 排除会话首轮、>60s 间隔、单次新增 >2000 token 的大块内容；prompt ≥12k 且样本 ≥10 时用 `long12k`。
 

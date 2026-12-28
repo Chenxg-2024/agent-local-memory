@@ -122,7 +122,7 @@ if (existsSync(scripts)) {
 count(STAGE);
 if (existsSync(OUT)) rmSync(OUT, { force: true });
 
-const TAR = "C:/Windows/System32/tar.exe";
+const TAR = "<local-path>";
 const bin = existsSync(TAR) ? TAR : "tar";
 const r = spawnSync(bin, ["-a", "-c", "-f", OUT, "-C", STAGE, "."], { encoding: "utf8" });
 if (r.status !== 0) {

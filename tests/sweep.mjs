@@ -398,10 +398,23 @@ try {
   const otherFile = join(osTmp, "not-whitelist-" + process.pid + ".tmp");
   writeFileSync(otherFile, "x");
   utimesSync(otherFile, lOld, lOld);
+  // 1.6.0 修复轮 F9（P2-3）：目录版白名单（先 latestMtimeMs 判定，超 3 天才 treeSize + 删除）。
+  const legacyDirOld = join(osTmp, "alm-sweep-dir-old-" + process.pid);
+  mkdirSync(join(legacyDirOld, "sub"), { recursive: true });
+  writeFileSync(join(legacyDirOld, "sub", "a.tmp"), "x");
+  utimesSync(join(legacyDirOld, "sub", "a.tmp"), lOld, lOld);
+  utimesSync(join(legacyDirOld, "sub"), lOld, lOld);
+  utimesSync(legacyDirOld, lOld, lOld);
+  const legacyDirNew = join(osTmp, "alm-sweep-dir-new-" + process.pid);
+  mkdirSync(legacyDirNew, { recursive: true });
+  writeFileSync(join(legacyDirNew, "b.tmp"), "x");
   runSweep({ dataDir: dd, osTmp, mode: "deep" });
   check("历史白名单自动删", !existsSync(legacyFile), legacyFile);
   check("非白名单保留", existsSync(otherFile), otherFile);
+  check("历史白名单目录（超 3 天）自动删", !existsSync(legacyDirOld), legacyDirOld);
+  check("历史白名单目录（新文件）保留", existsSync(legacyDirNew), legacyDirNew);
   rmSync(otherFile, { force: true });
+  rmSync(legacyDirNew, { recursive: true, force: true });
 
   // A8 项目 trash：入站 3 天自动删、keep 标记、purge 记录。
   const projDir = join(root, "proj-a8");

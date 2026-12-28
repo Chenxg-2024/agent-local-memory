@@ -1,9 +1,8 @@
-// 1.5.13 R2 Node 根因治理：启动后自动迁移移出主线程（独立子进程、单实例全库迁移）。
-// 背景：memory.shard 是单一全量库，openMemory({pid}) 只是视图；旧 migrateAllStores 为每个项目 pid 各开一个全量实例，
-// 在真实数据上造成主线程数十秒阻塞 + RSS 冲到 1.3GB+。migrate() 本身遍历全库，不按 pid 过滤，故单实例一次即可。
-import { openMemory } from "./memory-engine.mjs";
+// Author: Ansel · Chen
+// 1.6.0-fixed-r2 M3 T309：后台迁移 worker（独立子进程、加锁幂等、标记最新零写、写 receipt/版本标记）。
 import { resolveDataDir } from "./paths.mjs";
 import { auditLog } from "./audit.mjs";
+import { runMigrationRuntime } from "./migration-runtime.mjs";
 
 const argv = process.argv.slice(2);
 const argOf = (name, def = "") => {
@@ -12,26 +11,36 @@ const argOf = (name, def = "") => {
 };
 const dataDir = resolveDataDir(argOf("data-dir", ""));
 const projectDir = argOf("project", process.cwd());
+const reason = argOf("reason", "background-worker");
+const agentArg = argOf("agent", (/startup-hook|opencode|plugin/i.test(reason) ? "opencode" : /cli/i.test(reason) ? "cli" : "gui"));
+const force = argv.includes("--force");
 let out = { ok: false, skipped: true, error: "" };
 try {
-  const mem = openMemory({ projectDir, dataDir });
-  const r = await mem.migrate();
-  out = r && typeof r === "object" ? r : { ok: true, skipped: true };
-  try { if (typeof mem.flush === "function") mem.flush(); } catch {}
-  if (r && r.ok && !r.skipped) {
-    const renamed = Number(r.renamed) || 0;
-    const versioned = Number(r.versioned) || 0;
-    auditLog(dataDir, {
-      type: "project.migrate",
-      action: "auto",
-      agent: "gui",
-      ok: true,
-      count: renamed + versioned,
-      detail: "stores=1 projectName=" + renamed + " runtime=" + versioned + " normalized=" + (Number(r.normalized) || 0) + " worker=subprocess",
-    });
+  const r = await runMigrationRuntime({ dataDir, projectDir, apply: true, force, reason });
+  if (r && r.ok !== false) {
+    const res = r.result || {};
+    out = {
+      ...r,
+      skipped: r.skipped === true || res.skipped === true,
+      renamed: Number(res.renamed) || 0,
+      versioned: Number(res.versioned) || 0,
+      normalized: Number(res.normalized) || 0,
+    };
+    if (r.ran === true) {
+      auditLog(dataDir, {
+        type: "project.migrate",
+        action: "auto",
+        agent: agentArg,
+        ok: true,
+        count: out.renamed + out.versioned,
+        detail: "stores=1 projectName=" + out.renamed + " runtime=" + out.versioned + " normalized=" + out.normalized + " worker=subprocess reason=" + reason,
+      });
+    }
+  } else {
+    out = { ok: false, skipped: false, error: String((r && r.error) || "migration-failed"), ...r };
   }
 } catch (e) {
-  out = { ok: false, error: String((e && e.message) || e) };
+  out = { ok: false, skipped: false, error: String((e && e.message) || e) };
 }
 process.stdout.write(JSON.stringify(out) + "\n");
 process.exit(out.ok ? 0 : 1);

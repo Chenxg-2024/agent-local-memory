@@ -14,7 +14,7 @@ const check = (name, ok, detail = "") => {
 };
 
 const home = mkdtempSync(join(tmpdir(), "am-host-model-"));
-const projectDir = "D:/fixture/project";
+const projectDir = "<local-path>";
 
 // Codex：顶层 model / model_provider；[profiles] 下不误读
 mkdirSync(join(home, ".codex"), { recursive: true });
@@ -44,7 +44,7 @@ const db = new DatabaseSync(join(home, ".local", "share", "opencode", "opencode.
 db.prepare("CREATE TABLE session_v2 (directory TEXT, model TEXT, time_updated INTEGER)").run();
 const ins = db.prepare("INSERT INTO session_v2 (directory, model, time_updated) VALUES (?, ?, ?)");
 ins.run(projectDir, JSON.stringify({ id: "oc-model", providerID: "oc-provider" }), 2000);
-ins.run("D:/other", JSON.stringify({ id: "other-model", providerID: "other" }), 3000);
+ins.run("<local-path>", JSON.stringify({ id: "other-model", providerID: "other" }), 3000);
 db.close();
 
 // OpenCode 模型注册表：同一模型名在不同 provider 下必须分开

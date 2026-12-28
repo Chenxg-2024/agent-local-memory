@@ -72,6 +72,8 @@ export function auditLog(dataDir, entry = {}, policy = {}) {
       ok: entry.ok !== false,
       prevSha,
     };
+    if (entry.stale === true) row.stale = true;
+    if (entry.snapAgeMs !== undefined) row.snapAgeMs = entry.snapAgeMs;
     row.sha256 = createHash("sha256").update(JSON.stringify(row)).digest("hex");
     appendFileSync(file, JSON.stringify(row) + "\n", "utf8");
     return { ok: true, file };

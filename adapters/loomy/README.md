@@ -35,7 +35,7 @@ Loomy 桌面端内嵌 OpenCode 1.x（V1 插件接口），与 OpenCode V2 的 `{
 | 参数 | 说明 |
 |---|---|
 | `-Runtime` | 共享运行时目录（必填；包根安装会自动传入） |
-| `-LoomyRoot` | 手动指定 Loomy 用户目录；默认自动发现 `C:\Users\Public\Loomy\*` |
+| `-LoomyRoot` | 手动指定 Loomy 用户目录；默认自动发现 `<local-path> |
 | `-HomeRoot` | 数据目录的 home（默认 `$HOME`） |
 | `-Verify` | 只校验 loader / 适配器 / MCP / skill 是否齐全 |
 | `-Uninstall` | 移除接入，loader 与 skill 归档到 `opencode\agent-memory-disabled\` |

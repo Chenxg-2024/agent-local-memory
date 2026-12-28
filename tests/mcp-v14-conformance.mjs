@@ -42,7 +42,7 @@ const legacyManifest = { ...manifest, pauseMode: undefined, pauseLevel: undefine
 const lg = conf.validateManifestV14(legacyManifest, { legacy: true });
 check("legacy 0.10.x 豁免仅 warning 可通过", lg.ok === true && lg.warnings.some((w) => w.code === "legacy-v14-exempt"), JSON.stringify({ b: lg.blockers, w: lg.warnings }));
 const cap = pluginCapabilities(join(base, "data"));
-check("capabilities 暴露 v1.5/productVersion/测试通道/暂停恢复/标准自动准入", cap.standard === "alm-mcp-v1" && cap.standardVersion === "1.5" && cap.productVersion === "1.5.14" && Array.isArray(cap.standardFeatures) && cap.standardFeatures.length === 7 && cap.standardFeatures.includes("pause-resume") && cap.standardFeatures.includes("api-test-channel") && cap.standardFeatures.includes("standard-compliance-admission") && cap.features.pauseResume === true && cap.features.apiTestChannel === true && cap.features.standardComplianceAdmission === true);
+check("capabilities 暴露 v1.5/productVersion/测试通道/暂停恢复/标准自动准入", cap.standard === "alm-mcp-v1" && cap.standardVersion === "1.5" && cap.productVersion === "1.6.0" && Array.isArray(cap.standardFeatures) && cap.standardFeatures.length === 7 && cap.standardFeatures.includes("pause-resume") && cap.standardFeatures.includes("api-test-channel") && cap.standardFeatures.includes("standard-compliance-admission") && cap.features.pauseResume === true && cap.features.apiTestChannel === true && cap.features.standardComplianceAdmission === true);
 const r1 = await conf.runMcpTest({ dataDir: join(base, "data"), path: pluginDir, suites: ["manifest", "error-envelope"], confirm: true, dryRun: true });
 check("测试通道静态套件通过", r1.ok === true && r1.standardVersion === "1.5" && r1.suites.length === 2, JSON.stringify(r1.blockers));
 const r2 = await conf.runMcpTest({ dataDir: join(base, "data"), path: pluginDir, confirm: false });
@@ -61,7 +61,7 @@ try {
   for (let i = 0; i < 40; i++) { const h = await req("/health"); if (h.status === 200) { ready = true; break; } await new Promise((r) => setTimeout(r, 150)); }
   check("临时 GUI 后端启动", ready === true);
   const c = await req("/api/mcp-plugins/capabilities");
-  check("HTTP capabilities 返回 v1.5/productVersion 1.5.14", c.status === 200 && c.json && c.json.standard === "alm-mcp-v1" && c.json.standardVersion === "1.5" && c.json.productVersion === "1.5.14" && c.json.standardFeatures.includes("api-test-channel") && c.json.standardFeatures.includes("standard-compliance-admission") && c.json.features && c.json.features.pauseResume === true && c.json.features.apiTestChannel === true);
+  check("HTTP capabilities 返回 v1.5/productVersion 1.5.14", c.status === 200 && c.json && c.json.standard === "alm-mcp-v1" && c.json.standardVersion === "1.5" && c.json.productVersion === "1.6.0" && c.json.standardFeatures.includes("api-test-channel") && c.json.standardFeatures.includes("standard-compliance-admission") && c.json.features && c.json.features.pauseResume === true && c.json.features.apiTestChannel === true);
   const noTok = await postTest("", { path: pluginDir, confirm: true, dryRun: true });
   check("HTTP 测试通道无票据返回 401 test-token-required", noTok.status === 401 && noTok.json && noTok.json.code === "test-token-required", JSON.stringify({ s: noTok.status, c: noTok.json && noTok.json.code }));
   const tok1 = conf.issueTestToken(dd, { path: pluginDir });

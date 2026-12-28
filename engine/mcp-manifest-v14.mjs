@@ -4,10 +4,11 @@ import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, lstatSync, existsSync, realpathSync } from "node:fs";
 import { join, resolve, relative } from "node:path";
 import { env as hostEnv } from "node:process";
+import { VERSION } from "./version.mjs";
 
 export const STANDARD = "alm-mcp-v1";
 export const STANDARD_VERSION = "1.5";
-export const PRODUCT_VERSION = "1.5.14";
+export const PRODUCT_VERSION = VERSION;
 export const RESERVED_IDS = new Set(["memory", "memory_handoff", "alm", "system"]);
 export const HOSTS = ["opencode", "codex", "workbuddy", "pi", "loomy", "hermes"];
 export const PERMISSIONS = ["network.loopback", "fs.plugin_root", "skill.manage", "agents.manage", "network.external"];

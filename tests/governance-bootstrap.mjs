@@ -21,12 +21,23 @@ try {
   mkdirSync(projectDir, { recursive: true });
   const mem = openMemory({ projectDir, dataDir, detectRoot: false });
   const first = await bootstrapP0(mem);
-  check("空库 bootstrap 写七条", first.added.length === 7, JSON.stringify(first));
+  check("空库 bootstrap 写八条", first.added.length === 8, JSON.stringify(first));
   const second = await bootstrapP0(mem);
-  check("重复 bootstrap 不覆盖", second.added.length === 0, JSON.stringify(second));
+  check("重复 bootstrap 不覆盖（已应用 v2 库返回 P0_BASELINE_ALREADY_APPLIED skipped 无告警）", second.added.length === 0 && second.ok === true && second.skipped === true && second.warning === "" && !!second.baseline && second.baseline.code === "P0_BASELINE_ALREADY_APPLIED" && second.baseline.applied === false, JSON.stringify(second));
   const p0 = await mem.p0Check();
   check("bootstrap 后 p0-check 通过", p0.ok === true && p0.count >= 5, "count=" + p0.count);
   mem.flush();
+
+  const data2 = join(dir, "data2");
+  const proj2 = join(dir, "proj2");
+  mkdirSync(proj2, { recursive: true });
+  const mem2 = openMemory({ projectDir: proj2, dataDir: data2, detectRoot: false });
+  await mem2.add({ text: "用户规则：提交代码前必须运行测试", kind: "rule", scope: "global", priority: 0, tags: ["iron"], source: "cli", allowLowValue: true });
+  const customBoot = await bootstrapP0(mem2);
+  const p0Custom = await mem2.p0Check();
+  const customItems = (await mem2.list({ scope: "global", limit: 300 })).items.filter((r) => Number(r.priority) === 0);
+  check("仅用户内容的自定义库 bootstrap 不写 8 条基线（skipped 告警）且 p0Check 通过", customBoot.ok === true && customBoot.skipped === true && customBoot.added.length === 0 && customBoot.baseline.code === "P0_UPGRADE_CONFIRM_REQUIRED" && customItems.length === 1 && p0Custom.ok === true, JSON.stringify({ ok: customBoot.ok, skipped: customBoot.skipped, added: customBoot.added.length, count: customItems.length, pcOk: p0Custom.ok }));
+  mem2.flush();
 
   const agents = join(projectDir, "AGENTS.md");
   mkdirSync(projectDir, { recursive: true });

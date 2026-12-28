@@ -45,7 +45,7 @@ function makeStorage() {
 function makeCtx(projectID, storage) {
   const hooks = {};
   const addedTools = [];
-  const dir = "C:/proj/" + projectID;
+  const dir = "<local-path>" + projectID;
   const ctx = {
     location: { directory: dir, project: { id: projectID, directory: dir, canonical: dir } },
     options: { storage: "host" },

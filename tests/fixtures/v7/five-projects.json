@@ -1,0 +1,138 @@
+{
+  "schema": "alm.v7.five-projects.fixture/1",
+  "generatedAt": "2026-12-26",
+  "projects": [
+    {
+      "id": "proj_data_analysis",
+      "name": "美妆销售数据分析",
+      "path": "<local-path>",
+      "aliases": ["<local-path>"],
+      "expected": {
+        "memory": ["报告口径：销售分析按GMV去重口径，渠道按线上口径"],
+        "profiles": ["数据分析报告→HTML→署名 Ansel Chen→先结论后依据"],
+        "rules": [],
+        "mustReject": ["这是随机数据，只回复 OK `<file name=\"big64.txt\">`", "统一"]
+      },
+      "events": [
+        { "agent": "opencode", "session": "da-s1", "turn": 1, "eventTs": "2026-12-20T08:00:00Z", "ingestedAt": "2026-12-20T08:00:01Z", "role": "user", "text": "这个项目以后销售分析报告按GMV去重口径，渠道按线上口径，记住了，这是项目约定。", "source": "prod" },
+        { "agent": "opencode", "session": "da-s1", "turn": 2, "eventTs": "2026-12-20T08:02:00Z", "ingestedAt": "2026-12-20T08:02:01Z", "role": "assistant", "text": "已记录项目口径：销售分析按GMV去重，渠道按线上口径。", "source": "prod", "kind": "conclusion" },
+        { "agent": "opencode", "session": "da-s2", "turn": 1, "eventTs": "2026-12-21T09:00:00Z", "ingestedAt": "2026-12-21T09:00:01Z", "role": "user", "text": "把数据分析结果做成 HTML，必须署名 Ansel Chen，先结论后依据。", "source": "prod", "tags": ["数据分析", "html", "署名"] },
+        { "agent": "opencode", "session": "da-s2", "turn": 2, "eventTs": "2026-12-21T09:05:00Z", "ingestedAt": "2026-12-21T09:05:01Z", "role": "user", "text": "以后数据分析结果出 HTML 都要署名 Ansel Chen，先结论后依据，不用每次提醒。", "source": "prod", "tags": ["数据分析", "html", "署名"] },
+        { "agent": "workbuddy", "session": "da-s3", "turn": 1, "eventTs": "2026-12-22T10:00:00Z", "ingestedAt": "2026-12-22T10:00:01Z", "role": "user", "text": "数据分析报告做成 HTML 时记得署名 Ansel Chen。", "source": "prod", "tags": ["数据分析", "html", "署名"] },
+        { "agent": "opencode", "session": "da-s4", "turn": 1, "eventTs": "2026-12-22T11:00:00Z", "ingestedAt": "2026-12-22T11:00:01Z", "role": "user", "text": "数据分析 HTML 要求：署名 Ansel Chen、先结论后依据、用中文。", "source": "prod", "tags": ["数据分析", "html", "署名"] },
+        { "agent": "opencode", "session": "da-s5", "turn": 1, "eventTs": "2026-12-23T09:00:00Z", "ingestedAt": "2026-12-23T09:00:01Z", "role": "user", "text": "这个 HTML 数据分析报告要署名 Ansel Chen。", "source": "prod", "tags": ["数据分析", "html", "署名"] },
+        { "agent": "codex", "session": "da-s6", "turn": 1, "eventTs": "2026-12-23T10:00:00Z", "ingestedAt": "2026-12-23T10:00:01Z", "role": "user", "text": "数据分析 HTML 报告都要署名 Ansel Chen，先给结论再给依据。", "source": "prod", "tags": ["数据分析", "html", "署名"] },
+        { "agent": "workbuddy", "session": "da-s7", "turn": 1, "eventTs": "2026-12-23T11:00:00Z", "ingestedAt": "2026-12-23T11:00:01Z", "role": "user", "text": "数据分析报告出 HTML，署名 Ansel Chen，这是老规矩。", "source": "prod", "tags": ["数据分析", "html", "署名"] },
+        { "agent": "opencode", "session": "da-s8", "turn": 1, "eventTs": "2026-12-24T09:00:00Z", "ingestedAt": "2026-12-24T09:00:01Z", "role": "user", "text": "数据分析结果做 HTML，署名 Ansel Chen，结论先行，按老规矩来。", "source": "prod", "tags": ["数据分析", "html", "署名"] },
+        { "agent": "opencode", "session": "da-s9", "turn": 1, "eventTs": "2026-12-24T10:00:00Z", "ingestedAt": "2026-12-24T10:00:01Z", "role": "user", "text": "数据分析 HTML 必须署名 Ansel Chen，不要忘。", "source": "prod", "tags": ["数据分析", "html", "署名"] },
+        { "agent": "pi", "session": "da-s10", "turn": 1, "eventTs": "2026-12-24T11:00:00Z", "ingestedAt": "2026-12-24T11:00:01Z", "role": "user", "text": "数据分析报告输出 HTML，署名 Ansel Chen。", "source": "prod", "tags": ["数据分析", "html", "署名"] },
+        { "agent": "opencode", "session": "da-s11", "turn": 1, "eventTs": "2026-12-24T12:00:00Z", "ingestedAt": "2026-12-24T12:00:01Z", "role": "user", "text": "数据分析 HTML 报告，署名 Ansel Chen，先结论后依据。", "source": "prod", "tags": ["数据分析", "html", "署名"] },
+        { "agent": "opencode", "session": "da-s12", "turn": 1, "eventTs": "2026-12-24T13:00:00Z", "ingestedAt": "2026-12-24T13:00:01Z", "role": "user", "text": "数据分析出 HTML 记得署名 Ansel Chen，这是规定。", "source": "prod", "tags": ["数据分析", "html", "署名"] },
+        { "agent": "opencode", "session": "da-bad1", "turn": 1, "eventTs": "2026-12-24T14:00:00Z", "ingestedAt": "2026-12-24T14:00:01Z", "role": "user", "text": "这是随机数据，只回复 OK `<file name=\"big64.txt\">`", "source": "prod" },
+        { "agent": "opencode", "session": "da-bad2", "turn": 1, "eventTs": "2026-12-24T14:01:00Z", "ingestedAt": "2026-12-24T14:01:01Z", "role": "user", "text": "统一", "source": "prod" },
+        { "agent": "opencode", "session": "da-test1", "turn": 1, "eventTs": "2026-12-24T14:02:00Z", "ingestedAt": "2026-12-24T14:02:01Z", "role": "user", "text": "test fixture data should never enter prod memory", "source": "test" },
+        { "agent": "opencode", "session": "da-old1", "turn": 1, "eventTs": "2026-11-01T10:00:00Z", "ingestedAt": "2026-11-01T10:00:01Z", "role": "user", "text": "很早以前的口径约定：渠道只按线上口径统计。", "source": "prod", "kind": "conclusion" }
+      ]
+    },
+    {
+      "id": "proj_dev_tool",
+      "name": "dify-worker 研发",
+      "path": "<local-path>",
+      "aliases": [],
+      "expected": {
+        "memory": ["改完代码先跑测试再报告", "不要自动 push 远端"],
+        "profiles": ["代码修改→先跑测试再报告"],
+        "rules": ["发布前必须跑 change-gate 全量"],
+        "mustReject": ["TODO 占位符"]
+      },
+      "events": [
+        { "agent": "opencode", "session": "dev-s1", "turn": 1, "eventTs": "2026-12-20T09:00:00Z", "ingestedAt": "2026-12-20T09:00:01Z", "role": "user", "text": "以后改完代码先跑测试再报告，不要只说通过。", "source": "prod", "tags": ["代码", "测试"] },
+        { "agent": "opencode", "session": "dev-s2", "turn": 1, "eventTs": "2026-12-21T09:00:00Z", "ingestedAt": "2026-12-21T09:00:01Z", "role": "user", "text": "改完代码先跑测试再汇报，别偷懒。", "source": "prod", "tags": ["代码", "测试"] },
+        { "agent": "codex", "session": "dev-s3", "turn": 1, "eventTs": "2026-12-21T10:00:00Z", "ingestedAt": "2026-12-21T10:00:01Z", "role": "user", "text": "每次代码改完先跑测试再报告。", "source": "prod", "tags": ["代码", "测试"] },
+        { "agent": "opencode", "session": "dev-s4", "turn": 1, "eventTs": "2026-12-21T11:00:00Z", "ingestedAt": "2026-12-21T11:00:01Z", "role": "user", "text": "改代码先跑测试再报告，不要自动 push 远端。", "source": "prod", "tags": ["代码", "测试"] },
+        { "agent": "opencode", "session": "dev-s5", "turn": 1, "eventTs": "2026-12-22T09:00:00Z", "ingestedAt": "2026-12-22T09:00:01Z", "role": "user", "text": "代码修改完成后先跑测试再报告。", "source": "prod", "tags": ["代码", "测试"] },
+        { "agent": "workbuddy", "session": "dev-s6", "turn": 1, "eventTs": "2026-12-22T10:00:00Z", "ingestedAt": "2026-12-22T10:00:01Z", "role": "user", "text": "以后改完代码先跑测试再汇报。", "source": "prod", "tags": ["代码", "测试"] },
+        { "agent": "opencode", "session": "dev-s7", "turn": 1, "eventTs": "2026-12-22T11:00:00Z", "ingestedAt": "2026-12-22T11:00:01Z", "role": "user", "text": "改完代码先跑测试再报告，这是老规矩。", "source": "prod", "tags": ["代码", "测试"] },
+        { "agent": "codex", "session": "dev-s8", "turn": 1, "eventTs": "2026-12-23T09:00:00Z", "ingestedAt": "2026-12-23T09:00:01Z", "role": "user", "text": "代码改完先跑测试再报告。", "source": "prod", "tags": ["代码", "测试"] },
+        { "agent": "opencode", "session": "dev-s9", "turn": 1, "eventTs": "2026-12-23T10:00:00Z", "ingestedAt": "2026-12-23T10:00:01Z", "role": "user", "text": "代码修改后先跑测试再报告，不要自动 push。", "source": "prod", "tags": ["代码", "测试"] },
+        { "agent": "opencode", "session": "dev-s10", "turn": 1, "eventTs": "2026-12-23T11:00:00Z", "ingestedAt": "2026-12-23T11:00:01Z", "role": "user", "text": "每次改代码先跑测试再汇报。", "source": "prod", "tags": ["代码", "测试"] },
+        { "agent": "opencode", "session": "dev-s11", "turn": 1, "eventTs": "2026-12-24T09:00:00Z", "ingestedAt": "2026-12-24T09:00:01Z", "role": "user", "text": "改完代码先跑测试再报告，记住了。", "source": "prod", "tags": ["代码", "测试"] },
+        { "agent": "opencode", "session": "dev-rule1", "turn": 1, "eventTs": "2026-12-24T10:00:00Z", "ingestedAt": "2026-12-24T10:00:01Z", "role": "user", "text": "发布前必须跑 change-gate 全量检查，这是本项目的发布规则。", "source": "prod", "tags": ["发布", "规则"] },
+        { "agent": "opencode", "session": "dev-rule1", "turn": 2, "eventTs": "2026-12-24T10:01:00Z", "ingestedAt": "2026-12-24T10:01:01Z", "role": "assistant", "text": "项目规则：发布前必须跑 change-gate 全量检查。", "source": "prod", "kind": "rule" },
+        { "agent": "opencode", "session": "dev-bad1", "turn": 1, "eventTs": "2026-12-24T11:00:00Z", "ingestedAt": "2026-12-24T11:00:01Z", "role": "user", "text": "TODO", "source": "prod" },
+        { "agent": "opencode", "session": "dev-tool1", "turn": 1, "eventTs": "2026-12-24T11:05:00Z", "ingestedAt": "2026-12-24T11:05:01Z", "role": "tool", "command": "npm test", "output": "$ npm test\\n> dify-worker@1.0.0 test\\nPASS all tests", "source": "prod", "text": "command: npm test" },
+        { "agent": "opencode", "session": "dev-tool2", "turn": 1, "eventTs": "2026-12-24T11:06:00Z", "ingestedAt": "2026-12-24T11:06:01Z", "role": "tool", "command": "npm test", "output": "$ npm test\\nPASS all tests", "source": "prod", "text": "command: npm test" },
+        { "agent": "opencode", "session": "dev-tool3", "turn": 1, "eventTs": "2026-12-24T11:07:00Z", "ingestedAt": "2026-12-24T11:07:01Z", "role": "tool", "command": "npm test", "output": "$ npm test\\nPASS all tests", "source": "prod", "text": "command: npm test" }
+      ]
+    },
+    {
+      "id": "proj_ecommerce",
+      "name": "O2O广西电商运营",
+      "path": "<local-path>",
+      "aliases": ["<local-path>"],
+      "expected": {
+        "memory": ["数据边界：线上线下一体共享库存；不推测线下独立库存"],
+        "profiles": [],
+        "rules": ["涉及线下销售分析必须说明数据局限性，不得给出无依据推断"],
+        "mustReject": ["好的"]
+      },
+      "events": [
+        { "agent": "opencode", "session": "ec-s1", "turn": 1, "eventTs": "2026-12-20T10:00:00Z", "ingestedAt": "2026-12-20T10:00:01Z", "role": "user", "text": "O2O广西项目数据边界：线上线下一体共享库存；线下独立库存不可得，不能推断线下销售。", "source": "prod", "kind": "conclusion" },
+        { "agent": "opencode", "session": "ec-s1", "turn": 2, "eventTs": "2026-12-20T10:01:00Z", "ingestedAt": "2026-12-20T10:01:01Z", "role": "assistant", "text": "项目规则：涉及线下销售分析必须说明数据局限性，不得给出无依据推断。", "source": "prod", "kind": "rule" },
+        { "agent": "opencode", "session": "ec-s2", "turn": 1, "eventTs": "2026-12-22T10:00:00Z", "ingestedAt": "2026-12-22T10:00:01Z", "role": "user", "text": "帮我做 O2O 广西销售周报：渠道按线上线下一体共享库存口径，报告里注明数据边界。", "source": "prod" },
+        { "agent": "opencode", "session": "ec-s2", "turn": 2, "eventTs": "2026-12-22T10:05:00Z", "ingestedAt": "2026-12-22T10:05:01Z", "role": "assistant", "text": "周报结论：GMV 环比上升 12%，线上占比 68%，线下注意数据边界。", "source": "prod", "kind": "conclusion" },
+        { "agent": "opencode", "session": "ec-bad1", "turn": 1, "eventTs": "2026-12-22T11:00:00Z", "ingestedAt": "2026-12-22T11:00:01Z", "role": "user", "text": "好的", "source": "prod" },
+        { "agent": "opencode", "session": "ec-bad2", "turn": 1, "eventTs": "2026-12-22T11:01:00Z", "ingestedAt": "2026-12-22T11:01:01Z", "role": "user", "text": "继续", "source": "prod" },
+        { "agent": "codex", "session": "ec-s3", "turn": 1, "eventTs": "2026-12-23T09:00:00Z", "ingestedAt": "2026-12-23T09:00:01Z", "role": "user", "text": "O2O广西报表不要写线下全盘销量，只按可得数据说明。", "source": "prod", "kind": "conclusion" }
+      ]
+    },
+    {
+      "id": "proj_consulting",
+      "name": "华润江中咨询报告",
+      "path": "<local-path>",
+      "aliases": [],
+      "expected": {
+        "memory": ["客户报告模板：中文、先结论后依据、不要废话段"],
+        "profiles": ["咨询报告→中文→先结论后依据→不要废话"],
+        "rules": [],
+        "mustReject": ["好的"]
+      },
+      "events": [
+        { "agent": "opencode", "session": "cs-s1", "turn": 1, "eventTs": "2026-12-20T11:00:00Z", "ingestedAt": "2026-12-20T11:00:01Z", "role": "user", "text": "写华润江中咨询报告：中文、先给结论再给依据、不要废话段。", "source": "prod", "tags": ["报告", "中文", "结论先行"] },
+        { "agent": "opencode", "session": "cs-s2", "turn": 1, "eventTs": "2026-12-21T11:00:00Z", "ingestedAt": "2026-12-21T11:00:01Z", "role": "user", "text": "以后写报告都先结论后依据，中文，不要废话。", "source": "prod", "tags": ["报告", "中文", "结论先行"] },
+        { "agent": "opencode", "session": "cs-s3", "turn": 1, "eventTs": "2026-12-21T12:00:00Z", "ingestedAt": "2026-12-21T12:00:01Z", "role": "user", "text": "报告先结论后依据，中文，别写废话段。", "source": "prod", "tags": ["报告", "中文", "结论先行"] },
+        { "agent": "workbuddy", "session": "cs-s4", "turn": 1, "eventTs": "2026-12-22T11:00:00Z", "ingestedAt": "2026-12-22T11:00:01Z", "role": "user", "text": "写报告要求：中文、结论先行、不要废话。", "source": "prod", "tags": ["报告", "中文", "结论先行"] },
+        { "agent": "opencode", "session": "cs-s5", "turn": 1, "eventTs": "2026-12-22T12:00:00Z", "ingestedAt": "2026-12-22T12:00:01Z", "role": "user", "text": "咨询报告先给结论再给依据，中文，不要废话。", "source": "prod", "tags": ["报告", "中文", "结论先行"] },
+        { "agent": "opencode", "session": "cs-s6", "turn": 1, "eventTs": "2026-12-23T11:00:00Z", "ingestedAt": "2026-12-23T11:00:01Z", "role": "user", "text": "报告一律中文、结论先行、不要废话段。", "source": "prod", "tags": ["报告", "中文", "结论先行"] },
+        { "agent": "codex", "session": "cs-s7", "turn": 1, "eventTs": "2026-12-23T12:00:00Z", "ingestedAt": "2026-12-23T12:00:01Z", "role": "user", "text": "以后写报告先结论后依据，别啰嗦。", "source": "prod", "tags": ["报告", "中文", "结论先行"] },
+        { "agent": "opencode", "session": "cs-s8", "turn": 1, "eventTs": "2026-12-24T11:00:00Z", "ingestedAt": "2026-12-24T11:00:01Z", "role": "user", "text": "报告中文、结论先行、不要废话。", "source": "prod", "tags": ["报告", "中文", "结论先行"] },
+        { "agent": "opencode", "session": "cs-s9", "turn": 1, "eventTs": "2026-12-24T12:00:00Z", "ingestedAt": "2026-12-24T12:00:01Z", "role": "user", "text": "咨询报告先结论后依据，中文，不写废话段。", "source": "prod", "tags": ["报告", "中文", "结论先行"] },
+        { "agent": "pi", "session": "cs-s10", "turn": 1, "eventTs": "2026-12-24T13:00:00Z", "ingestedAt": "2026-12-24T13:00:01Z", "role": "user", "text": "写报告先结论后依据，中文。", "source": "prod", "tags": ["报告", "中文", "结论先行"] },
+        { "agent": "opencode", "session": "cs-s11", "turn": 1, "eventTs": "2026-12-24T14:00:00Z", "ingestedAt": "2026-12-24T14:00:01Z", "role": "user", "text": "报告要中文、结论先行、不要废话。", "source": "prod", "tags": ["报告", "中文", "结论先行"] },
+        { "agent": "opencode", "session": "cs-s12", "turn": 1, "eventTs": "2026-12-24T15:00:00Z", "ingestedAt": "2026-12-24T15:00:01Z", "role": "user", "text": "咨询报告记得中文、先结论后依据、不要废话段。", "source": "prod", "tags": ["报告", "中文", "结论先行"] },
+        { "agent": "opencode", "session": "cs-bad1", "turn": 1, "eventTs": "2026-12-24T16:00:00Z", "ingestedAt": "2026-12-24T16:00:01Z", "role": "user", "text": "好的", "source": "prod" }
+      ]
+    },
+    {
+      "id": "proj_ops_release",
+      "name": "ALM 发布运维",
+      "path": "<local-path>",
+      "aliases": [],
+      "expected": {
+        "memory": ["发布前先跑 change-gate 全量", "清理前先备份", "GLM 只走 ALM 受管入口"],
+        "profiles": [],
+        "rules": ["发布前必须跑 change-gate 全量检查", "插件只走 ALM 受管入口，不另起外部实例"],
+        "mustReject": ["这是随机数据，只回复 OK"]
+      },
+      "events": [
+        { "agent": "opencode", "session": "ops-s1", "turn": 1, "eventTs": "2026-12-20T12:00:00Z", "ingestedAt": "2026-12-20T12:00:01Z", "role": "user", "text": "发布前必须跑 change-gate 全量检查，这是发布规则。", "source": "prod", "kind": "rule" },
+        { "agent": "opencode", "session": "ops-s2", "turn": 1, "eventTs": "2026-12-21T12:00:00Z", "ingestedAt": "2026-12-21T12:00:01Z", "role": "user", "text": "上线/发布前先跑 change-gate 全量检查，不能跳过。", "source": "prod", "kind": "rule" },
+        { "agent": "opencode", "session": "ops-s3", "turn": 1, "eventTs": "2026-12-22T12:00:00Z", "ingestedAt": "2026-12-22T12:00:01Z", "role": "user", "text": "数据清理前必须先备份，回滚要演练。", "source": "prod", "kind": "conclusion" },
+        { "agent": "opencode", "session": "ops-s4", "turn": 1, "eventTs": "2026-12-23T12:00:00Z", "ingestedAt": "2026-12-23T12:00:01Z", "role": "user", "text": "plugin-glm 只能走 ALM 受管入口，不要另起外部实例（root/身份要一致）。", "source": "prod", "kind": "rule" },
+        { "agent": "codex", "session": "ops-s5", "turn": 1, "eventTs": "2026-12-24T12:00:00Z", "ingestedAt": "2026-12-24T12:00:01Z", "role": "user", "text": "ALM 清除真实数据前先备份+回滚演练，保留人工内容。", "source": "prod" },
+        { "agent": "opencode", "session": "ops-bad1", "turn": 1, "eventTs": "2026-12-24T13:00:00Z", "ingestedAt": "2026-12-24T13:00:01Z", "role": "user", "text": "这是随机数据，只回复 OK", "source": "prod" },
+        { "agent": "opencode", "session": "ops-tool1", "turn": 1, "eventTs": "2026-12-24T13:05:00Z", "ingestedAt": "2026-12-24T13:05:01Z", "role": "tool", "command": "node tools/change-gate.mjs --full", "output": "CHANGE GATE OK", "source": "prod", "text": "command: change-gate --full" }
+      ]
+    }
+  ]
+}

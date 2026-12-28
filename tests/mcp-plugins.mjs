@@ -2,8 +2,8 @@
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawnSync } from "node:child_process";
-import { detectPlugin, installPlugin, listPlugins, setAgents, setAutostart, setGlobalEnabled, autostartPlugins, startPlugin, uninstallPlugin, readRegistry, verifyAdmission } from "../engine/mcp-plugins.mjs";
+import { spawn, spawnSync } from "node:child_process";
+import { detectPlugin, installPlugin, adoptPlugin, listPlugins, setAgents, setAutostart, setGlobalEnabled, autostartPlugins, startPlugin, uninstallPlugin, readRegistry, verifyAdmission, forceKillPluginProcesses } from "../engine/mcp-plugins.mjs";
 import { verifyTicketRecord } from "../engine/mcp-admission.mjs";
 import { getSkill } from "../engine/skill-registry.mjs";
 
@@ -103,6 +103,60 @@ try {
   } else {
     check("ZIP 自动解压安装（tar 不可用，跳过）", true, "tar status=" + zr.status);
   }
+
+  // 1.6.0 修复轮 F10（P0）：强制停止/野进程清理/更新与手动接管（沙盘，不碰真实进程）
+  const alive = (pid) => { try { process.kill(Number(pid), 0); return true; } catch { return false; } };
+  const spawnWild = (marker) => {
+    const c = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)", marker], { stdio: "ignore", windowsHide: true });
+    return c.pid;
+  };
+  const waitDead = async (pid, ms = 4000) => { const end = Date.now() + ms; while (Date.now() < end) { if (!alive(pid)) return true; await new Promise((r) => setTimeout(r, 100)); } return !alive(pid); };
+  // 1) forceKillPluginProcesses：命令行含插件 root 的野进程被强制终止
+  const fkRoot = join(base, "fk-plugin");
+  mkdirSync(join(fkRoot, "scripts"), { recursive: true });
+  const wild1 = spawnWild(fkRoot);
+  await new Promise((r) => setTimeout(r, 200));
+  const fk1 = await forceKillPluginProcesses(data, "fk-demo", { sourceDir: fkRoot, manifest: { lifecycle: { start: { args: ["scripts/mcp-server.mjs"] } } } }, { timeoutMs: 3000 });
+  check("forceKillPluginProcesses 强制终止野进程（root 匹配）", fk1.ok === true && fk1.killed.includes(wild1) && (await waitDead(wild1)), JSON.stringify({ ok: fk1.ok, killed: fk1.killed, wild1, alive: alive(wild1) }));
+
+  // 2) uninstallPlugin：停止脚本失败/暂停保留进程场景下仍强制清理野进程后才卸载
+  const src2 = join(base, "plugin2");
+  mkdirSync(join(src2, "scripts"), { recursive: true });
+  writeFileSync(join(src2, "package.json"), JSON.stringify({ name: "mcp-stop-demo", version: "1.0.0", description: "stop demo" }, null, 2), "utf8");
+  writeFileSync(join(src2, "config.json"), JSON.stringify({ mcpPort: 19334, mcpHost: "127.0.0.1" }), "utf8");
+  writeFileSync(join(src2, "scripts", "mcp-server.mjs"), "setInterval(()=>{},1000);\n", "utf8");
+  writeFileSync(join(src2, "scripts", "stop-fail.mjs"), "process.exit(1);\n", "utf8");
+  writeFileSync(join(src2, "mcp-plugin.json"), JSON.stringify({ schema: 1, id: "mcp-stop-demo", name: "mcp-stop-demo", version: "1.0.0", transport: "remote", url: "http://127.0.0.1:19334/mcp", lifecycle: { start: { command: "node", args: ["scripts/mcp-server.mjs"], cwd: ".", timeoutMs: 5000 }, stop: { command: "node", args: ["scripts/stop-fail.mjs"], cwd: ".", timeoutMs: 2000 } } }, null, 2), "utf8");
+  const data2 = join(base, "data2");
+  const home2 = join(base, "home2");
+  const ins2 = await installPlugin(data2, src2, { profile: "local", home: home2, agents: [], confirmed: true });
+  check("F10 夹具插件安装", ins2.ok === true, JSON.stringify(ins2).slice(0, 160));
+  const wild2 = spawnWild(ins2.sourceDir);
+  await new Promise((r) => setTimeout(r, 200));
+  writeFileSync(join(ins2.sourceDir, ".lock"), JSON.stringify({ pluginId: "mcp-stop-demo", pid: wild2, external: false, startedAt: Date.now(), at: new Date().toISOString(), root: ins2.sourceDir, version: "1.0.0" }), "utf8");
+  const un2 = await uninstallPlugin(data2, "mcp-stop-demo", { profile: "local", home: home2 });
+  check("uninstallPlugin 停止脚本失败仍强制清理野进程并卸载", un2.ok === true && (await waitDead(wild2)) && !readRegistry(data2).plugins["mcp-stop-demo"], JSON.stringify({ ok: un2.ok, wild2, alive: alive(wild2), err: un2.error || "" }));
+
+  // 3) adoptPlugin（重新接管）：注册能力前强制清理野进程
+  const src3 = join(base, "plugin3");
+  mkdirSync(join(src3, "scripts"), { recursive: true });
+  writeFileSync(join(src3, "package.json"), JSON.stringify({ name: "mcp-adopt-demo", version: "1.0.0", description: "adopt demo" }, null, 2), "utf8");
+  writeFileSync(join(src3, "config.json"), JSON.stringify({ mcpPort: 19335, mcpHost: "127.0.0.1" }), "utf8");
+  writeFileSync(join(src3, "scripts", "mcp-server.mjs"), "setInterval(()=>{},1000);\n", "utf8");
+  writeFileSync(join(src3, "mcp-plugin.json"), JSON.stringify({ schema: 1, id: "mcp-adopt-demo", name: "mcp-adopt-demo", version: "1.0.0", transport: "remote", url: "http://127.0.0.1:19335/mcp", lifecycle: { start: { command: "node", args: ["scripts/mcp-server.mjs"], cwd: ".", timeoutMs: 5000 } } }, null, 2), "utf8");
+  const data3 = join(base, "data3");
+  const home3 = join(base, "home3");
+  const ins3 = await installPlugin(data3, src3, { profile: "local", home: home3, agents: [], confirmed: true });
+  const wild3 = spawnWild(ins3.sourceDir);
+  await new Promise((r) => setTimeout(r, 200));
+  const ad3 = await adoptPlugin(data3, ins3.sourceDir, { profile: "local", home: home3, force: true, allowUnmarked: true, confirmed: true, agents: [] });
+  check("adoptPlugin 注册能力前强制清理野进程", ad3.ok === true && (await waitDead(wild3)) && !!readRegistry(data3).plugins["mcp-adopt-demo"], JSON.stringify({ ok: ad3.ok, wild3, alive: alive(wild3), err: ad3.error || "" }));
+
+  // 4) 前端/路由静态断言：停止/更新/重新接管按钮与 stop 路由调用 stopPlugin（非 pausePlugin）
+  const appSrc = readFileSync(join(process.cwd(), "gui", "app.js"), "utf8");
+  const srvSrc = readFileSync(join(process.cwd(), "engine", "gui-server.mjs"), "utf8");
+  check("GUI 卡片含 停止/更新/重新接管 按钮与更新弹窗（目录或 ZIP）", appSrc.includes('data-mcp-act="stop"') && appSrc.includes('data-mcp-act="update"') && appSrc.includes('data-mcp-act="resync"') && appSrc.includes("mcpUpdDir") && appSrc.includes("mcpUpdZip") && appSrc.includes("mcp-plugins/stop") && appSrc.includes("mcp-plugins/upload") && appSrc.includes("mcp-plugins/install") && appSrc.includes("mcp-plugins/adopt"));
+  check("stop 路由调用 stopPlugin(force:true,scanWild:true) 而非 pausePlugin", /\/api\/mcp-plugins\/stop[\s\S]{0,900}stopPlugin\(dd, id, \{ home: homedir\(\), force: true, scanWild: true \}\)/.test(srvSrc) && !/\/api\/mcp-plugins\/stop[\s\S]{0,600}pausePlugin\(/.test(srvSrc));
 } finally {
   try { rmSync(base, { recursive: true, force: true }); } catch {}
 }

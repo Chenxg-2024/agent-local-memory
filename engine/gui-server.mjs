@@ -12,8 +12,9 @@ import { join, dirname, resolve, basename, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir, userInfo, tmpdir } from "node:os";
 import { resolveDataDir, makeTempDir, testIsolationEnv } from "./paths.mjs";
+import { layerOfRecord, layerLabel, layerLegend, layerCounts, parseConditionStringChecked, parseLayerFilter, composeRecordFilter, CONDITION_KEYS, LAYER_ORDER, LAYERS } from "./v7/terms.mjs";
 import { maybeSweep, deepSweepDue, spawnSweep } from "./sweep-schedule.mjs";
-import { runSweep, sweepStatus, readSweepConfig, setSweepConfig } from "./sweep.mjs";
+import { runSweep, sweepStatus, sweepStatusFast, readSweepConfig, setSweepConfig } from "./sweep.mjs";
 import { randomBytes, timingSafeEqual, createHash } from "node:crypto";
 import { createDispatcher, handleMessage } from "./mcp-core.mjs";
 import { listPlugins, installPlugin, adoptPlugin, rollbackPlugin, probePlugin, inspectReservedPlugin, readPluginLog, pluginCapabilities, detectPlugin, setAgents, setAutostart, setGlobalEnabled, startPlugin, stopPlugin, pausePlugin, resumePlugin, uninstallPlugin, togglePlugin, updatePlugin, refreshPlugins, filterPlugins, readRegistry, reconcilePlugins, revalidateAdmission, readMcpOps } from "./mcp-plugins.mjs";
@@ -38,16 +39,24 @@ import {
   updateSkill as libUpdateSkill,
   moveSkill as libMoveSkill,
   retireSkill as libRetireSkill,
+  archiveSkill as libArchiveSkill,
+  unarchiveSkill as libUnarchiveSkill,
   skillRegistryStats,
 } from "./skill-registry.mjs";
 import { syncSkill, unsyncSkill } from "./skill-sync.mjs";
-import { recallSkills, renderSkillCard, writeSkillIndexFiles } from "./skill-recall.mjs";
+import { recallSkills, renderSkillCard, writeSkillIndexFiles, skillLocalCallable, skillCallMode, skillCardSummary } from "./skill-recall.mjs";
 import { readPatrolConfig, savePatrolConfig, patrolConfigPath } from "./patrol-config.mjs";
 import { prepareTask, listTasks, readTask, readResult, renderReport, stopTask, deleteTask } from "./patrol-agent.mjs";
 import { detectHosts } from "./host-model.mjs";
 import { submitMcpTestWithToken, readTestReportWithToken } from "./mcp-conformance.mjs";
 import { isAlmPaused } from "./alm-task-queue.mjs";
 import { skillUsageCounts } from "./skill-usage.mjs";
+import { isToolLogRecord, toolLogExpired } from "./tool-log-policy.mjs";
+import { scanHostSkills, runHostAction } from "./host-skills.mjs";
+import { readMarketSources, writeMarketSources, DEFAULT_PLUGIN_REPOS, MARKET_TIMEOUT_MS, MAX_URL_BYTES, MAX_ZIP_BYTES, MAX_MARKET_FILES, MARKET_CACHE_TTL_MS } from "./market-sources.mjs";
+import { resolveMarketSource } from "./market-source-resolver.mjs";
+import { listMarketCatalog, previewMarketSkill, skillMarketInstall, skillMarketUninstall } from "./skill-market.mjs";
+import { listMarketPlugins, setPluginRepos, normalizeRepoList } from "./plugin-market.mjs";
 import { distillLadder, purgeLowValueGarbage } from "./habits.mjs";
 import {
   listP0Candidates,
@@ -68,11 +77,40 @@ import {
 } from "./p0-candidates.mjs";
 import { associateProjects } from "./associate.mjs";
 import { VERSION } from "./version.mjs";
+import { readMigrationStatus, readMigrationReceipt, recheckPendingHosts, registerRuntimeHost, touchRuntimeHost } from "./migration-runtime.mjs";
 import { selectExportRecords, toJson, toMarkdown, toBundleZip, parseImport, detectP0Records, sanitizeImportRecords, planP0Import, applyP0Plan, estimateP0Injection, buildImportReport } from "./transfer.mjs";
 import { fetchLatestRelease, installLatestPlugin, compareVersions, normalizeTagVersion, isAllowedRepo, cleanupDownloadTemps } from "./mcp-github.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..");
+// 1.6.0-fixed-r2 T805：/health 与 /api/runtime 暴露发布标记（releaseLabel/buildTag），供运行态核对 1.6.0-fixed-r2。
+const RELEASE_META = (() => { try { return JSON.parse(readFileSync(join(ROOT, "project-meta.json"), "utf8")); } catch { return {}; } })();
+const RELEASE_LABEL = String(RELEASE_META.releaseLabel || VERSION);
+const BUILD_TAG = String(RELEASE_META.buildTag || "");
+
+// 1.6.0 F5：市场条目公开字段（过滤 origin/inline content/staged 路径，避免泄露给前端）。
+function marketEntryOut(e, sourceId, sourceType) {
+  return {
+    id: e.id,
+    name: e.name,
+    version: e.version || "0.0.0",
+    summary: e.summary || "",
+    triggers: Array.isArray(e.triggers) ? e.triggers : [],
+    category: e.category || "未分类",
+    files: (Array.isArray(e.files) ? e.files : []).map((f) => (typeof f === "string" ? { path: f } : { path: String(f.path || ""), ...(Number.isFinite(f.bytes) ? { bytes: f.bytes } : {}) })),
+    sha256: e.sha256 || "",
+    hasSha256: !!e.sha256,
+    trust: e.trust || "community",
+    sourceId,
+    sourceType,
+    installed: false,
+  };
+}
+function marketErrorStatus(e) {
+  const code = String((e && e.code) || "");
+  if (["timeout", "network", "http-status", "redirect-too-many"].includes(code)) return 502;
+  return 400;
+}
 const GUI_DIR = join(ROOT, "gui");
 
 const githubJobs = new Map();
@@ -107,6 +145,8 @@ let port = Number.isFinite(parsedPort) && parsedPort >= 0 && parsedPort <= 65535
 const host = argOf("host", "127.0.0.1");
 const projectDir = argOf("project", process.cwd());
 const dataDir = argOf("data-dir", undefined);
+// 1.6.0 F6：宿主 Skill 根目录 home 覆盖（仅测试/多实例沙盘；生产默认 homedir）。
+const skillsHome = argOf("skills-home", "");
 
 function guiDataDir() {
   return resolveDataDir(dataDir);
@@ -484,6 +524,7 @@ const nodeGuard = {
   loopTimer: null,
   watchdogTimer: null,
   loop: monitorEventLoopDelay({ resolution: 10 }),
+  loopProbe: { timer: null, lastAt: 0, maxOverdue: 0 },
   eventLoop: { windows: [], p50Ms: 0, p95Ms: 0, p99Ms: 0, maxMs: 0, peakP95Ms: 0, maxObservedMs: 0 },
 };
 if (nodeGuard.hardMB <= nodeGuard.softMB) nodeGuard.hardMB = Math.min(8192, nodeGuard.softMB + 1);
@@ -590,12 +631,37 @@ let snapshotCache = null;
 let snapshotLastMsgAt = 0;
 let snapshotWorkerStartedAt = 0;
 let snapshotStopping = false;
+let snapshotWaiters = [];
+let snapshotPendingSince = 0;
+let snapshotSeq = 0;
+let snapshotPendingSeq = 0;
+let snapshotComputedCount = 0;
+let snapshotRefreshRequested = 0;
+let snapshotLastComputedAt = 0;
 let testHealthDelayUntil = 0; // 仅测试钩子（--node-test-health-delay-ms）：换代子进程监听后延迟 /health 通过，验证取消换代。
+function snapshotArg(name, def) {
+  const i = argv.indexOf("--" + name);
+  const v = i >= 0 ? Number(argv[i + 1]) : NaN;
+  return Number.isFinite(v) && v >= 0 ? v : def;
+}
+const SNAPSHOT_TTL_MS = snapshotArg("snapshot-ttl-ms", 5000);
+const SNAPSHOT_WAIT_MS = snapshotArg("snapshot-wait-ms", 1500);
+const SNAPSHOT_ROUTE_MAX_AGE_MS = snapshotArg("snapshot-route-max-age-ms", 150); // 网关轮询路由事件驱动新鲜度阈值（Rust 网关以 computedAt 计龄要求 <200ms；80ms 轮询下约每 2 次轮询触发一次 worker 计算）
+const SNAPSHOT_TEST_DELAY_MS = snapshotArg("snapshot-test-delay-ms", 0);
+function snapshotStringArg(name, def) {
+  const i = argv.indexOf("--" + name);
+  return i >= 0 && argv[i + 1] && !String(argv[i + 1]).startsWith("--") ? String(argv[i + 1]) : def;
+}
+// T203：冷读 worker（按需启动）+ 60s 缓存 + 5–8s 超时（默认 8000ms）；测试可用参数缩短。
+const COLDCACHE_TTL_MS = snapshotArg("coldread-cache-ttl-ms", 60000);
+const COLDREAD_TIMEOUT_MS = snapshotArg("coldread-timeout-ms", 8000);
+const COLDREAD_TEST_DELAY_MS = snapshotArg("coldread-test-delay-ms", 0);
+const COLDREAD_DB_PATH = snapshotStringArg("coldread-db-path", "");
 // P2-2：自动迁移子进程登记与观测（隐藏窗口 windowsHide:true；启动/完成/失败审计；纳入安全重启排水；/api/runtime nodeGuard.migrateWorker 暴露）。
 let migrateChild = null;
 let migrateState = { pid: 0, startedAt: 0, running: false, lastExitCode: null, lastError: "", lastExitAt: 0, lastSummary: null, killedByDrain: false };
 function ngAudit(type, action, detail, extra = {}) {
-  try { auditLog(resolveDataDir(dataDir), { type, action, agent: "gui", ok: true, detail: String(detail || "").slice(0, 500), ...extra }); } catch {}
+  try { auditLog(resolveDataDir(dataDir), { type, action, agent: "gui", ok: true, detail: String(detail || "").slice(0, 500), ...(extra && typeof extra === "object" ? extra : {}) }); } catch {}
 }
 // P2-1：启动准入降级只写审计/告警，不改写 opts.json；warn-only 请求不触发。
 if (!benchSandbox && ngStartupAdmission.applicable && ngStartupAdmission.degraded) {
@@ -614,75 +680,396 @@ function summarizeMcpItems(items) {
     legacyUnverified: x.legacyUnverified === true, version: x.version || "",
   }));
 }
+function settleSnapshotWaiters(value) {
+  const list = snapshotWaiters;
+  snapshotWaiters = [];
+  for (const w of list) {
+    try { clearTimeout(w.timer); } catch {}
+    try { w.resolve(value); } catch {}
+  }
+}
 function ensureSnapshotWorker() {
   if (snapshotWorker || snapshotStopping) return;
   try {
     const w = new Worker(new URL("./plugin-snapshot-worker.mjs", import.meta.url), {
-      workerData: { dataDir: resolveDataDir(dataDir), home: homedir(), intervalMs: 80 },
+      workerData: { dataDir: resolveDataDir(dataDir), home: homedir(), testDelayMs: SNAPSHOT_TEST_DELAY_MS },
     });
     snapshotWorker = w;
     snapshotLastMsgAt = 0;
     snapshotWorkerStartedAt = Date.now();
     w.on("message", (m) => {
       if (m && m.type === "snapshot") {
+        if (m.seq !== undefined && Number(m.seq) !== snapshotPendingSeq) return; // T204：写后失效产生的旧在途结果丢弃
+        snapshotComputedCount += 1;
+        snapshotLastComputedAt = Number(m.computedAt) || Date.now();
         snapshotCache = { mcp: m.mcp, summary: m.summary, computedAt: Number(m.computedAt) || Date.now(), receivedAt: Date.now() };
         snapshotLastMsgAt = Date.now();
+        snapshotPendingSince = 0;
+        settleSnapshotWaiters(snapshotCache);
+      } else if (m && m.type === "error") {
+        if (m.seq !== undefined && Number(m.seq) !== snapshotPendingSeq) return;
+        snapshotPendingSince = 0;
+        ngAudit("node.snapshot.error", "error", "worker 快照失败: " + String((m && m.error) || "").slice(0, 300));
+        settleSnapshotWaiters(null);
       }
     });
     w.on("error", () => {
       if (snapshotWorker === w) snapshotWorker = null;
+      snapshotPendingSince = 0;
+      snapshotPendingSeq = 0;
+      settleSnapshotWaiters(null);
       ngAudit("node.snapshot.worker-restarted", "error", "worker error; restarting");
       setTimeout(ensureSnapshotWorker, 500).unref?.();
     });
     w.on("exit", () => {
       if (snapshotWorker === w) snapshotWorker = null;
+      snapshotPendingSince = 0;
+      snapshotPendingSeq = 0;
+      settleSnapshotWaiters(null);
       if (!snapshotStopping) setTimeout(ensureSnapshotWorker, 500).unref?.();
     });
   } catch (e) {
     snapshotWorker = null;
   }
 }
-function refreshSnapshotNow() {
-  try { if (snapshotWorker) snapshotWorker.postMessage({ type: "refreshNow" }); } catch {}
+function refreshSnapshotNow(force = false) {
+  ensureSnapshotWorker();
+  try {
+    if (!snapshotWorker) return false;
+    if (snapshotPendingSince && force !== true) return true;
+    snapshotSeq += 1;
+    snapshotPendingSeq = snapshotSeq;
+    snapshotPendingSince = Date.now();
+    snapshotWorker.postMessage({ type: "refreshNow", seq: snapshotSeq });
+    snapshotRefreshRequested += 1;
+    return true;
+  } catch {
+    return false;
+  }
 }
-async function ngFallbackSnapshot() {
-  const all = listPlugins(resolveDataDir(dataDir), { home: homedir() });
-  const items = Array.isArray(all.items) ? all.items : [];
-  const computedAt = Date.now();
+function snapshotTelemetry() {
   return {
-    mcp: { ok: true, enabled: all.enabled !== false, refreshedAt: all.refreshedAt || "", items, total: items.length },
-    summary: { ok: true, summary: true, enabled: all.enabled !== false, refreshedAt: all.refreshedAt || "", total: items.length, items: summarizeMcpItems(items) },
-    computedAt,
-    receivedAt: computedAt,
+    computedCount: snapshotComputedCount,
+    refreshRequested: snapshotRefreshRequested,
+    pending: snapshotPendingSince > 0,
+    lastComputedAt: snapshotLastComputedAt,
+    routeMaxAgeMs: SNAPSHOT_ROUTE_MAX_AGE_MS,
+    ttlMs: SNAPSHOT_TTL_MS,
   };
 }
-async function ngSnapshot() {
+// T204：MCP 写操作后失效快照缓存并强制后台重算（新 seq 丢弃旧在途结果，随后 GET 等待新快照）。
+function invalidateMcpViewCache() {
+  snapshotCache = null;
+  snapshotPendingSince = 0;
+  snapshotPendingSeq = 0;
+  refreshSnapshotNow(true);
+}
+function invalidateViewCachesForWrite(pathname) {
+  if (pathname.startsWith("/api/skill-registry") || pathname.startsWith("/api/host-skills/action") || pathname.startsWith("/api/market/skills")) invalidateSkillViewCache();
+  if (pathname.startsWith("/api/mcp-plugins") || pathname.startsWith("/api/mcp-admission") || pathname.startsWith("/api/market/plugins")) invalidateMcpViewCache();
+}
+function waitForSnapshot(ms) {
+  return new Promise((resolve) => {
+    const entry = { resolve, timer: null };
+    entry.timer = setTimeout(() => {
+      snapshotWaiters = snapshotWaiters.filter((x) => x !== entry);
+      resolve(null);
+    }, ms);
+    if (entry.timer && typeof entry.timer.unref === "function") entry.timer.unref();
+    snapshotWaiters.push(entry);
+  });
+}
+async function ngSnapshot(opts = {}) {
   const now = Date.now();
-  // P1-2：worker 缓存在 2000ms 可达上限内直接返回并如实按 computedAt 标龄；超时不回退主线程。
-  if (snapshotCache && now - snapshotCache.computedAt <= 2000) return snapshotCache;
-  // 仅当无可用缓存（从未取得或缓存超过 2000ms 上限）且需要兜底时，主线程同步回退，且每 5 秒最多 1 次并审计。
-  if (now - nodeGuard.lastFallbackAt >= 5000) {
-    nodeGuard.lastFallbackAt = now;
-    ngAudit("node.snapshot.fallback", "fallback", "worker 无可用缓存/超时，主线程同步兜底（每5s最多1次）");
-    try {
-      const s = await ngFallbackSnapshot();
-      snapshotCache = s;
-      return s;
-    } catch {}
+  const maxAgeMs = Number.isFinite(Number(opts && opts.maxAgeMs)) ? Math.max(0, Number(opts.maxAgeMs)) : null;
+  const ageOf = (s) => (s ? Math.max(0, now - Number(s.computedAt || s.receivedAt || 0)) : null);
+  if (snapshotCache) {
+    const receivedAgeMs = Math.max(0, now - Number(snapshotCache.receivedAt || snapshotCache.computedAt || 0));
+    const computedAgeMs = Math.max(0, now - Number(snapshotCache.computedAt || snapshotCache.receivedAt || 0));
+    const limit = maxAgeMs === null ? SNAPSHOT_TTL_MS : Math.min(SNAPSHOT_TTL_MS, maxAgeMs);
+    const ageOk = maxAgeMs === null ? receivedAgeMs <= limit : computedAgeMs <= limit;
+    if (ageOk) return { ...snapshotCache, stale: false, snapAgeMs: ageOf(snapshotCache) };
   }
-  if (snapshotCache) return snapshotCache;
-  const at = Date.now();
+  // TTL 到期（或网关轮询新鲜度超阈值）/无缓存：事件驱动请求 worker 刷新并等待 SNAPSHOT_WAIT_MS；超时返回旧快照并标 stale，不再主线程同步兜底。
+  refreshSnapshotNow();
+  const fresh = await waitForSnapshot(SNAPSHOT_WAIT_MS);
+  if (fresh) return { ...fresh, stale: false, snapAgeMs: ageOf(fresh) };
+  const old = snapshotCache;
+  const snapAgeMs = ageOf(old);
+  ngAudit("snapshot.stale", "stale", "快照刷新超时，返回旧快照 stale=true snapAgeMs=" + String(snapAgeMs), { snapAgeMs, stale: true });
+  if (old) return { ...old, stale: true, snapAgeMs };
   return {
     mcp: { ok: true, enabled: true, refreshedAt: "", items: [], total: 0 },
     summary: { ok: true, summary: true, enabled: true, refreshedAt: "", total: 0, items: [] },
     computedAt: 0,
-    receivedAt: at,
+    receivedAt: Date.now(),
+    stale: true,
+    snapAgeMs: null,
   };
+}
+// T203 冷读 worker 管理（按需启动；缓存 TTL 60s；超时终止 worker 并返回 timeout/stale 状态）。
+let coldreadWorker = null;
+const coldreadCache = new Map();
+const coldreadWaiters = new Map();
+let coldreadSeq = 0;
+function ensureColdreadWorker() {
+  if (coldreadWorker) return coldreadWorker;
+  try {
+    const w = new Worker(new URL("./coldread-worker.mjs", import.meta.url), {
+      workerData: { dbPath: COLDREAD_DB_PATH || "", testDelayMs: COLDREAD_TEST_DELAY_MS },
+    });
+    coldreadWorker = w;
+    w.on("message", (m) => {
+      if (!m || (m.type !== "result" && m.type !== "error")) return;
+      const waiter = coldreadWaiters.get(m.id);
+      if (!waiter) return;
+      coldreadWaiters.delete(m.id);
+      try { clearTimeout(waiter.timer); } catch {}
+      if (m.type === "result") waiter.resolve({ ok: true, result: m.result });
+      else waiter.resolve({ ok: false, error: String(m.error || "coldread worker error") });
+    });
+    const failAll = (err) => {
+      for (const [id, waiter] of [...coldreadWaiters.entries()]) {
+        coldreadWaiters.delete(id);
+        try { clearTimeout(waiter.timer); } catch {}
+        try { waiter.resolve({ ok: false, error: String(err || "coldread worker exited") }); } catch {}
+      }
+    };
+    w.on("error", (e) => {
+      if (coldreadWorker === w) coldreadWorker = null;
+      if (coldreadWaiters.size) ngAudit("coldread.worker.error", "error", String((e && e.message) || e).slice(0, 300));
+      failAll(String((e && e.message) || e));
+    });
+    w.on("exit", () => {
+      if (coldreadWorker === w) coldreadWorker = null;
+      if (coldreadWaiters.size) failAll("coldread worker exited");
+    });
+    return w;
+  } catch (e) {
+    coldreadWorker = null;
+    return null;
+  }
+}
+function requestColdreadWorker(days, timeoutMs) {
+  const w = ensureColdreadWorker();
+  if (!w) return Promise.resolve({ ok: false, error: "冷读 worker 不可用" });
+  const id = ++coldreadSeq;
+  return new Promise((resolve) => {
+    const entry = { resolve, timer: null };
+    entry.timer = setTimeout(() => {
+      if (!coldreadWaiters.has(id)) return;
+      coldreadWaiters.delete(id);
+      try { w.terminate(); } catch {}
+      if (coldreadWorker === w) coldreadWorker = null;
+      resolve({ ok: false, timeout: true, code: "COLDREAD_TIMEOUT" });
+    }, timeoutMs);
+    if (entry.timer && typeof entry.timer.unref === "function") entry.timer.unref();
+    coldreadWaiters.set(id, entry);
+    try {
+      w.postMessage({ type: "query", id, days });
+    } catch (e) {
+      coldreadWaiters.delete(id);
+      try { clearTimeout(entry.timer); } catch {}
+      resolve({ ok: false, error: String((e && e.message) || e) });
+    }
+  });
+}
+function emptyColdreadResult(days) {
+  return {
+    pluginAlert: 0,
+    split: { available: false, pluginSystemDrift: 0, hostSystemChange: 0, providerCacheMiss: 0, other: 0, events: [] },
+    totals: { abnormal: 0, hotToCold: 0, modelSwitchCold: 0, compactCold: 0, longContext: 0, prefixChanged: 0, realCold: 0, hitPct: null },
+    events: [],
+    windowDays: days,
+  };
+}
+function coldreadPayload(result, days, flags = {}) {
+  const r = result || {};
+  const split = r.split || {};
+  const t = r.totals || {};
+  return {
+    ok: true,
+    windowDays: days,
+    days,
+    pluginAlert: Number(r.pluginAlert) || 0,
+    split: {
+      available: split.available !== false,
+      pluginSystemDrift: Number(split.pluginSystemDrift) || 0,
+      hostSystemChange: Number(split.hostSystemChange) || 0,
+      providerCacheMiss: Number(split.providerCacheMiss) || 0,
+      other: Number(split.other) || 0,
+    },
+    abnormal: Number(t.abnormal) || 0,
+    hotToCold: Number(t.hotToCold) || 0,
+    modelSwitchCold: Number(t.modelSwitchCold) || 0,
+    compactCold: Number(t.compactCold) || 0,
+    longContext: Number(t.longContext) || 0,
+    prefixChanged: Number(t.prefixChanged) || 0,
+    realCold: Number(t.realCold) || 0,
+    hitPct: t.hitPct === undefined ? null : t.hitPct,
+    events: (Array.isArray(split.events) ? split.events : Array.isArray(r.events) ? r.events : []).slice(-10),
+    cached: flags.cached === true,
+    stale: flags.stale === true,
+    timeout: flags.timeout === true,
+    cacheAgeMs: flags.cacheAgeMs === undefined ? null : flags.cacheAgeMs,
+    computedAt: flags.computedAt || null,
+    cacheTtlMs: COLDCACHE_TTL_MS,
+    timeoutMs: COLDREAD_TIMEOUT_MS,
+    ...(flags.error ? { error: flags.error } : {}),
+  };
+}
+// T204 Skill 视图缓存 + worker 后台刷新：默认 TTL 30s、首次等待 1500ms；过期先返回旧缓存并后台刷新；写操作失效。
+const SKILL_VIEW_CACHE_TTL_MS = snapshotArg("skill-view-cache-ttl-ms", 30000);
+const SKILL_VIEW_WAIT_MS = snapshotArg("skill-view-wait-ms", 1500);
+const SKILL_VIEW_TEST_DELAY_MS = snapshotArg("skill-view-test-delay-ms", 0);
+const skillViewCache = new Map();
+const skillViewRefreshing = new Set();
+const skillViewWaiters = new Map();
+let skillViewWorker = null;
+let skillViewSeq = 0;
+let skillViewEpoch = 0;
+const EMPTY_SKILL_STATS = { total: 0, byLevel: {}, byScope: {}, byStatus: {} };
+function ensureSkillViewWorker() {
+  if (skillViewWorker) return skillViewWorker;
+  try {
+    const w = new Worker(new URL("./skill-view-worker.mjs", import.meta.url), {
+      workerData: { dataDir: resolveDataDir(dataDir), testDelayMs: SKILL_VIEW_TEST_DELAY_MS },
+    });
+    skillViewWorker = w;
+    w.on("message", (m) => {
+      if (!m || (m.type !== "result" && m.type !== "error")) return;
+      const waiter = skillViewWaiters.get(m.id);
+      if (!waiter) return;
+      skillViewWaiters.delete(m.id);
+      try { clearTimeout(waiter.timer); } catch {}
+      if (m.type === "result") waiter.resolve({ ok: true, items: Array.isArray(m.items) ? m.items : [], stats: m.stats || EMPTY_SKILL_STATS, computedAt: Number(m.computedAt) || Date.now() });
+      else waiter.resolve({ ok: false, error: String(m.error || "skill view worker error") });
+    });
+    const failAll = (err) => {
+      for (const [id, waiter] of [...skillViewWaiters.entries()]) {
+        skillViewWaiters.delete(id);
+        try { clearTimeout(waiter.timer); } catch {}
+        try { waiter.resolve({ ok: false, error: String(err || "skill view worker exited") }); } catch {}
+      }
+    };
+    w.on("error", (e) => {
+      if (skillViewWorker === w) skillViewWorker = null;
+      if (skillViewWaiters.size) ngAudit("skill.view.worker.error", "error", String((e && e.message) || e).slice(0, 300));
+      failAll(String((e && e.message) || e));
+    });
+    w.on("exit", () => {
+      if (skillViewWorker === w) skillViewWorker = null;
+      if (skillViewWaiters.size) failAll("skill view worker exited");
+    });
+    return w;
+  } catch (e) {
+    skillViewWorker = null;
+    return null;
+  }
+}
+function requestSkillViewWorker(params, timeoutMs) {
+  const w = ensureSkillViewWorker();
+  if (!w) return Promise.resolve({ ok: false, error: "Skill 视图 worker 不可用" });
+  const id = ++skillViewSeq;
+  return new Promise((resolve) => {
+    const entry = { resolve, timer: null };
+    entry.timer = setTimeout(() => {
+      if (!skillViewWaiters.has(id)) return;
+      skillViewWaiters.delete(id);
+      try { w.terminate(); } catch {}
+      if (skillViewWorker === w) skillViewWorker = null;
+      resolve({ ok: false, timeout: true, code: "SKILL_VIEW_TIMEOUT" });
+    }, timeoutMs);
+    if (entry.timer && typeof entry.timer.unref === "function") entry.timer.unref();
+    skillViewWaiters.set(id, entry);
+    try {
+      w.postMessage({ type: "query", id, params });
+    } catch (e) {
+      skillViewWaiters.delete(id);
+      try { clearTimeout(entry.timer); } catch {}
+      resolve({ ok: false, error: String((e && e.message) || e) });
+    }
+  });
+}
+function skillViewCacheSet(key, rec) {
+  if (!skillViewCache.has(key) && skillViewCache.size >= 256) {
+    const oldest = skillViewCache.keys().next().value;
+    if (oldest !== undefined) skillViewCache.delete(oldest);
+  }
+  skillViewCache.set(key, rec);
+}
+function scheduleSkillViewRefresh(key, params) {
+  if (skillViewRefreshing.has(key)) return;
+  skillViewRefreshing.add(key);
+  setImmediate(async () => {
+    const epoch = skillViewEpoch;
+    try {
+      const r = await requestSkillViewWorker(params, Math.max(SKILL_VIEW_WAIT_MS, 5000));
+      if (r.ok && epoch === skillViewEpoch) {
+        skillViewCacheSet(key, { items: r.items, stats: r.stats, computedAt: r.computedAt });
+      }
+    } catch (e) {
+      ngAudit("skill.view.refresh-error", "error", String((e && e.message) || e).slice(0, 200));
+    } finally {
+      skillViewRefreshing.delete(key);
+    }
+  });
+}
+async function getSkillView(key, params) {
+  const now = Date.now();
+  const hit = skillViewCache.get(key);
+  if (hit) {
+    const cacheAgeMs = Math.max(0, now - hit.computedAt);
+    if (cacheAgeMs <= SKILL_VIEW_CACHE_TTL_MS) {
+      return { items: hit.items, stats: hit.stats, computedAt: hit.computedAt, cached: true, stale: false, cacheAgeMs };
+    }
+    scheduleSkillViewRefresh(key, params);
+    return { items: hit.items, stats: hit.stats, computedAt: hit.computedAt, cached: true, stale: true, cacheAgeMs };
+  }
+  const epoch = skillViewEpoch;
+  const r = await requestSkillViewWorker(params, SKILL_VIEW_WAIT_MS);
+  if (r.ok) {
+    const rec = { items: r.items, stats: r.stats, computedAt: r.computedAt };
+    if (epoch === skillViewEpoch) skillViewCacheSet(key, rec);
+    return { ...rec, cached: false, stale: false, cacheAgeMs: 0 };
+  }
+  return {
+    items: [],
+    stats: EMPTY_SKILL_STATS,
+    computedAt: null,
+    cached: false,
+    stale: true,
+    timeout: r.timeout === true,
+    error: r.timeout === true ? "Skill 视图加载超时（" + Math.round(SKILL_VIEW_WAIT_MS / 100) / 10 + "s），稍后重试" : String(r.error || "Skill 视图加载失败"),
+    cacheAgeMs: null,
+  };
+}
+function invalidateSkillViewCache() {
+  skillViewEpoch += 1;
+  skillViewCache.clear();
+}
+// 事件循环阻塞独立探针（25ms）：直接测量定时器实际回调间隔超出量。
+// 根因：monitorEventLoopDelay 在阻塞结束与窗口采样同刻时样本可能尚未进入直方图就被 reset 切掉，
+// 导致单次 120ms 阻塞偶发只观测到 ~20ms；探针 overdue 作为窗口 max/p95/p99 下界，避免偶发丢失。
+const LOOP_PROBE_MS = 25;
+function loopProbeTick() {
+  try {
+    const now = Date.now();
+    const gap = nodeGuard.loopProbe.lastAt ? now - nodeGuard.loopProbe.lastAt : 0;
+    const overdue = Math.max(0, gap - LOOP_PROBE_MS);
+    if (overdue > nodeGuard.loopProbe.maxOverdue) nodeGuard.loopProbe.maxOverdue = overdue;
+    nodeGuard.loopProbe.lastAt = now;
+  } catch {}
 }
 function sampleEventLoopDelay() {
   try {
     const p = (q) => Math.round((nodeGuard.loop.percentile(q) / 1e6) * 100) / 100;
-    const win = { at: Date.now(), p50Ms: p(50), p95Ms: p(95), p99Ms: p(99), maxMs: Math.round((nodeGuard.loop.max / 1e6) * 100) / 100 };
+    const histMax = Math.round((nodeGuard.loop.max / 1e6) * 100) / 100;
+    const probeMax = Math.round(Number(nodeGuard.loopProbe.maxOverdue) || 0);
+    nodeGuard.loopProbe.maxOverdue = 0;
+    const effMax = Math.max(histMax, probeMax);
+    const lift = (v) => Math.max(v, Math.min(probeMax, effMax));
+    const win = { at: Date.now(), p50Ms: p(50), p95Ms: lift(p(95)), p99Ms: lift(p(99)), maxMs: effMax };
     nodeGuard.loop.reset();
     const e = nodeGuard.eventLoop;
     e.windows.push(win);
@@ -795,7 +1182,7 @@ function ngAutoGateTick(rssMB) {
 function nodeGuardView() {
   const m = process.memoryUsage();
   const round = (v) => Math.round((Number(v) / 1048576) * 10) / 10;
-  const stateAgeMs = snapshotCache ? Math.max(0, Date.now() - snapshotCache.computedAt) : null;
+  const stateAgeMs = snapshotCache ? Math.max(0, Date.now() - Number(snapshotCache.receivedAt || snapshotCache.computedAt || 0)) : null;
   return {
     startedAt: nodeGuard.startedAt,
     graceMs: nodeGuard.graceMs,
@@ -808,7 +1195,7 @@ function nodeGuardView() {
     autoGate: { enabled: nodeGuard.autoGate.enabled, state: nodeGuard.autoGate.state, reason: nodeGuard.autoGate.reason, rssPeakMB: nodeGuard.autoGate.rssPeakMB, softMB: nodeGuard.autoGate.softMB, loopPeakP95Ms: nodeGuard.autoGate.loopPeakP95Ms, loopWindows: nodeGuard.autoGate.loopWindows, samples: nodeGuard.autoGate.samples, attempts: nodeGuard.autoGate.attempts, maxAttempts: nodeGuard.autoGateMaxAttempts, evaluatedAt: nodeGuard.autoGate.evaluatedAt, marker: nodeGuard.autoGate.marker },
     migrateWorker: { running: !!migrateState.running, pid: migrateState.pid, startedAt: migrateState.startedAt, lastExitCode: migrateState.lastExitCode, lastError: migrateState.lastError, lastExitAt: migrateState.lastExitAt, lastSummary: migrateState.lastSummary, killedByDrain: migrateState.killedByDrain === true },
     eventLoopLagMs: { p50Ms: nodeGuard.eventLoop.p50Ms, p95Ms: nodeGuard.eventLoop.p95Ms, p99Ms: nodeGuard.eventLoop.p99Ms, maxMs: nodeGuard.eventLoop.maxMs, peakP95Ms: nodeGuard.eventLoop.peakP95Ms, maxObservedMs: nodeGuard.eventLoop.maxObservedMs, windows: nodeGuard.eventLoop.windows.slice() },
-    backend: { reachable: snapshotCache ? stateAgeMs !== null && stateAgeMs <= 2000 : Date.now() - nodeGuard.startedAt <= 2000, stateAgeMs },
+    backend: { reachable: snapshotCache ? stateAgeMs !== null && stateAgeMs <= SNAPSHOT_TTL_MS : Date.now() - nodeGuard.startedAt <= 2000, stateAgeMs },
   };
 }
 
@@ -1052,12 +1439,15 @@ function watchdogTick() {
       nodeGuard.hardWarnActive = false;
       if (nodeGuard.memoryState === "hard-warn") nodeGuard.memoryState = rssMB >= nodeGuard.softMB * 0.9 ? "soft" : "normal";
     }
-    if (snapshotWorker && (snapshotLastMsgAt || snapshotWorkerStartedAt) && Date.now() - (snapshotLastMsgAt || snapshotWorkerStartedAt) > 1500 && Date.now() - nodeGuard.lastWorkerRestartAt > 1500) {
+    if (snapshotWorker && snapshotPendingSince && Date.now() - snapshotPendingSince > 1500 && Date.now() - nodeGuard.lastWorkerRestartAt > 1500) {
       nodeGuard.lastWorkerRestartAt = Date.now();
       const w = snapshotWorker;
       snapshotWorker = null;
+      snapshotPendingSince = 0;
+      snapshotPendingSeq = 0;
+      settleSnapshotWaiters(null);
       try { w.terminate(); } catch {}
-      ngAudit("node.snapshot.worker-restarted", "timeout", "worker >1500ms 未回传，返回旧缓存并重启");
+      ngAudit("node.snapshot.worker-restarted", "timeout", "worker refresh 请求 >1500ms 未回传，返回旧缓存/超时态并重启（事件驱动，无周期刷新）");
       setTimeout(ensureSnapshotWorker, 100).unref?.();
     }
     const m = process.memoryUsage();
@@ -1068,6 +1458,7 @@ function watchdogTick() {
 let ngAutoGateStartTimer = null;
 function startNodeGovernance() {
   try { nodeGuard.loop.enable(); } catch {}
+  if (!nodeGuard.loopProbe.timer) { nodeGuard.loopProbe.timer = setInterval(loopProbeTick, LOOP_PROBE_MS); if (nodeGuard.loopProbe.timer.unref) nodeGuard.loopProbe.timer.unref(); }
   if (!nodeGuard.loopTimer) { nodeGuard.loopTimer = setInterval(sampleEventLoopDelay, nodeGuard.loopWindowMs); if (nodeGuard.loopTimer.unref) nodeGuard.loopTimer.unref(); }
   if (!nodeGuard.watchdogTimer) { nodeGuard.watchdogTimer = setInterval(watchdogTick, 1000); if (nodeGuard.watchdogTimer.unref) nodeGuard.watchdogTimer.unref(); }
   if (nodeGuard.autoGate.enabled && nodeGuard.autoGate.state === "waiting-start") {
@@ -1094,6 +1485,7 @@ function stopNodeGovernance() {
   try { if (ngAutoGateStartTimer) clearTimeout(ngAutoGateStartTimer); } catch {}
   try { if (nodeGuard.loopTimer) clearInterval(nodeGuard.loopTimer); } catch {}
   try { if (nodeGuard.watchdogTimer) clearInterval(nodeGuard.watchdogTimer); } catch {}
+  try { if (nodeGuard.loopProbe.timer) clearInterval(nodeGuard.loopProbe.timer); nodeGuard.loopProbe.timer = null; } catch {}
   try { nodeGuard.loop.disable(); } catch {}
   try { if (snapshotWorker) snapshotWorker.terminate(); } catch {}
   snapshotWorker = null;
@@ -1132,10 +1524,13 @@ function sendText(res, status, body, type) {
 }
 
 function recordSummary(r) {
+  const layer = layerOfRecord(r);
   return {
     id: r.id,
     ts: r.ts,
     kind: r.kind,
+    layer,
+    layerLabel: layerLabel(layer),
     priority: Number.isFinite(r.priority) ? r.priority : 4,
     refs: Array.isArray(r.refs) ? r.refs.slice(0, 20) : [],
     scope: r.scope || (r.projectID && r.projectID !== "unknown" ? "project" : "global"),
@@ -1405,6 +1800,69 @@ function projectLabel(id, meta) {
   return `未命名项目 ${String(id).slice(0, 8)}`;
 }
 
+// ── 1.6.0 F4：项目聚合（单次遍历 + 5s 缓存；写操作清缓存） ──
+const projectsAggCache = new Map();
+function invalidateProjectsAgg() {
+  projectsAggCache.clear();
+}
+function projectsAggOf(dd) {
+  const hit = projectsAggCache.get(dd);
+  const nowMs = Date.now();
+  if (hit && nowMs - hit.at < 5000) return hit.map;
+  // P2-2：缓存未命中时先刷新存储快照（外部进程/CLI 写入后 5s 过期重算也能读到最新）。
+  try {
+    guiMem.store.refresh(true);
+  } catch {}
+  const map = {};
+  const ensure = (pid) => {
+    if (!map[pid]) map[pid] = { summary: "", agents: {}, lastAt: 0, byKind: {}, byPriority: {}, byLayer: {}, disabledCount: 0, recent: [] };
+    return map[pid];
+  };
+  for (const [k, rec] of guiMem.store.map) {
+    if (!k.startsWith("mem:") || !rec || typeof rec !== "object") continue;
+    if (isToolLogRecord(rec)) continue;
+    const pid = String(rec.projectID || "");
+    if (!pid) continue;
+    if (rec.disabled === true) {
+      ensure(pid).disabledCount += 1;
+      continue;
+    }
+    // P2-1：过期但未 gc 的临时记录与可见列表口径一致，不进入聚合。
+    if (rec.ephemeral === true && Number(rec.expiresAt) > 0 && Number(rec.expiresAt) <= nowMs) continue;
+    const a = ensure(pid);
+    const kind = String(rec.kind || "note");
+    a.byKind[kind] = (a.byKind[kind] || 0) + 1;
+    const lx = layerOfRecord(rec);
+    a.byLayer[lx] = (a.byLayer[lx] || 0) + 1;
+    const pr = String(Number.isFinite(Number(rec.priority)) ? Math.round(Number(rec.priority)) : 4);
+    a.byPriority[pr] = (a.byPriority[pr] || 0) + 1;
+    if (Array.isArray(rec.agents)) {
+      for (const ag of rec.agents) {
+        if (typeof ag === "string" && ag) a.agents[ag] = (a.agents[ag] || 0) + 1;
+      }
+    }
+    const ts = Number(rec.ts) || 0;
+    if (ts > a.lastAt) a.lastAt = ts;
+    a.recent.push({
+      id: String(rec.id || k),
+      title: String(rec.title || ""),
+      text: String(rec.text || "").slice(0, 120),
+      kind,
+      priority: Number(pr),
+      ts,
+      layer: layerOfRecord(rec),
+    });
+  }
+  for (const pid of Object.keys(map)) {
+    const a = map[pid];
+    a.recent.sort((x, y) => y.ts - x.ts);
+    if (a.recent.length) a.summary = a.recent[0].title || a.recent[0].text.slice(0, 80) || "";
+    a.recent = a.recent.slice(0, 5);
+  }
+  projectsAggCache.set(dd, { at: nowMs, map });
+  return map;
+}
+
 // ── 1.4.3 GUI 辅助：参数元数据 / 自检缓存 / skill 聚合 ──
 const PARAM_META = {
   autoGui: { label: "自动启用 GUI（宿主启动时）", type: "bool", desc: "宿主启动时自动拉起 GUI" },
@@ -1417,12 +1875,16 @@ const PARAM_META = {
   halfLifeDays: { label: "片段半衰期(天)", type: "number", min: 1, max: 365, desc: "片段窗口时间衰减半衰期" },
   contextBudget: { label: "每轮注入字符预算", type: "number", min: 1000, max: 20000, desc: "每轮注入的字符预算上限" },
   contextMaxItems: { label: "每轮注入条数", type: "number", min: 1, max: 24, desc: "每轮最多注入几条记忆" },
-  rulesBudget: { label: "P0 铁律独立字符预算", type: "number", min: 200, max: 4000, desc: "P0 铁律单独使用的字符预算（与“P0 预算 2700 tokens”是两回事），不占历史召回额度" },
-  p0BudgetTokens: { label: "P0 预算", type: "number", min: P0_BUDGET_MIN, max: P0_BUDGET_MAX, desc: "每轮注入的 P0 铁律/条款总预算（tokens，可编辑；默认 2700，范围 200–20000）；当前用量/条数见 p0Tokens/p0Budget/p0Over，不占历史召回额度；P0 铁律独立字符预算另见 rulesBudget" },
+  rulesBudget: { label: "R0 全局铁律独立字符预算", type: "number", min: 200, max: 4000, desc: "R0 全局铁律单独使用的字符预算（与“R0 全局铁律预算 2700 tokens”是两回事），不占历史召回额度" },
+  p0BudgetTokens: { label: "R0 全局铁律预算", type: "number", min: P0_BUDGET_MIN, max: P0_BUDGET_MAX, desc: "每轮注入的 R0 全局铁律/铁律条款总预算（tokens，可编辑；默认 2700，范围 200–20000）；当前用量/条数见 p0Tokens/p0Budget/p0Over，不占历史召回额度；R0 全局铁律独立字符预算另见 rulesBudget" },
   hookInjectEvery: { label: "Hook 注入间隔", type: "number", min: 1, max: 30, desc: "默认 1=每轮注入（唯一记忆前提）；>1 为低频降级模式" },
   autoCapture: { label: "自动捕获提问", type: "select", options: ["off", "prompt", "all"], desc: "off=不记录提问；prompt=记录长提问（默认；项目域 P4、有效期 autoCaptureTtlDays 默认7天/可配1–30、每日上限30）；all=短提问也记录" },
   autoCaptureDailyMax: { label: "每日自动捕获上限", type: "number", min: 1, max: 500, desc: "每个项目每天最多自动捕获条数（默认 30；超限停止捕获）" },
   autoCaptureTtlDays: { label: "自动捕获有效期(天)", type: "number", min: 1, max: 30, desc: "自动捕获临时笔记保留天数（默认 7，可配 1–30；越长本地库与每日备份留存越久，仅影响新写入）" },
+  toolLogEnabled: { label: "工具调用流水捕获", type: "bool", desc: "开启后工具调用写入 A 原始归档（tool-log 标签，默认完整入参/结果，不进 M 层/自动注入/搜索默认；默认开）" },
+  toolLogTtlDays: { label: "工具流水保留天数", type: "number", min: 1, max: 90, desc: "工具调用流水（A 原始归档）保留天数，默认 30，可配 1–90；到期由 gc 清理" },
+  toolLogDailyMax: { label: "工具流水每日上限", type: "number", min: 1, max: 500, desc: "每个项目每天最多写入的工具流水条数，默认 100，可配 1–500；超限跳过并写审计日志" },
+  goalBudgetTokens: { label: "目标/防复犯独立预算", type: "number", min: 200, max: 2000, desc: "「/goal」≤300 + 防复犯≤200 tokens 的独立预算槽（默认 512，范围 200–2000；不占 R0 铁律预算；修改需用户授权）" },
   autoConclusion: { label: "跨 agent 对话结论共享", type: "select", options: ["off", "on"], desc: "on=每轮同步前读取本项目各宿主会话库并写入 P4 临时结论（不写 fact/global/P0）；代码/安装包默认 off，本机需显式开启；off=不读/不写/不注入" },
   autoConclusionDailyMax: { label: "对话结论每日上限", type: "number", min: 1, max: 500, desc: "每项目每天自动结论条数上限（默认 20，与提问捕获配额独立）" },
   autoConclusionMaxChars: { label: "对话结论最大字符", type: "number", min: 200, max: 4000, desc: "自动结论裁剪字符上限（默认 1200）" },
@@ -1452,7 +1914,7 @@ const PARAM_META = {
 };
 // 参数归纳分类（用户口径：只用“P0 铁律 / P0 预算 / 蒸馏 / 自动记录 / 运行”等既有叫法，不再另造名词）
 const PARAM_GROUPS = [
-  { id: "rules", name: "规则与注入", desc: "P0 铁律、P0 预算与每轮注入相关" },
+  { id: "rules", name: "规则与注入", desc: "R0 全局铁律、R0 全局铁律预算与每轮注入相关" },
   { id: "memory", name: "记忆整理与蒸馏", desc: "片段/事实容量、衰减、合并去重与召回权重" },
   { id: "capture", name: "自动记录与对话结论", desc: "自动捕获提问、跨 agent 对话结论共享与同步" },
   { id: "ops", name: "界面、日志、备份与运行", desc: "GUI 端口、日志轮转、备份保留、Node 后端内存治理" },
@@ -1460,12 +1922,12 @@ const PARAM_GROUPS = [
 const PARAM_GROUP_OF = {
   globalMax: "rules", globalPriorityMax: "rules", contextBudget: "rules", contextMaxItems: "rules", rulesBudget: "rules", p0BudgetTokens: "rules", hookInjectEvery: "rules", contextGate: "rules", contextBudgetRatio: "rules", contextRefreshRatio: "rules", contextPromptBaseline: "rules",
   isolate: "memory", hotWindow: "memory", factMax: "memory", globalWeight: "memory", halfLifeDays: "memory", cacheTtlMs: "memory", trimBatch: "memory", habitMin: "memory", suggestRepeats: "memory", redact: "memory",
-  autoCapture: "capture", autoCaptureDailyMax: "capture", autoCaptureTtlDays: "capture", autoConclusion: "capture", autoConclusionDailyMax: "capture", autoConclusionMaxChars: "capture", autoConclusionFirstTurn: "capture", autoConclusionFirstTurnMax: "capture", conversationSyncStaleSec: "capture", conversationSyncBudgetMs: "capture", conversationRoots: "capture",
+  autoCapture: "capture", autoCaptureDailyMax: "capture", autoCaptureTtlDays: "capture", toolLogEnabled: "capture", toolLogTtlDays: "capture", toolLogDailyMax: "capture", goalBudgetTokens: "capture", autoConclusion: "capture", autoConclusionDailyMax: "capture", autoConclusionMaxChars: "capture", autoConclusionFirstTurn: "capture", autoConclusionFirstTurnMax: "capture", conversationSyncStaleSec: "capture", conversationSyncBudgetMs: "capture", conversationRoots: "capture",
   autoGui: "ops", guiPort: "ops", logMaxBytes: "ops", logKeep: "ops", backupPartialDays: "ops", backupGlobalDays: "ops", nodeMemorySoftMB: "ops", nodeMemoryHardMB: "ops", nodeMemCacheMax: "ops", nodeMemoryRestartMode: "ops",
 };
 for (const k of Object.keys(PARAM_META)) PARAM_META[k].group = PARAM_GROUP_OF[k] || "ops";
 // 用户口径标注：P0 预算可编辑参数（key=p0BudgetTokens；CLI/GUI 同一参数），供 GUI 明确展示与编辑；与 rulesBudget（P0 铁律独立字符预算）区分。
-const P0_BUDGET_INFO = { label: "P0 预算", key: "p0BudgetTokens", tokens: P0_BUDGET_TOKENS, editable: true, desc: "每轮注入的 P0 铁律/条款总预算（tokens，可编辑；默认 2700，范围 200–20000）；当前用量/条数见 p0Tokens/p0Budget/p0Over，不占历史召回额度；P0 铁律独立字符预算另见 rulesBudget" };
+const P0_BUDGET_INFO = { label: "R0 全局铁律预算", key: "p0BudgetTokens", tokens: P0_BUDGET_TOKENS, editable: true, desc: "每轮注入的 R0 全局铁律/铁律条款总预算（tokens，可编辑；默认 2700，范围 200–20000）；当前用量/条数见 p0Tokens/p0Budget/p0Over，不占历史召回额度；R0 全局铁律独立字符预算另见 rulesBudget" };
 
 function selfcheckFile() {
   return join(resolveDataDir(dataDir), "logs", "selfcheck-last.json");
@@ -1798,7 +2260,16 @@ async function guiApi(req, res, url, origin) {
   }
   const mem = memFor(url.searchParams.get("project") || projectDir);
   if (p === "/api/health") {
-    reply(res, 200, { ok: true, version: VERSION, pid: process.pid }, origin);
+    reply(res, 200, { ok: true, version: VERSION, releaseLabel: RELEASE_LABEL, buildTag: BUILD_TAG, pid: process.pid }, origin);
+    return true;
+  }
+  if (p === "/api/migration/status" && method === "GET") {
+    const dd = resolveDataDir(dataDir);
+    reply(res, 200, { ...readMigrationStatus({ dataDir: dd }), receipt: readMigrationReceipt(dd) }, origin);
+    return true;
+  }
+  if (p === "/api/migration/pending-hosts" && method === "GET") {
+    reply(res, 200, recheckPendingHosts({ dataDir: resolveDataDir(dataDir) }), origin);
     return true;
   }
   if (p === "/api/runtime") {
@@ -1806,6 +2277,8 @@ async function guiApi(req, res, url, origin) {
     reply(res, 200, {
       ok: true,
       version: VERSION,
+      releaseLabel: RELEASE_LABEL,
+      buildTag: BUILD_TAG,
       dataDir: resolveDataDir(dataDir),
       projectDir,
       runtime: ROOT,
@@ -1816,6 +2289,8 @@ async function guiApi(req, res, url, origin) {
       nodeGuardConfig: { nodeMemorySoftMB: nodeGuard.softMB, nodeMemoryHardMB: nodeGuard.hardMB, nodeMemCacheMax: MAX_MEM_INSTANCES, nodeMemoryRestartMode: nodeGuard.restartMode, nodeMemoryRestartRequested: nodeGuard.restartRequestedMode, restartAdmission: nodeGuard.restartAdmission, graceMs: nodeGuard.graceMs, eventLoopWindowMs: nodeGuard.loopWindowMs },
       memCache: { size: memCache.size, max: MAX_MEM_INSTANCES },
       eventLoopLagMs: ng.eventLoopLagMs,
+      snapshotTelemetry: snapshotTelemetry(),
+      migration: readMigrationStatus({ dataDir: resolveDataDir(dataDir) }),
     }, origin);
     return true;
   }
@@ -1823,12 +2298,12 @@ async function guiApi(req, res, url, origin) {
     const ra = String((req.socket && req.socket.remoteAddress) || "").toLowerCase();
     const loop = ra === "" || ra === "127.0.0.1" || ra === "::1" || ra === "::ffff:127.0.0.1";
     if (!loop) { reply(res, 403, { ok: false, code: "loopback-only", error: "仅允许本机回环直连" }, origin); return true; }
-    const snap = await ngSnapshot();
+    const snap = await ngSnapshot({ maxAgeMs: SNAPSHOT_ROUTE_MAX_AGE_MS });
     const ng = nodeGuardView();
     let config = { ok: true, params: {} };
     try { config = { ok: true, ...(await mem.config({})) }; } catch (e) { config = { ok: true, params: {}, error: String((e && e.message) || e).slice(0, 80) }; }
     const runtime = { ok: true, version: VERSION, dataDir: resolveDataDir(dataDir), projectDir, runtime: ROOT, port, auth: requireToken, agents: agentStatus(), nodeGuard: ng, nodeGuardConfig: { nodeMemorySoftMB: nodeGuard.softMB, nodeMemoryHardMB: nodeGuard.hardMB, nodeMemCacheMax: MAX_MEM_INSTANCES, nodeMemoryRestartMode: nodeGuard.restartMode, nodeMemoryRestartRequested: nodeGuard.restartRequestedMode, restartAdmission: nodeGuard.restartAdmission, graceMs: nodeGuard.graceMs, eventLoopWindowMs: nodeGuard.loopWindowMs }, memCache: { size: memCache.size, max: MAX_MEM_INSTANCES }, eventLoopLagMs: ng.eventLoopLagMs };
-    reply(res, 200, { ok: true, mcp: snap.mcp, runtime, config, summary: snap.summary, computedAt: snap.computedAt, nodeGuard: ng, eventLoopLagMs: ng.eventLoopLagMs }, origin);
+    reply(res, 200, { ok: true, mcp: snap.mcp, runtime, config, summary: snap.summary, computedAt: snap.computedAt, stale: snap.stale === true, snapAgeMs: snap.snapAgeMs === undefined ? null : snap.snapAgeMs, nodeGuard: ng, eventLoopLagMs: ng.eventLoopLagMs }, origin);
     return true;
   }
   if (p === "/api/gui/config" && method === "GET") {
@@ -1840,26 +2315,10 @@ async function guiApi(req, res, url, origin) {
     return true;
   }
   if (p === "/api/mcp-plugins/summary" && method === "GET") {
-    const dd = resolveDataDir(dataDir);
-    const all = listPlugins(dd, { home: homedir() });
-    const items = (all.items || []).map((x) => ({
-      id: x.id,
-      state: x.state,
-      pill: x.pill,
-      running: x.running === true,
-      paused: x.paused === true,
-      pausedByUser: x.pausedByUser === true,
-      serviceEnabled: x.serviceEnabled === true,
-      lastHealth: x.lastHealth || "unknown",
-      healthState: x.health && x.health.state ? x.health.state : "",
-      guardState: x.guard && x.guard.state ? x.guard.state : "",
-      admissionState: x.admissionState || "",
-      needsRevalidate: x.needsRevalidate === true,
-      integrationSuspended: x.integrationSuspended === true,
-      legacyUnverified: x.legacyUnverified === true,
-      version: x.version || "",
-    }));
-    reply(res, 200, { ok: true, summary: true, enabled: all.enabled !== false, refreshedAt: all.refreshedAt || "", total: items.length, items }, origin);
+    const snap = await ngSnapshot();
+    const sum = snap.summary && typeof snap.summary === "object" ? snap.summary : { enabled: true, refreshedAt: "", total: 0, items: [] };
+    const items = Array.isArray(sum.items) ? sum.items : [];
+    reply(res, 200, { ok: true, summary: true, enabled: sum.enabled !== false, refreshedAt: sum.refreshedAt || "", total: Number(sum.total) || items.length, items, stale: snap.stale === true, snapAgeMs: snap.snapAgeMs === undefined ? null : snap.snapAgeMs, computedAt: snap.computedAt }, origin);
     return true;
   }
   if (p.startsWith("/api/mcp-plugins/") && p.endsWith("/state") && method === "GET") {
@@ -1886,6 +2345,7 @@ async function guiApi(req, res, url, origin) {
     const boundByPath = new Map(roots.map((r) => [String(r.path || "").replace(/\\/g, "/").toLowerCase(), r]));
     const currentInfo = meta[currentPid] && typeof meta[currentPid] === "object" ? meta[currentPid] : null;
     const currentCount = Number((await guiMem.store.get("meta:count:p:" + currentPid)) || 0);
+    const aggMap = projectsAggOf(dd);
     const items = [];
     for (const [k, v] of guiMem.store.map) {
       if (!k.startsWith("meta:count:p:")) continue;
@@ -1897,7 +2357,8 @@ async function guiApi(req, res, url, origin) {
         stalePath = hasPath && !existsSync(resolve(String(info.path)));
       } catch {}
       const b = hasPath ? boundByPath.get(String(info.path).replace(/\\/g, "/").toLowerCase()) : null;
-      items.push({ id, count: Number(v) || 0, ...info, label: projectLabel(id, meta[id]), hasPath, stalePath, bound: !!(b && b.pid === id) });
+      const agg = aggMap[id] || { summary: "", agents: {}, lastAt: 0, byKind: {}, byPriority: {}, byLayer: {}, disabledCount: 0 };
+      items.push({ id, count: Number(v) || 0, ...info, label: projectLabel(id, meta[id]), hasPath, stalePath, bound: !!(b && b.pid === id), summary: agg.summary, agents: agg.agents, lastAt: agg.lastAt, byKind: agg.byKind, byPriority: agg.byPriority, byLayer: agg.byLayer || {}, disabledCount: agg.disabledCount || 0 });
     }
     items.sort((a, b) => b.count - a.count);
     const pathless = items.filter((x) => !x.hasPath).length;
@@ -1917,6 +2378,60 @@ async function guiApi(req, res, url, origin) {
         pathless,
         stalePath,
         items,
+      },
+      origin,
+    );
+    return true;
+  }
+  // 1.6.0 F4：项目详情（只读详情卡数据：条数/摘要/路径存在/最近活跃/分层/类型/agent 统计/最近 5 条/绑定状态）。
+  if (p === "/api/projects/detail" && method === "GET") {
+    const dd = guiDataDir();
+    const id = String(url.searchParams.get("id") || "").trim();
+    if (!id) {
+      reply(res, 400, { ok: false, error: "id 不能为空" }, origin);
+      return true;
+    }
+    guiMem.store.refresh(true);
+    const meta = await getProjectMeta();
+    const hasCount = guiMem.store.map.has("meta:count:p:" + id);
+    const info = meta[id] && typeof meta[id] === "object" ? meta[id] : null;
+    if (!hasCount && !info) {
+      reply(res, 404, { ok: false, error: "找不到项目: " + id }, origin);
+      return true;
+    }
+    const agg = (projectsAggOf(dd)[id]) || { summary: "", agents: {}, lastAt: 0, byKind: {}, byPriority: {}, byLayer: {}, disabledCount: 0, recent: [] };
+    const info2 = info || {};
+    let pathExists = false;
+    try {
+      pathExists = !!info2.path && existsSync(resolve(String(info2.path)));
+    } catch {}
+    const roots = readBoundRoots(dd);
+    const bound = roots.some((r) => r && String(r.pid || "") === id);
+    const curIdentity = resolveProjectIdentity(projectDir, { dataDir: dd });
+    const count = Number((await guiMem.store.get("meta:count:p:" + id)) || 0);
+    reply(
+      res,
+      200,
+      {
+        ok: true,
+        id,
+        pid: id,
+        label: projectLabel(id, meta[id]),
+        projectName: info2.projectName || "",
+        alias: info2.alias || "",
+        path: info2.path || "",
+        pathExists,
+        bound,
+        current: id === curIdentity.pid,
+        count,
+        summary: agg.summary,
+        agents: agg.agents,
+        lastAt: agg.lastAt,
+        byKind: agg.byKind,
+        byPriority: agg.byPriority,
+        byLayer: agg.byLayer || {},
+        disabledCount: agg.disabledCount || 0,
+        recent: agg.recent,
       },
       origin,
     );
@@ -2127,15 +2642,16 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
     return true;
   }
   if (p === "/api/mcp-plugins" && method === "GET") {
-    const dd = resolveDataDir(dataDir);
-    const all = listPlugins(dd, { home: homedir() });
-    const items = filterPlugins(all.items, {
+    const snap = await ngSnapshot();
+    const all = snap.mcp && typeof snap.mcp === "object" ? snap.mcp : { ok: true, enabled: true, refreshedAt: "", items: [], total: 0 };
+    const baseItems = Array.isArray(all.items) ? all.items : [];
+    const items = filterPlugins(baseItems, {
       q: url.searchParams.get("q") || "",
       status: url.searchParams.get("status") || "all",
       running: url.searchParams.get("running") || "all",
       transport: url.searchParams.get("transport") || "all",
     });
-    reply(res, 200, { ...all, items, total: all.items.length }, origin);
+    reply(res, 200, { ...all, items, total: baseItems.length, stale: snap.stale === true, snapAgeMs: snap.snapAgeMs === undefined ? null : snap.snapAgeMs, computedAt: snap.computedAt }, origin);
     return true;
   }
   if (p === "/api/mcp-plugins/refresh" && method === "POST") {
@@ -2185,7 +2701,8 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       const dd = resolveDataDir(dataDir);
       cleanupDownloadTemps(dd);
       const repo = String(url.searchParams.get("repo") || "Chenxg-2024/plugin-glm");
-      const v = await fetchLatestRelease(repo, { refresh: url.searchParams.get("refresh") === "1" });
+      const allowedRepos = readMarketSources(dd).pluginRepos;
+      const v = await fetchLatestRelease(repo, { refresh: url.searchParams.get("refresh") === "1", allowedRepos });
       const installed = readRegistry(dd).plugins["plugin-glm"];
       const latestV = normalizeTagVersion(v.tag);
       const cmp = installed ? compareVersions(latestV, installed.version) : 1;
@@ -2231,8 +2748,15 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
         return true;
       }
       const repo = String(b.repo || "");
-      if (!isAllowedRepo(repo)) {
+      const dd0 = resolveDataDir(dataDir);
+      const allowedRepos = readMarketSources(dd0).pluginRepos;
+      if (!isAllowedRepo(repo, allowedRepos)) {
         reply(res, 400, { ok: false, code: "repo-not-allowed", error: "仓库不在白名单" }, origin);
+        return true;
+      }
+      const officialRepo = DEFAULT_PLUGIN_REPOS.some((x) => x.toLowerCase() === repo.trim().toLowerCase());
+      if (!officialRepo && b.trustThirdParty !== true) {
+        reply(res, 400, { ok: false, code: "trust-required", error: "第三方仓库需勾选信任确认（trustThirdParty:true）" }, origin);
         return true;
       }
       const nonce = String(b.nonce || "");
@@ -2246,7 +2770,7 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
         reply(res, 409, { ok: false, code: "busy", error: "已有安装任务", activeJobId: githubActiveJob }, origin);
         return true;
       }
-      const dd = resolveDataDir(dataDir);
+      const dd = dd0;
       const jobId = "gh-" + Date.now() + "-" + randomBytes(3).toString("hex");
       const job = {
         id: jobId, status: "queued", phase: "queued", logTail: [], result: null, error: "", rolledBack: null,
@@ -2268,6 +2792,7 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
             allowZipball: b.allowZipball === true,
             runInstaller: b.runInstaller !== false,
             expectedHash: typeof b.expectedHash === "string" ? b.expectedHash : "",
+            allowedRepos,
             onPhase: (phase) => { job.phase = phase; },
           });
           job.result = r;
@@ -2321,6 +2846,7 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
         home: homedir(),
         agents,
         autostart: url.searchParams.get("autostart") === "1",
+        serviceEnabled: url.searchParams.get("serviceEnabled") === "1" ? true : undefined,
         force: url.searchParams.get("force") === "1",
         confirmed: true,
         expectedHash: url.searchParams.get("hash") || "",
@@ -2386,6 +2912,7 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
         autostart: b.autostart === true,
         serviceEnabled: b.serviceEnabled === true ? true : undefined,
         force: b.force === true,
+        allowUnmarked: b.allowUnmarked === true,
       });
       if (!dryRun) auditLog(dd, { type: "mcp.adopt", action: "gui", agent: "gui", ok: !!r.ok, detail: String(r.id || "") });
       reply(res, dryRun ? 200 : (r.ok ? 200 : 400), r, origin);
@@ -2643,7 +3170,12 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       reply(res, 400, { ok: false, code: "confirm", error: "停止需要 confirm:true" }, origin);
       return true;
     }
-    const r = await pausePlugin(resolveDataDir(dataDir), String(b.id || ""), { home: homedir() });
+    const dd = resolveDataDir(dataDir);
+    const id = String(b.id || "");
+    // 1.6.0 修复轮 F10（P0）：停止=真停进程（含 native 暂停保留进程/野进程），不再走 pausePlugin（native 会保留进程）。
+    // 1.6.0 修复轮 F10（R3）：停止=真停进程并置 pausedByUser=true（pauseWanted 默认 true），防止 reconcile/autostart 重新拉起；恢复走 resume。
+    const r = await stopPlugin(dd, id, { home: homedir(), force: true, scanWild: true });
+    auditLog(dd, { type: "mcp.stop", action: "gui", agent: "gui", ok: !!r.ok, detail: id + (r.terminatedPids && r.terminatedPids.length ? " pids=" + r.terminatedPids.join(",") : "") });
     reply(res, r.ok ? 200 : 409, r, origin);
     return true;
   }
@@ -2853,7 +3385,7 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       }
       if (lowValueHits.length) {
         auditLog(dataDir, { type: "memory.priority", action: "P" + level, agent: "gui", count: 0, ids, ok: false, detail: "low-value；" + lowValueHits.map((x) => x.id + ":" + x.reason).join("；") });
-        reply(res, 400, { ok: false, code: "low-value", error: "低价值/疑似测试残留内容不可设为 P0：" + lowValueHits.map((x) => x.id + "（" + x.reason + "）").join("；"), results: lowValueHits }, origin);
+        reply(res, 400, { ok: false, code: "low-value", error: "低价值/疑似测试残留内容不可设为 R0 全局铁律：" + lowValueHits.map((x) => x.id + "（" + x.reason + "）").join("；"), results: lowValueHits }, origin);
         return true;
       }
       if (conflictsAll.length) {
@@ -3514,6 +4046,7 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
     if (url.searchParams.get("all") === "1") {
       guiMem.store.refresh(true);
       const kinds = {};
+      const layerTally = Object.fromEntries(LAYER_ORDER.map((l) => [l, 0]));
       let projectCount = 0;
       let globalCount = 0;
       let visible = 0;
@@ -3526,6 +4059,8 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
         if (v.scope === "global") globalCount++;
         else projectCount++;
         kinds[v.kind || "note"] = (kinds[v.kind || "note"] || 0) + 1;
+        const lx = layerOfRecord(v);
+        layerTally[lx] = (layerTally[lx] || 0) + 1;
       }
       const baseStats = await guiMem.stats();
       reply(
@@ -3538,6 +4073,8 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
           globalCount,
           visible,
           kinds,
+          layers: layerTally,
+          layerLabels: Object.fromEntries(LAYER_ORDER.map((l) => [l, LAYERS[l].label])),
           vecIndexed,
           vecStatus: baseStats.vecStatus,
           vecReady: baseStats.vecReady,
@@ -3630,13 +4167,31 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
   }
   if (p === "/api/memories" && method === "GET") {
     const q = String(url.searchParams.get("q") || "").trim();
+    const projectIdQ = String(url.searchParams.get("projectId") || "").trim();
     const scope = url.searchParams.get("scope") || "all";
     const kind = url.searchParams.get("kind") || "";
     const limit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit") || 20)));
     const offset = Math.max(0, Number(url.searchParams.get("offset") || 0));
-    if (url.searchParams.get("all") === "1") {
+    const layerQ = String(url.searchParams.get("layer") || "").trim();
+    const cParse = parseConditionStringChecked(url.searchParams.get("condition") || "");
+    if (!cParse.ok) { reply(res, 400, { ok: false, error: "invalid-condition", code: cParse.error, invalid: cParse.invalid || "", allowedKeys: CONDITION_KEYS }, origin); return true; }
+    const condQ = cParse.cond;
+    const layerCheck = parseLayerFilter(layerQ || condQ.layer || "");
+    if (!layerCheck.ok) { reply(res, 400, { ok: false, error: "invalid-layer", invalid: layerCheck.invalid, allowed: layerLegend() }, origin); return true; }
+    const kindQ = String(kind || condQ.kind || "");
+    const condRes = composeRecordFilter({ ...condQ, kind: kindQ || undefined, layer: layerQ || condQ.layer || undefined, tag: condQ.tag || undefined, tags: condQ.tags || undefined, scope: undefined, condScope: condQ.scope });
+    if (!condRes.ok) { reply(res, 400, { ok: false, error: "invalid-condition", code: condRes.error, invalid: condRes.invalid || "" }, origin); return true; }
+    // T304（FR-302）：列表默认含工具流水（007 管理列表完整显示）；搜索/筛选仅显式 kind=tool、layer=A、tag=tool-log 或 includeToolLog=1 时命中工具流水。
+    const includeToolLogQ = ["1", "true", "yes", "on"].includes(String(url.searchParams.get("includeToolLog") || "").trim().toLowerCase());
+    const toolTagCond = (Array.isArray(condQ.tags) ? condQ.tags : []).concat(condQ.tag ? [condQ.tag] : []).some((t) => String(t).toLowerCase() === "tool-log");
+    const explicitTool = includeToolLogQ || kindQ === "tool" || !!(layerCheck.layers && layerCheck.layers.includes("A")) || toolTagCond;
+    if (url.searchParams.get("all") === "1" || projectIdQ) {
       guiMem.store.refresh(true);
       const meta = await getProjectMeta();
+      if (projectIdQ && !guiMem.store.map.has("meta:count:p:" + projectIdQ) && !(meta[projectIdQ] && typeof meta[projectIdQ] === "object")) {
+        reply(res, 400, { ok: false, error: "invalid-project", invalid: projectIdQ }, origin);
+        return true;
+      }
       const idQ = String(url.searchParams.get("id") || "").trim().toLowerCase();
       const titleQ = String(url.searchParams.get("title") || "").trim().toLowerCase();
       const textQ = String(url.searchParams.get("text") || "").trim().toLowerCase();
@@ -3649,13 +4204,21 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       const orphanOnly = url.searchParams.get("orphan") === "1";
       const prioQ = url.searchParams.get("priority");
       const prio = prioQ === null || prioQ === "" ? -1 : Math.round(Number(prioQ));
+      const hasSearchCond = !!(q || idQ || titleQ || textQ || condQ.title);
+      // T304 P3-1：管理列表同样不展示已过期记录（ephemeral 过期 / tool-log 按 expiresAt 或 ts+TTL 过期）。
+      const rawOptsTtl = (await guiMem.store.get("meta:opts")) || {};
+      const nowExpire = Date.now();
       const all = [];
       for (const [k, v] of guiMem.store.map) {
         if (!k.startsWith("mem:") || !v || typeof v !== "object") continue;
+        if (v.ephemeral === true && Number(v.expiresAt) > 0 && Number(v.expiresAt) <= nowExpire) continue;
+        if (isToolLogRecord(v) && toolLogExpired(v, rawOptsTtl, nowExpire)) continue;
+        if (hasSearchCond && !explicitTool && isToolLogRecord(v)) continue;
         const sc = v.scope === "global" ? "global" : "project";
-        if (scope === "project" && sc !== "project") continue;
-        if (scope === "global" && sc !== "global") continue;
-        if (kind && v.kind !== kind) continue;
+        if (projectIdQ && String(v.projectID || "") !== projectIdQ) continue;
+        if (!projectIdQ && scope === "project" && sc !== "project") continue;
+        if (!projectIdQ && scope === "global" && sc !== "global") continue;
+        if (!condRes.match(v)) continue;
         if (idQ && !String(v.id || k).toLowerCase().includes(idQ)) continue;
         if (titleQ && !String(v.title || "").toLowerCase().includes(titleQ)) continue;
         if (textQ && !String(v.text || "").toLowerCase().includes(textQ)) continue;
@@ -3681,18 +4244,19 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
         all.push(v);
       }
       all.sort((a, b) => Number(b.ts || 0) - Number(a.ts || 0));
-      reply(res, 200, { ok: true, allProjects: true, items: all.slice(offset, offset + limit).map(recordSummary), ids: all.map((x) => x.id), total: all.length }, origin);
+      reply(res, 200, { ok: true, allProjects: true, ...(projectIdQ ? { projectId: projectIdQ } : {}), items: all.slice(offset, offset + limit).map(recordSummary), ids: all.map((x) => x.id), total: all.length }, origin);
       return true;
     }
     mem.store.refresh(true);
     if (q) {
-      const r = await mem.search(q, { scope, limit: Math.min(100, offset + limit) });
-      reply(res, 200, { ok: true, items: r.hits.slice(offset).map((h) => recordSummary(h.record)), total: r.hits.length, scanned: r.scanned, query: q }, origin);
+      const r = await mem.search(q, { scope, limit: Math.min(100, offset + limit), includeToolLog: explicitTool, layer: layerQ || condQ.layer || undefined, kind: kindQ || undefined, status: condQ.status || undefined, tag: condQ.tag || undefined, tags: condQ.tags, disabled: condQ.disabled, title: condQ.title, condScope: condQ.scope });
+      reply(res, 200, { ok: true, items: r.hits.slice(offset).map((h) => recordSummary(h.record)), total: r.hits.length, scanned: r.scanned, query: q, layerFilter: layerCheck.layers || null, layers: r.layers || undefined }, origin);
       return true;
     }
-    const r = await mem.list({ scope, limit: offset + limit, includeDisabled: true });
-    const items = kind ? r.items.filter((x) => x.kind === kind) : r.items;
-    reply(res, 200, { ok: true, items: items.slice(offset).map(recordSummary), total: r.total, scanned: r.scanned }, origin);
+    const hasFilterCond = !!(condQ.title || condQ.tag || condQ.tags || condQ.status || condQ.disabled !== undefined || (condQ.scope && condQ.scope !== "all"));
+    const r = await mem.list({ scope, limit: offset + limit, includeDisabled: true, includeToolLog: explicitTool || !hasFilterCond, layer: layerQ || condQ.layer || undefined, kind: kindQ || undefined, status: condQ.status || undefined, tag: condQ.tag || undefined, tags: condQ.tags, disabled: condQ.disabled, title: condQ.title, condScope: condQ.scope });
+    const items = kindQ ? r.items.filter((x) => x.kind === kindQ) : r.items;
+    reply(res, 200, { ok: true, items: items.slice(offset).map(recordSummary), total: r.total, scanned: r.scanned, layerFilter: layerCheck.layers || null, layers: r.layers || undefined }, origin);
     return true;
   }
   if (p === "/api/memories" && method === "POST") {
@@ -3720,8 +4284,8 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       const addLow = lowValueOf({ text, title: addTitle, lowValueManual: false });
       const lowReason = addPrio === 0 ? addLow.lowValueReason : "";
       if (lowReason) {
-        auditLog(dataDir, { type: "memory.gate", action: "low-value", agent: "gui", ok: false, detail: "低价值/疑似测试残留内容不可设为 P0：" + lowReason });
-        reply(res, 400, { ok: false, code: "low-value", error: "低价值/疑似测试残留内容不可设为 P0：" + lowReason, detail: lowReason }, origin);
+        auditLog(dataDir, { type: "memory.gate", action: "low-value", agent: "gui", ok: false, detail: "低价值/疑似测试残留内容不可设为 R0 全局铁律：" + lowReason });
+        reply(res, 400, { ok: false, code: "low-value", error: "低价值/疑似测试残留内容不可设为 R0 全局铁律：" + lowReason, detail: lowReason }, origin);
         return true;
       }
       guiMem.store.refresh(true);
@@ -3737,15 +4301,19 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
     const selfCheck = b.q1 === true && b.q2 === true && b.q3 === true ? "自检已勾选" : "自检未勾选";
     const confirmedAt = new Date().toISOString();
     auditLog(dataDir, { type: "memory.gate", action: "bypass", agent: "gui", ok: true, code: "USER_DIRECT", detail: "用户手动新增：跳过 AI 写入闸门；" + selfCheck + (needsConfirm ? "；confirmedBy=user:gui" : "") });
+    // T304 P2-1：GUI 手动新增 kind=tool 默认普通记录（不静默隔离/不被 TTL 清）；显式 toolLog:true 才写入工具流水审计（A 层+TTL）。
+    const addKind = ["note", "user", "tool", "fact"].includes(b.kind) ? b.kind : "note";
+    const addToolLog = addKind === "tool" && b.toolLog === true;
     const r = await mem.add({
       text,
-      kind: ["note", "user", "tool", "fact"].includes(b.kind) ? b.kind : "note",
+      kind: addKind,
       scope: b.scope === "global" ? "global" : "project",
       title: typeof b.title === "string" ? b.title : "",
       tags: Array.isArray(b.tags) ? b.tags : [],
       agents: Array.isArray(b.agents) ? b.agents : [],
       priority: b.priority,
       source: "gui",
+      ...(addKind === "tool" ? { toolLog: addToolLog } : {}),
       ...(needsConfirm ? { confirmedBy: "user:gui", confirmedAt } : {}),
     });
     if (r && r.ok === false) {
@@ -3753,7 +4321,7 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       reply(res, 400, { ok: false, ...r }, origin);
       return true;
     }
-    reply(res, 200, { ok: true, ...r }, origin);
+    reply(res, 200, { ok: true, ...r, ...(addKind === "tool" ? { toolLogMode: addToolLog ? "audit" : "plain" } : {}) }, origin);
     return true;
   }
   const moveOne = p.match(/^\/api\/memories\/([^/]+)\/move$/);
@@ -3842,8 +4410,8 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
           if ((nextPrio === 0 || recPrio === 0) && touchesText) {
             const low = lowValueOf({ text: nextText, title: nextTitle, lowValueManual: manualNow });
             if (low.lowValue) {
-              auditLog(dataDir, { type: "memory.gate", action: "low-value", agent: "gui", ok: false, detail: "低价值/疑似测试残留内容不可设为 P0：" + low.lowValueReason });
-              reply(res, 400, { ok: false, code: "low-value", error: "低价值/疑似测试残留内容不可设为 P0：" + low.lowValueReason, detail: low.lowValueReason }, origin);
+              auditLog(dataDir, { type: "memory.gate", action: "low-value", agent: "gui", ok: false, detail: "低价值/疑似测试残留内容不可设为 R0 全局铁律：" + low.lowValueReason });
+              reply(res, 400, { ok: false, code: "low-value", error: "低价值/疑似测试残留内容不可设为 R0 全局铁律：" + low.lowValueReason, detail: low.lowValueReason }, origin);
               return true;
             }
           }
@@ -3988,40 +4556,49 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
     reply(res, 200, { ok: true, cached: false, ts, ...result }, origin);
     return true;
   }
-  // 1.4.8 整改（T13）：冷读观测（只读会话库，口径与 CLI 相同）。
+  // 1.6.0-fixed-r2 T203：冷读观测改为 worker 执行 + 60s 缓存 + 5–8s 超时（不阻塞主线程；超时返回明确 timeout/stale 状态）。
   if (p === "/api/coldread" && method === "GET") {
     if (!isLocalPatrolHost(req)) {
       reply(res, 403, { ok: false, code: "PATROL_HOST_DENIED", error: "Host 不允许" }, origin);
       return true;
     }
-    try {
-      const m = await import("./coldread.mjs");
-      const days = Number(url.searchParams.get("days")) || 1;
-      const r = m.audit(m.defaultDbPath(), days);
-      reply(res, 200, {
-        ok: true,
-        windowDays: days,
-        pluginAlert: r.pluginAlert,
-        split: {
-          available: r.split.available,
-          pluginSystemDrift: r.split.pluginSystemDrift,
-          hostSystemChange: r.split.hostSystemChange,
-          providerCacheMiss: r.split.providerCacheMiss,
-          other: r.split.other,
-        },
-        abnormal: r.totals.abnormal,
-        hotToCold: r.totals.hotToCold,
-        modelSwitchCold: r.totals.modelSwitchCold,
-        compactCold: r.totals.compactCold,
-        longContext: r.totals.longContext,
-        prefixChanged: r.totals.prefixChanged,
-        realCold: r.totals.realCold,
-        hitPct: r.totals.hitPct,
-        events: r.split.events.slice(-10),
-      }, origin);
-    } catch (err) {
-      reply(res, 500, { ok: false, error: String((err && err.message) || err) }, origin);
+    const days = Number(url.searchParams.get("days")) || 1;
+    const key = String(days);
+    const cachedEntry = coldreadCache.get(key);
+    const now = Date.now();
+    const cacheAgeMs = cachedEntry ? Math.max(0, now - cachedEntry.receivedAt) : null;
+    if (cachedEntry && cacheAgeMs <= COLDCACHE_TTL_MS) {
+      reply(res, 200, coldreadPayload(cachedEntry.result, days, { cached: true, stale: false, timeout: false, cacheAgeMs, computedAt: cachedEntry.computedAt }), origin);
+      return true;
     }
+    const r = await requestColdreadWorker(days, COLDREAD_TIMEOUT_MS);
+    if (r.timeout) {
+      try {
+        auditLog(resolveDataDir(dataDir), { type: "coldread.timeout", action: "timeout", agent: "gui", ok: true, detail: "days=" + days + " timeoutMs=" + COLDREAD_TIMEOUT_MS + " cached=" + (cachedEntry ? "true" : "false") });
+      } catch {}
+      const old = cachedEntry ? cachedEntry.result : emptyColdreadResult(days);
+      reply(
+        res,
+        200,
+        coldreadPayload(old, days, {
+          cached: !!cachedEntry,
+          stale: true,
+          timeout: true,
+          cacheAgeMs: cachedEntry ? Math.max(0, Date.now() - cachedEntry.receivedAt) : null,
+          computedAt: cachedEntry ? cachedEntry.computedAt : null,
+          error: "冷读超时（" + Math.round(COLDREAD_TIMEOUT_MS / 100) / 10 + "s）" + (cachedEntry ? "，展示旧缓存" : "，暂不可用"),
+        }),
+        origin,
+      );
+      return true;
+    }
+    if (!r.ok) {
+      reply(res, 500, { ok: false, error: r.error || "冷读失败", days, timeout: false, cached: !!cachedEntry }, origin);
+      return true;
+    }
+    const computedAt = Date.now();
+    coldreadCache.set(key, { result: r.result, computedAt, receivedAt: computedAt });
+    reply(res, 200, coldreadPayload(r.result, days, { cached: false, stale: false, timeout: false, cacheAgeMs: 0, computedAt }), origin);
     return true;
   }
   // 1.5.0：巡检配置（默认关闭、无默认模型；只保存配置，不在 GET 时调用模型）
@@ -4224,7 +4801,9 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
   // 1.5.6 D1：存储与清理
   if (p === "/api/sweep/status" && method === "GET") {
     const dd = resolveDataDir(dataDir);
-    const st = sweepStatus(dd);
+    // 1.6.0 F7：默认快速状态（立即返回缓存/近似 + refreshing，后台 worker 精确统计）；?full=1 保留同步全量兼容；?refresh=1 强制重新统计。
+    const full = url.searchParams.get("full") === "1";
+    const st = full ? sweepStatus(dd) : sweepStatusFast(dd, { refresh: url.searchParams.get("refresh") === "1" });
     const cfg = readSweepConfig(dd);
     reply(res, 200, { ok: true, ...st, config: cfg.config || cfg }, origin);
     return true;
@@ -4290,6 +4869,206 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
     reply(res, r.ok ? 200 : 400, r, origin);
     return true;
   }
+  // 1.6.0 F5：Skill 市场 + MCP 插件市场 + 可配置市场源（URL 源默认关；仅显式测试/刷新才联网；仅 https/本地目录，解析后 IP 复检在 resolver）。
+  if (p === "/api/market/sources" && method === "GET") {
+    const dd = resolveDataDir(dataDir);
+    const cfg = readMarketSources(dd);
+    reply(res, 200, {
+      ok: true,
+      sources: cfg.sources,
+      pluginRepos: cfg.pluginRepos,
+      defaults: { pluginRepos: DEFAULT_PLUGIN_REPOS, sources: [{ id: "builtin", type: "builtin", url: "", enabled: true, trust: "official" }] },
+      limits: { timeoutMs: MARKET_TIMEOUT_MS, maxBytes: MAX_URL_BYTES, zipMaxBytes: MAX_ZIP_BYTES, maxFiles: MAX_MARKET_FILES, cacheTtlMs: MARKET_CACHE_TTL_MS },
+    }, origin);
+    return true;
+  }
+  if (p === "/api/market/sources/save" && method === "POST") {
+    let b = {};
+    try {
+      b = JSON.parse((await readBody(req)) || "{}");
+    } catch {
+      reply(res, 400, { ok: false, error: "请求体不是合法 JSON" }, origin);
+      return true;
+    }
+    if (b.confirm !== true) {
+      reply(res, 400, { ok: false, error: "保存市场源需要 confirm:true" }, origin);
+      return true;
+    }
+    try {
+      const dd = resolveDataDir(dataDir);
+      const repos = Array.isArray(b.pluginRepos) ? normalizeRepoList(b.pluginRepos) : readMarketSources(dd).pluginRepos;
+      const saved = writeMarketSources(dd, { sources: Array.isArray(b.sources) ? b.sources : [], pluginRepos: repos });
+      auditLog(dd, { type: "market.sources.save", action: "save", agent: "gui", ok: true, detail: "sources=" + saved.sources.length + " repos=" + saved.pluginRepos.length });
+      reply(res, 200, { ok: true, ...saved }, origin);
+    } catch (e) {
+      reply(res, 400, { ok: false, error: String((e && e.message) || e) }, origin);
+    }
+    return true;
+  }
+  if (p === "/api/market/sources/test" && method === "POST") {
+    let b = {};
+    try {
+      b = JSON.parse((await readBody(req)) || "{}");
+    } catch {
+      reply(res, 400, { ok: false, error: "请求体不是合法 JSON" }, origin);
+      return true;
+    }
+    const urlRaw = String(b.url || "").trim();
+    if (!urlRaw) {
+      reply(res, 400, { ok: false, error: "缺少 url" }, origin);
+      return true;
+    }
+    try {
+      const dd = resolveDataDir(dataDir);
+      const r = await resolveMarketSource(urlRaw, { refresh: true });
+      const entries = (r.entries || []).map((e) => marketEntryOut(e, "url", r.sourceType));
+      auditLog(dd, { type: "market.sources.test", action: "test", agent: "gui", ok: true, detail: r.detectedBy + ":" + entries.length });
+      reply(res, 200, { ok: true, detectedBy: r.detectedBy, sourceType: r.sourceType, sourceUrl: r.sourceUrl || urlRaw, entries, warnings: r.warnings || [] }, origin);
+    } catch (e) {
+      reply(res, marketErrorStatus(e), { ok: false, code: String((e && e.code) || "market-error"), error: String((e && e.message) || e) }, origin);
+    }
+    return true;
+  }
+  if (p === "/api/market/skills" && method === "GET") {
+    try {
+      const dd = resolveDataDir(dataDir);
+      const r = await listMarketCatalog(dd, { builtinRoot: join(ROOT, "skills"), refresh: url.searchParams.get("refresh") === "1" });
+      reply(res, 200, r, origin);
+    } catch (e) {
+      reply(res, marketErrorStatus(e), { ok: false, code: String((e && e.code) || "market-error"), error: String((e && e.message) || e) }, origin);
+    }
+    return true;
+  }
+  if (p === "/api/market/skills/preview" && method === "POST") {
+    let b = {};
+    try {
+      b = JSON.parse((await readBody(req)) || "{}");
+    } catch {
+      reply(res, 400, { ok: false, error: "请求体不是合法 JSON" }, origin);
+      return true;
+    }
+    try {
+      const dd = resolveDataDir(dataDir);
+      const r = await previewMarketSkill(dd, { sourceId: b.sourceId, url: b.url, entryId: b.entryId || b.name, category: b.category, builtinRoot: join(ROOT, "skills") });
+      reply(res, 200, r, origin);
+    } catch (e) {
+      reply(res, marketErrorStatus(e), { ok: false, code: String((e && e.code) || "market-error"), error: String((e && e.message) || e) }, origin);
+    }
+    return true;
+  }
+  if (p === "/api/market/skills/install" && method === "POST") {
+    let b = {};
+    try {
+      b = JSON.parse((await readBody(req)) || "{}");
+    } catch {
+      reply(res, 400, { ok: false, error: "请求体不是合法 JSON" }, origin);
+      return true;
+    }
+    if (b.confirm !== true) {
+      reply(res, 400, { ok: false, code: "confirm-required", error: "安装需要 confirm:true" }, origin);
+      return true;
+    }
+    try {
+      const dd = resolveDataDir(dataDir);
+      const r = await skillMarketInstall(dd, { confirm: true, sourceId: b.sourceId, url: b.url, entryId: b.entryId || b.name, category: b.category, builtinRoot: join(ROOT, "skills") });
+      auditLog(dd, { type: "market.skill.install", action: String(r.action || (r.ok ? "installed" : "blocked")), agent: "gui", ok: r.ok === true, detail: String(b.sourceId || b.url || "") + ":" + String(b.entryId || b.name || "") });
+      reply(res, 200, r, origin);
+    } catch (e) {
+      reply(res, marketErrorStatus(e), { ok: false, code: String((e && e.code) || "market-error"), error: String((e && e.message) || e) }, origin);
+    }
+    return true;
+  }
+  if (p === "/api/market/skills/uninstall" && method === "POST") {
+    let b = {};
+    try {
+      b = JSON.parse((await readBody(req)) || "{}");
+    } catch {
+      reply(res, 400, { ok: false, error: "请求体不是合法 JSON" }, origin);
+      return true;
+    }
+    if (b.confirm !== true) {
+      reply(res, 400, { ok: false, code: "confirm-required", error: "卸载需要 confirm:true" }, origin);
+      return true;
+    }
+    try {
+      const dd = resolveDataDir(dataDir);
+      const r = skillMarketUninstall(dd, { confirm: true, id: b.id, name: b.name, category: b.category });
+      auditLog(dd, { type: "market.skill.uninstall", action: "uninstall", agent: "gui", ok: r.ok === true, detail: String(b.name || b.id || "") });
+      reply(res, 200, r, origin);
+    } catch (e) {
+      reply(res, marketErrorStatus(e), { ok: false, code: String((e && e.code) || "market-error"), error: String((e && e.message) || e) }, origin);
+    }
+    return true;
+  }
+  if (p === "/api/market/plugins" && method === "GET") {
+    const dd = resolveDataDir(dataDir);
+    reply(res, 200, listMarketPlugins(dd), origin);
+    return true;
+  }
+  if (p === "/api/market/plugins/repos" && method === "POST") {
+    let b = {};
+    try {
+      b = JSON.parse((await readBody(req)) || "{}");
+    } catch {
+      reply(res, 400, { ok: false, error: "请求体不是合法 JSON" }, origin);
+      return true;
+    }
+    if (b.confirm !== true) {
+      reply(res, 400, { ok: false, error: "保存插件仓库需要 confirm:true" }, origin);
+      return true;
+    }
+    if (!Array.isArray(b.pluginRepos)) {
+      reply(res, 400, { ok: false, error: "pluginRepos 必须是数组" }, origin);
+      return true;
+    }
+    try {
+      const dd = resolveDataDir(dataDir);
+      const r = setPluginRepos(dd, b.pluginRepos);
+      auditLog(dd, { type: "market.plugins.repos", action: "save", agent: "gui", ok: true, detail: (r.pluginRepos || []).join(",") });
+      reply(res, 200, r, origin);
+    } catch (e) {
+      reply(res, 400, { ok: false, error: String((e && e.message) || e) }, origin);
+    }
+    return true;
+  }
+  // 1.6.0 F6：宿主 Skill 管理（6 宿主只读扫描/缓存 + 动作：archive/delete=archive/restore/install/import/exclude/unexclude）。
+  if (p === "/api/host-skills" && method === "GET") {
+    const dd = resolveDataDir(dataDir);
+    const data = scanHostSkills({ home: skillsHome || undefined, dataDir: dd });
+    reply(res, 200, data, origin);
+    return true;
+  }
+  if (p === "/api/host-skills/action" && method === "POST") {
+    const dd = resolveDataDir(dataDir);
+    let b = {};
+    try {
+      b = JSON.parse((await readBody(req)) || "{}");
+    } catch {
+      reply(res, 400, { ok: false, error: "请求体不是合法 JSON" }, origin);
+      return true;
+    }
+    if (b.confirm !== true) {
+      reply(res, 400, { ok: false, error: "需要 confirm:true" }, origin);
+      return true;
+    }
+    let r;
+    try {
+      r = runHostAction(dd, b.action, b, { home: skillsHome || undefined, builtinRoot: join(ROOT, "skills") });
+    } catch (e) {
+      reply(res, 400, { ok: false, error: String((e && e.message) || e) }, origin);
+      return true;
+    }
+    auditLog(dd, {
+      type: "host-skill.action",
+      action: String(b.action || ""),
+      agent: "gui",
+      detail: String(b.host || "") + ":" + String(b.name || (Array.isArray(b.names) ? b.names.join(",") : "")),
+      ok: r.ok === true,
+      count: r.total || 0,
+    });
+    reply(res, 200, r, origin);
+    return true;
+  }
   // 1.5.6 D2：Skill 库
   if (p === "/api/skill-registry" && method === "GET") {
     const dd = resolveDataDir(dataDir);
@@ -4308,14 +5087,28 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       return true;
     }
     const lv = { p0: 0, p1: 1, p2: 2 }[String(url.searchParams.get("level") || "")];
-    const items = libListSkills(dd, {
-      scope: scope || undefined,
-      projectId: scope === "project" ? projectId : undefined,
-      level: lv,
-      includeCandidates: url.searchParams.get("candidates") === "1",
-      includeRetired: url.searchParams.get("retired") === "1",
+    const candidates = url.searchParams.get("candidates") === "1";
+    const retired = url.searchParams.get("retired") === "1";
+    const cacheKey = [scope || "", projectId || "", lv === undefined ? "" : String(lv), candidates ? "1" : "0", retired ? "1" : "0"].join("|");
+    const view = await getSkillView(cacheKey, {
+      scope,
+      projectId: projectId || "",
+      level: lv === undefined ? null : lv,
+      candidates,
+      retired,
     });
-    reply(res, 200, { ok: true, projectId, items, stats: skillRegistryStats(dd) }, origin);
+    reply(res, 200, {
+      ok: true,
+      projectId,
+      items: view.items,
+      stats: view.stats,
+      cached: view.cached === true,
+      stale: view.stale === true,
+      cacheAgeMs: view.cacheAgeMs === undefined ? null : view.cacheAgeMs,
+      computedAt: view.computedAt === undefined ? null : view.computedAt,
+      ...(view.timeout === true ? { timeout: true, error: view.error } : {}),
+      ...(view.error && view.timeout !== true ? { error: view.error } : {}),
+    }, origin);
     return true;
   }
   if (p === "/api/skill-recall" && method === "GET") {
@@ -4347,9 +5140,143 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
         level: h.skill.level,
         score: h.score,
         signals: h.signals,
+        callMode: skillCallMode(h.skill),
+        summary: skillCardSummary(h.skill),
+        localCallable: skillLocalCallable(dd, h.skill, { projectId }),
         card: renderSkillCard(h),
       })),
     }, origin);
+    return true;
+  }
+  // 1.6.0 F3：Skill 批量操作（只接受 registry 名称/id；confirm:true；沿用单条语义并逐条审计）。
+  if (p === "/api/skill-registry/batch" && method === "POST") {
+    const dd = resolveDataDir(dataDir);
+    let b = {};
+    try {
+      b = JSON.parse((await readBody(req)) || "{}");
+    } catch {
+      reply(res, 400, { ok: false, error: "请求体不是合法 JSON" }, origin);
+      return true;
+    }
+    if (b.confirm !== true) {
+      reply(res, 400, { ok: false, error: "需要 confirm:true" }, origin);
+      return true;
+    }
+    const actionIn = String(b.action || "").trim().toLowerCase();
+    const alias = { delete: "archive", disable: "archive", enable: "unarchive" };
+    const action = alias[actionIn] || actionIn;
+    const allowed = ["approve", "reject", "archive", "unarchive", "sync", "unsync"];
+    if (!allowed.includes(action)) {
+      reply(res, 400, { ok: false, error: "不支持的批量操作: " + actionIn }, origin);
+      return true;
+    }
+    const ids = Array.isArray(b.ids)
+      ? [...new Set(b.ids.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim()))]
+      : [];
+    if (!ids.length || ids.length > 100) {
+      reply(res, 400, { ok: false, error: "ids 需要 1–100 个 registry 名称" }, origin);
+      return true;
+    }
+    let projectPathArg = "";
+    let projectId = "";
+    try {
+      projectPathArg = await trustedProjectPath(b.projectPath);
+      projectId = resolveSkillProjectId(b.projectId, projectPathArg);
+    } catch (e) {
+      reply(res, 400, { ok: false, error: String((e && e.message) || e) }, origin);
+      return true;
+    }
+    const scopeFilter = b.scope === "global" || b.scope === "project" ? b.scope : "";
+    const all = libListSkills(dd, { includeCandidates: true, includeRejected: true, includeRetired: true });
+    const findItem = (key) => {
+      if (/[\\/]/.test(key) || key.includes("..")) return { error: "非法名称（仅接受 registry 名称，不接受路径）" };
+      let hits = all.filter((s) => s.id === key || s.name === key);
+      if (scopeFilter === "global") hits = hits.filter((s) => s.scope === "global");
+      if (scopeFilter === "project") {
+        hits = hits.filter((s) => s.scope === "project" && (b.projectId === undefined || String(s.projectId || "") === String(projectId)));
+      }
+      if (!hits.length) return { error: "registry 中不存在" };
+      if (hits.length > 1) {
+        const g = hits.filter((s) => s.scope === "global");
+        if (g.length === 1) return { item: g[0] };
+        return { error: "同名歧义（请提供 scope/projectId 或用 id）" };
+      }
+      return { item: hits[0] };
+    };
+    const results = [];
+    for (const key of ids) {
+      const found = findItem(key);
+      if (!found.item) {
+        results.push({ id: key, name: key, ok: false, error: found.error });
+        auditLog(dd, { type: "skill.batch", action: actionIn, agent: "gui", detail: key, ok: false });
+        continue;
+      }
+      const item = found.item;
+      const pidOf = item.scope === "project" ? item.projectId : undefined;
+      let out = { id: item.id, name: item.name, ok: true };
+      try {
+        if (action === "approve") {
+          const r = libApproveSkill(dd, item.id, {
+            level: b.level === "p0" ? "p0" : "p1",
+            projectId: pidOf,
+            evidence: Array.isArray(b.evidence) ? b.evidence : undefined,
+            by: "user",
+          });
+          out = { ...out, ok: r.ok !== false, status: r.status, level: r.level };
+        } else if (action === "reject") {
+          const r = libRejectSkill(dd, item.id, { projectId: pidOf });
+          out = { ...out, ok: r.ok !== false, status: r.status };
+        } else if (action === "archive") {
+          if (Object.keys(item.sync || {}).length) {
+            let un = null;
+            try {
+              un = unsyncSkill(dd, item.id, { hosts: Object.keys(item.sync || {}), projectId: pidOf });
+            } catch (e) {
+              throw new Error("归档前取消同步失败：" + String((e && e.message) || e));
+            }
+            const skipped = un && Array.isArray(un.skipped) ? un.skipped : [];
+            if (skipped.length) {
+              throw new Error("宿主同步副本未能移除（" + skipped.length + " 处，保留原状）：" + skipped.slice(0, 3).join("，"));
+            }
+          }
+          const r = libArchiveSkill(dd, item.id, { projectId: pidOf, category: b.category });
+          out = { ...out, ok: true, status: r.item.status, archive: r.archive, sha256: r.sha256, category: r.category, bytes: r.bytes };
+        } else if (action === "unarchive") {
+          const r = libUnarchiveSkill(dd, item.id, { projectId: pidOf });
+          out = { ...out, ok: true, status: r.item.status, level: r.item.level, restoredFrom: r.restoredFrom };
+        } else if (action === "sync") {
+          const sc = item.scope === "project" ? "project" : "global";
+          const targets = syncTargets({ projectPath: sc === "project" ? projectPathArg || guiMem.projectDir : undefined, scope: sc, home: skillsHome || undefined });
+          const r = syncSkill(dd, item.id, {
+            targets,
+            builtinRoot: join(ROOT, "skills"),
+            projectId: pidOf,
+            force: b.force === true,
+          });
+          out = { ...out, ok: r.ok !== false, ...r };
+        } else if (action === "unsync") {
+          const sc = item.scope === "project" ? "project" : "global";
+          const targets = syncTargets({ projectPath: sc === "project" ? projectPathArg || guiMem.projectDir : undefined, scope: sc, home: skillsHome || undefined });
+          const r = unsyncSkill(dd, item.id, { targets, hosts: Object.keys(item.sync || {}), projectId: pidOf });
+          out = { ...out, ok: r.ok !== false, removed: r.removed || [], skipped: r.skipped || [] };
+        }
+      } catch (e) {
+        out = { ...out, ok: false, error: String((e && e.message) || e) };
+      }
+      results.push(out);
+      auditLog(dd, { type: "skill.batch", action: actionIn, agent: "gui", detail: item.name, ok: out.ok !== false });
+    }
+    const succeeded = results.filter((x) => x.ok).length;
+    const failed = results.length - succeeded;
+    auditLog(dd, {
+      type: "skill.batch.summary",
+      action: actionIn,
+      agent: "gui",
+      count: ids.length,
+      ok: failed === 0,
+      detail: "succeeded=" + succeeded + " failed=" + failed,
+    });
+    reply(res, 200, { ok: failed === 0, action: actionIn, normalizedAction: action, total: ids.length, succeeded, failed, results }, origin);
     return true;
   }
   if (p === "/api/skill-registry/get" && method === "GET") {
@@ -4427,6 +5354,7 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       syncTargets({
         projectPath: scope === "project" ? projectPathArg || guiMem.projectDir : undefined,
         scope,
+        home: skillsHome || undefined,
       });
     let r;
     try {
@@ -4494,7 +5422,7 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
           try {
             const oldTargets =
               r.scope === "project" && projectPathArg
-                ? syncTargets({ scope: "project", projectPath: projectPathArg })
+                ? syncTargets({ scope: "project", projectPath: projectPathArg, home: skillsHome || undefined })
                 : [];
             unsyncSkill(dd, r.id, {
               targets: oldTargets,
@@ -4641,6 +5569,7 @@ async function handleRequest(req, res) {
   // 1.4.4 评审修复（P0-1）：写类 /api 请求必须带 Origin（浏览器自动带）。
   // 本机脚本不带 Origin 的裸 POST 在 token 之外再挡一层；--no-auth 仅调试用。
   const mutating = req.method !== "GET" && req.method !== "HEAD";
+  if (mutating) invalidateProjectsAgg();
   const guardRecoveryRequest = req.method === "POST" && url.split("?")[0] === "/api/node-guard/recover";
   if (mutating && (nodeGuard.draining || nodeGuard.memoryState === "restart-blocked") && !guardRecoveryRequest) {
     reply(res, 503, { ok: false, code: "backend-restarting", error: nodeGuard.restartBlocked ? "Node 后端内存重启风暴保护（restart-blocked），当前只读降级；请调高 nodeMemorySoftMB/nodeMemoryHardMB 后通过 GUI“解除只读并重启”或 POST /api/node-guard/recover 恢复" : "Node 后端内存达到硬上限，正在安全重启", retryAfterMs: 1000 }, origin);
@@ -4665,7 +5594,7 @@ async function handleRequest(req, res) {
     }
     // 启用 token 时不再回显本机项目路径（/health 不需要令牌）。
     const ng = nodeGuardView();
-    reply(res, 200, { ok: true, name: "agent-memory", pid: process.pid, backendPid: process.pid, version: VERSION, ...(requireToken ? {} : { projectDir }), auth: requireToken, nodeGuard: ng, backend: ng.backend, eventLoopLagMs: ng.eventLoopLagMs }, origin);
+    reply(res, 200, { ok: true, name: "agent-memory", pid: process.pid, backendPid: process.pid, version: VERSION, releaseLabel: RELEASE_LABEL, buildTag: BUILD_TAG, ...(requireToken ? {} : { projectDir }), auth: requireToken, nodeGuard: ng, backend: ng.backend, eventLoopLagMs: ng.eventLoopLagMs }, origin);
     return;
   }
   const parsed = new URL(url, "http://127.0.0.1");
@@ -4716,6 +5645,16 @@ async function handleRequest(req, res) {
       reply(res, 401, { error: "unauthorized" }, origin);
       return;
     }
+    if (parsed.pathname.startsWith("/api/v7/")) {
+      try {
+        const { handleV7Api } = await import("./v7/gui-v7.mjs");
+        const doneV7 = await handleV7Api(req, res, parsed, origin, { dataDir: resolveDataDir(dataDir), reply, readBody });
+        if (doneV7) return;
+      } catch (err) {
+        reply(res, 500, { ok: false, error: String((err && err.message) || err) }, origin);
+        return;
+      }
+    }
     try {
       const handled = await guiApi(req, res, parsed, origin);
       if (!handled) reply(res, 404, { error: "not found" }, origin);
@@ -4723,7 +5662,29 @@ async function handleRequest(req, res) {
       // 1.4.4 评审修复：坏 JSON 统一 400，不再 500 回显解析器内部错误。
       const isJson = err instanceof SyntaxError || /JSON/i.test(String(err && err.message));
       reply(res, isJson ? 400 : 500, { ok: false, error: isJson ? "请求体不是合法 JSON" : String(err && err.message ? err.message : err) }, origin);
+    } finally {
+      // T204：Skill/MCP 写操作统一失效视图缓存（MCP 触发 worker 后台重算；Skill 清空缓存下次按需重算）。
+      if (req.method && req.method !== "GET" && req.method !== "HEAD") {
+        try { invalidateViewCachesForWrite(parsed.pathname); } catch {}
+      }
     }
+    return;
+  }
+  if (req.method === "GET" && (parsed.pathname === "/v7" || parsed.pathname === "/v7/")) {
+    const { v7GuiHtml } = await import("./v7/gui-v7.mjs");
+    sendText(res, 200, v7GuiHtml(), "text/html; charset=utf-8");
+    return;
+  }
+  if (req.method === "GET" && (parsed.pathname === "/v7.js" || parsed.pathname === "/v7.css")) {
+    const mod = await import("./v7/gui-v7.mjs");
+    if (parsed.pathname === "/v7.js") sendText(res, 200, mod.V7_GUI_JS, "application/javascript; charset=utf-8");
+    else sendText(res, 200, mod.V7_GUI_CSS, "text/css; charset=utf-8");
+    return;
+  }
+  // P2-F：headless 加载检查 console 无错误；favicon 不存在时返回 204，避免 404 噪声
+  if (req.method === "GET" && parsed.pathname === "/favicon.ico") {
+    res.writeHead(204, { "cache-control": "no-store" });
+    res.end();
     return;
   }
   const STATIC = {
@@ -4731,6 +5692,10 @@ async function handleRequest(req, res) {
     "/index.html": ["index.html", "text/html; charset=utf-8"],
     "/style.css": ["style.css", "text/css; charset=utf-8"],
     "/app.js": ["app.js", "application/javascript; charset=utf-8"],
+    // 1.6.0-fixed-r2 P1：index.html 引用的双视图/布局脚本必须由 GUI 静态路由提供（此前漏列导致 404）
+    "/host-skill-view.js": ["host-skill-view.js", "application/javascript; charset=utf-8"],
+    "/skill-layout.js": ["skill-layout.js", "application/javascript; charset=utf-8"],
+    "/col-widths.js": ["col-widths.js", "application/javascript; charset=utf-8"],
   };
   if (req.method === "GET" && STATIC[parsed.pathname]) {
     const entry = STATIC[parsed.pathname];
@@ -4824,6 +5789,7 @@ async function handleRequest(req, res) {
 
 function onRequest(req, res) {
   const mutating = req.method !== "GET" && req.method !== "HEAD";
+  if (mutating) invalidateProjectsAgg();
   if (mutating) {
     nodeGuard.activeWrites += 1;
     nodeGuard.activeWriteRes.add(res);
@@ -4992,10 +5958,18 @@ async function migrateAllStores() {
     const workerFile = fileURLToPath(new URL("./migrate-worker.mjs", import.meta.url));
     const testFail = argv.includes("--node-test-migrate-fail");
     const testHoldMs = Math.max(0, Number(ngArgvVal("node-test-migrate-hold-ms")) || 0);
+    // T309：版本标记最新时零写跳过（不派生 worker、不写 marker/receipt/lock）；测试夹具仍走既有路径。
+    if (!testFail && testHoldMs <= 0) {
+      const st = readMigrationStatus({ dataDir: resolveDataDir(dataDir) });
+      if (st.latest) {
+        migrateState = { ...migrateState, pid: 0, running: false, lastExitCode: 0, lastError: "", lastExitAt: Date.now() };
+        return;
+      }
+    }
     let args;
     if (testFail) args = ["-e", "process.stderr.write('test-migrate-fail');process.exit(3)"];
     else if (testHoldMs > 0) args = ["-e", "setTimeout(()=>{process.stdout.write(JSON.stringify({ok:true,skipped:true,testHoldMs:" + testHoldMs + "})+" + JSON.stringify("\n") + ");process.exit(0);}," + testHoldMs + ")"];
-    else args = [workerFile, "--data-dir", resolveDataDir(dataDir), "--project", projectDir];
+    else args = [workerFile, "--data-dir", resolveDataDir(dataDir), "--project", projectDir, "--reason", "gui-background"];
     let child;
     try {
       child = spawn(process.execPath, args, { detached: false, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
@@ -5083,6 +6057,12 @@ function onListening() {
     if (thd > 0) testHealthDelayUntil = Date.now() + thd;
   }
   startNodeGovernance();
+  // T309：新版本 GUI 启动登记运行时宿主 + heartbeat（治理元数据 dataDir/runtime-hosts.json）。
+  try {
+    registerRuntimeHost({ dataDir: resolveDataDir(dataDir), host: "gui", pid: process.pid, startedAt: Date.now() - Math.round(process.uptime() * 1000), heartbeatAt: Date.now(), commandLine: process.argv.join(" ").slice(0, 300), pluginPath: fileURLToPath(import.meta.url) });
+    const hb = setInterval(() => { try { touchRuntimeHost({ dataDir: resolveDataDir(dataDir), host: "gui", pid: process.pid, heartbeatAt: Date.now() }); } catch {} }, 60000);
+    if (hb && typeof hb.unref === "function") hb.unref();
+  } catch {}
   process.stdout.write(
     "agent-memory MCP (HTTP) listening on http://" + host + ":" + port + "/mcp\n" +
       "health: http://" + host + ":" + port + "/health\n" +

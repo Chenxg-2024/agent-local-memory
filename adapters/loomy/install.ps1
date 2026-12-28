@@ -28,7 +28,7 @@ function Say([string]$text) { Write-Host $text }
 function Find-LoomyRoots {
   $roots = @()
   if ($LoomyRoot) { return @($LoomyRoot) }
-  $base = "C:\Users\Public\Loomy"
+  $base = "<local-path>"
   if (Test-Path $base) {
     Get-ChildItem $base -Directory -ErrorAction SilentlyContinue | ForEach-Object {
       if (Test-Path (Join-Path $_.FullName "opencode\opencode.json")) { $roots += $_.FullName }

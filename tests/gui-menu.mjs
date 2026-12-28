@@ -37,6 +37,96 @@ check("P0 候选并入合并单表：四类条目与精简详情表（基本信�
 const aside = html.slice(html.indexOf('<aside class="right">'), html.indexOf("</aside>", html.indexOf('<aside class="right">')));
 check("垃圾清理模板不再位于记忆右栏", !aside.includes('id="sweepCard"'));
 check("无旧 MCP 插件管理分支残留", !app.includes('name === "MCP 插件管理"'));
+// 1.5.15 紧急修复回归：warnConfirm 必须叠加独立图层，不得清空底下的新增/编辑表单；
+// 否则手动设 P0/P1 二次确认后 $("#mSave") 为 null → “Cannot set properties of null (setting 'disabled')” 且不保存。
+{
+  const wc0 = app.indexOf("function warnConfirm(");
+  const wc1 = app.indexOf("function dateStr(", wc0);
+  const wcSrc = wc0 >= 0 && wc1 > wc0 ? app.slice(wc0, wc1) : "";
+  check("1.5.15 warnConfirm 使用独立叠层 almConfirmLayer，不调用 modal()/closeModal() 销毁原弹窗",
+    wcSrc.includes('.id = "almConfirmLayer"') && !/(^|[^A-Za-z])modal\(/.test(wcSrc) && !wcSrc.includes("closeModal(") && wcSrc.includes('layer.querySelector("#wcOk")') && wcSrc.includes('layer.querySelector("#wcCancel")'));
+  const oa0 = app.indexOf('$("#mSave").onclick');
+  const oa1 = app.indexOf("function openProjectMerge(", oa0);
+  const oaSrc = oa0 >= 0 && oa1 > oa0 ? app.slice(oa0, oa1) : "";
+  check("1.5.15 保存流程对 $(\"#mSave\") 判空，确认后仍能发出保存请求", oaSrc.includes("if (btn) { btn.disabled = true;") && oaSrc.includes('toast("保存失败："'));
+}
+// 1.5.15 功能回归：用最小假 DOM 执行真实 warnConfirm 源码，验证叠层不改 #modal、确认/取消/Esc 返回值正确。
+{
+  const wc0 = app.indexOf("function warnConfirm(");
+  const wc1 = app.indexOf("function dateStr(", wc0);
+  const wcSrc = wc0 >= 0 && wc1 > wc0 ? app.slice(wc0, wc1) : "";
+  let layers = [], modalTouched = false, keydowns = [], idsAsked = [];
+  const modalNode = { innerHTML: '<div class="alm-modal">FORM-INTACT</div>' };
+  const makeStub = () => ({ onclick: null, disabled: false, focused: false, focus() { this.focused = true; } });
+  const fakeDocument = {
+    activeElement: null,
+    body: { appendChild(el) { layers.push(el); } },
+    getElementById(id) {
+      idsAsked.push(id);
+      if (id === "modal") { modalTouched = true; return modalNode; }
+      if (id === "almConfirmLayer") { const l = layers[layers.length - 1]; return l && !l._removed ? l : null; }
+      return null;
+    },
+    createElement() {
+      const el = {
+        id: "", innerHTML: "", style: {}, _q: {}, _removed: false,
+        appendChild() {}, contains(x) { return x && (x === this || this._children && this._children.includes(x)); },
+        remove() { el._removed = true; layers = layers.filter((x) => x !== el); },
+        focus() {},
+        querySelector(sel) { if (!el._q[sel]) el._q[sel] = makeStub(); return el._q[sel]; },
+        querySelectorAll() { return [el._q["#wcCancel"], el._q["#wcOk"], el._q["#wcX"]].filter(Boolean); },
+      };
+      return el;
+    },
+    addEventListener(type, fn, cap) { if (type === "keydown") keydowns.push(fn); },
+    removeEventListener(type, fn) { keydowns = keydowns.filter((x) => x !== fn); },
+  };
+  const escFn = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const sb = { console, document: fakeDocument, Promise, setTimeout, clearTimeout, esc: escFn };
+  vm.createContext(sb);
+  try {
+    vm.runInContext(wcSrc + "\nthis.__wc = warnConfirm;", sb);
+    // A. 确认：resolve(true)、底层 #modal 不被访问/不改写、图层移除、键盘监听移除
+    const p1 = sb.__wc("设为 P0 铁律", "测试文案", "确认保存");
+    const layer1 = layers[layers.length - 1];
+    const cancelBtn = layer1 && layer1._q && layer1._q["#wcCancel"];
+    if (layer1 && layer1._q["#wcOk"]) layer1._q["#wcOk"].onclick();
+    const r1 = await p1;
+    check("1.5.15 功能：确认层独立创建、点确认 resolve(true)、不改动 #modal、层与监听器已移除",
+      r1 === true && !modalTouched && layers.length === 0 && keydowns.length === 0 && !!cancelBtn && modalNode.innerHTML.includes("FORM-INTACT") && idsAsked.every((x) => x === "almConfirmLayer"));
+    // B. Esc：resolve(false)、preventDefault + stopImmediatePropagation、移除层与监听器、底层弹窗原样
+    const p2 = sb.__wc("设为 P0 铁律", "测试文案", "确认保存");
+    const kd = keydowns[0];
+    let prevented = false, immediate = false, bubbled = false;
+    if (kd) kd({ code: "Escape", preventDefault() { prevented = true; }, stopImmediatePropagation() { immediate = true; }, stopPropagation() { bubbled = true; } });
+    const r2 = await p2;
+    check("1.5.15 功能：Esc 取消 resolve(false)、stopImmediatePropagation 阻止底层 Esc、移除监听器、底层弹窗仍在",
+      r2 === false && prevented && immediate && !bubbled && keydowns.length === 0 && layers.length === 0 && !modalTouched && modalNode.innerHTML.includes("FORM-INTACT"));
+    // C. 取消按钮
+    const p3 = sb.__wc("设为 P0 铁律", "测试文案", "确认保存");
+    layers[layers.length - 1]._q["#wcCancel"].onclick();
+    const r3 = await p3;
+    check("1.5.15 功能：取消按钮 resolve(false) 且清理层/监听器", r3 === false && layers.length === 0 && keydowns.length === 0);
+    // D. × 按钮与遮罩
+    const p4 = sb.__wc("设为 P0 铁律", "测试文案", "确认保存");
+    layers[layers.length - 1]._q["#wcX"].onclick();
+    const r4 = await p4;
+    const p5 = sb.__wc("设为 P0 铁律", "测试文案", "确认保存");
+    layers[layers.length - 1]._q[".alm-mask"].onclick();
+    const r5 = await p5;
+    check("1.5.15 功能：× 与遮罩点击均 resolve(false) 且清理干净", r4 === false && r5 === false && layers.length === 0 && keydowns.length === 0);
+    // E. 重复调用 warnConfirm：旧层被取消(false)、仅保留新层，确认新层正常
+    const pOld = sb.__wc("旧确认", "旧", "确认");
+    const pNew = sb.__wc("新确认", "新", "确认");
+    const oldRes = await pOld;
+    const onlyOne = layers.length === 1 && keydowns.length === 1;
+    layers[0]._q["#wcOk"].onclick();
+    const newRes = await pNew;
+    check("1.5.15 功能：重复确认先取消旧层(false)、仅保留新层且监听器不累积", oldRes === false && newRes === true && onlyOne && layers.length === 0 && keydowns.length === 0);
+  } catch (e) {
+    check("1.5.15 功能：warnConfirm 假 DOM 执行", false, String(e && e.message));
+  }
+}
 // ── P2-4 双层验收 (a) DOM 行为：零依赖 vm 执行 app.js 真实片段 ──
 const ngStartTag = "// [ng-recover-behavior]";
 const ngEndTag = "// [/ng-recover-behavior]";

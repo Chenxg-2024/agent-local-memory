@@ -57,6 +57,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { JournalStore } from "./engine/shard.mjs";
 import { P0_BUDGET_TOKENS, P0_BUDGET_MIN, P0_BUDGET_MAX, estimateTokens } from "./engine/p0-budget.mjs";
 import { renderP0Lines } from "./engine/p0-render.mjs";
+import { renderRecurrenceBlock, goalBudgetTokens } from "./engine/goal-budget.mjs";
+import { renderPendingConflictBlock } from "./engine/goal-conflict.mjs";
+import { renderUserAuthTokenBlock } from "./engine/goal-lifecycle.mjs";
 import { maybeSweep } from "./engine/sweep-schedule.mjs";
 import { skillIndexSnapshot, recallWithGate, renderSkillCard, auditSkillEvent } from "./engine/skill-recall.mjs";
 import { priorityAllowed, priorityScoreFactor } from "./engine/priority-policy.mjs";
@@ -65,7 +68,8 @@ import { ordinaryRecallEligible } from "./engine/memory-consumption-policy.mjs";
 let lastSweepCheck = 0;
 import { checkMemoryWrite, checkAutoCapture } from "./engine/memory-gate.mjs";
 import { resolveProjectIdentity } from "./engine/project-identity.mjs";
-import { autoCaptureDailyLimit, autoCaptureTtlDays, countAutoCaptureToday, isAutoConclusionRecord } from "./engine/auto-capture-policy.mjs";
+import { autoCaptureDailyLimit, autoCaptureTtlDays, countAutoCaptureToday, isAutoConclusionRecord, isHostInjectedText as isHostInjectedTextShared, hostInjectedReason } from "./engine/auto-capture-policy.mjs";
+import { formatToolLogText, isToolLogRecord, normalizeRecordLayer, toolLogEnabled, toolLogTtlDays, toolLogDailyLimit, countToolLogToday, TOOL_LAYER, TOOL_LOG_TAG, applyToolLogDefaults } from "./engine/tool-log-policy.mjs";
 import { maybeAutoDistill } from "./engine/autodistill-trigger.mjs";
 import {
   pluginLogFile,
@@ -1106,6 +1110,10 @@ function applyOptionDefaults(o) {
     autoCapture: ["off", "prompt", "all"].includes(String(src.autoCapture)) ? String(src.autoCapture) : "prompt",
     autoCaptureDailyMax: num(src.autoCaptureDailyMax, 30, 1, 500),
     autoCaptureTtlDays: num(src.autoCaptureTtlDays, 7, 1, 30),
+    toolLogEnabled: !(src.toolLogEnabled === false || ["off", "false", "0"].includes(String(src.toolLogEnabled).toLowerCase())),
+    toolLogTtlDays: num(src.toolLogTtlDays, 30, 1, 90),
+    toolLogDailyMax: num(src.toolLogDailyMax, 100, 1, 500),
+    goalBudgetTokens: num(src.goalBudgetTokens, 512, 200, 2000),
     autoConclusion: src.autoConclusion === "on" ? "on" : "off",
     autoConclusionDailyMax: num(src.autoConclusionDailyMax, 20, 1, 500),
     autoConclusionMaxChars: num(src.autoConclusionMaxChars, 1200, 200, 4000),
@@ -1122,6 +1130,7 @@ const OPTION_KEYS = [
   "isolate", "hotWindow", "factMax", "globalMax", "globalPriorityMax", "globalWeight",
   "halfLifeDays", "contextBudget", "contextMaxItems", "rulesBudget", "p0BudgetTokens", "freezeAfterTokens", "contextGate", "cacheTtlMs", "trimBatch", "redact",
   "suggestRepeats", "habitMin", "autoGui", "autoCapture", "autoCaptureDailyMax", "autoCaptureTtlDays",
+  "toolLogEnabled", "toolLogTtlDays", "toolLogDailyMax", "goalBudgetTokens",
   "autoConclusion", "autoConclusionDailyMax", "autoConclusionMaxChars", "autoConclusionFirstTurn", "autoConclusionFirstTurnMax", "conversationSyncStaleSec", "conversationSyncBudgetMs", "conversationRoots",
 ];
 
@@ -1467,6 +1476,7 @@ async function loadRecentRecords(ctx, sessionID) {
     for (let i = 0; i < keys.length; i++) {
     const rec = results[i];
     if (!rec || typeof rec !== "object" || typeof rec.id !== "string") continue;
+    if (isToolLogRecord(rec)) continue; // 1.6.0 F1：旧窗口/旧进程残留的 tool-log 不进召回/注入/统计
     if (rec.disabled === true) continue;
     if (seenIds.has(rec.id)) continue;
     seenIds.add(rec.id);
@@ -1491,6 +1501,41 @@ async function loadRecentRecords(ctx, sessionID) {
   return records;
 }
 
+/**
+ * 1.6.0 修复轮 F9：tool-log 专用窗口记录（只用于重复动作提示统计，不进召回/注入/计数）。
+ * F1 把工具记录移出普通 recent 窗口后，重复工具动作提示（habit → skill）需要单独读专用窗口。
+ */
+async function loadToolLogRecords(ctx, sessionID) {
+  const opts = await memoryOptions(ctx);
+  const pid = projectIDOf(ctx);
+  const effectivePid = opts.isolate ? pid : GLOBAL_OWNER;
+  const domains = [];
+  if (effectivePid && effectivePid !== "unknown") domains.push([SCOPE_PROJECT, effectivePid]);
+  if (sessionID) domains.push([SCOPE_SESSION, sessionID]);
+  domains.push([SCOPE_GLOBAL, GLOBAL_OWNER]);
+  const out = [];
+  const seen = new Set();
+  for (const pair of domains) {
+    const keys = readRecentKeys(await sGet(ctx, toolLogWindowKey(pair[0], pair[1])));
+    const results = await Promise.all(keys.map((k) => sGet(ctx, k)));
+    for (const rec of results) {
+      if (!rec || typeof rec !== "object" || typeof rec.id !== "string") continue;
+      if (!isToolLogRecord(rec) || rec.disabled === true) continue;
+      if (seen.has(rec.id)) continue;
+      const recScope = scopeOfRecord(rec);
+      if (
+        recScope === SCOPE_GLOBAL ||
+        (recScope === SCOPE_PROJECT && ownerOfRecord(rec) === effectivePid) ||
+        (recScope === SCOPE_SESSION && rec.sessionID === sessionID)
+      ) {
+        seen.add(rec.id);
+        out.push(rec);
+      }
+    }
+  }
+  return out;
+}
+
 /** 当前域真实记录数：共享库直接扫 map；host 模式退回 scan。失败返回 null。 */
 async function actualDomainCount(ctx, scope, pid) {
   const st = sharedStoreOf(ctx);
@@ -1499,6 +1544,7 @@ async function actualDomainCount(ctx, scope, pid) {
       let n = 0;
       for (const [k, v] of st.map) {
         if (!k.startsWith(ENTRY_PREFIX) || !v || typeof v !== "object") continue;
+        if (isToolLogRecord(v)) continue;
         if (scope === SCOPE_GLOBAL) {
           if (v.scope === SCOPE_GLOBAL) n++;
         } else if (scope === SCOPE_SESSION) {
@@ -1526,6 +1572,7 @@ async function scanDomainCount(ctx, scope, pid) {
       for (const e of r.entries || []) {
         const v = e && e.value;
         if (!v || typeof v !== "object") continue;
+        if (isToolLogRecord(v)) continue;
         if (scope === SCOPE_GLOBAL) {
           if (v.scope === SCOPE_GLOBAL) n++;
         } else if (scope === SCOPE_SESSION) {
@@ -1544,6 +1591,23 @@ async function scanDomainCount(ctx, scope, pid) {
 }
 
 /** 追加 key 到某个域的窗口，并顺手做容量治理（超限删最旧；事实层独立淘汰）。 */
+function toolLogWindowKey(scope, pid) {
+  if (scope === SCOPE_GLOBAL) return "meta:tool-log:g";
+  if (scope === SCOPE_SESSION) return `meta:tool-log:s:${sanitizeKey(pid)}`;
+  return `meta:tool-log:p:${sanitizeKey(pid)}`;
+}
+
+/** 1.6.0 修复轮 F1：tool-log 专用可见窗口（不计入 meta:count，不挤占普通 recent 窗口）。 */
+async function pushToolLogWindow(ctx, key, scope, pid, opts) {
+  const wk = toolLogWindowKey(scope, pid);
+  let keys = readRecentKeys(await sGet(ctx, wk));
+  keys = keys.filter((k) => k !== key);
+  keys.push(key);
+  const cap = Math.max(2000, Number(opts && opts.hotWindow) || 300);
+  if (keys.length > cap) keys = keys.slice(keys.length - cap);
+  await sSet(ctx, wk, keys);
+}
+
 async function pushScopedRecent(ctx, key, scope, pid, opts, isFact) {
   const windowKey = isFact ? factsKey(scope, pid) : recentKey(scope, pid);
   const cap = isFact ? opts.factMax : opts.hotWindow;
@@ -1630,6 +1694,15 @@ async function addEntry(ctx, partial) {
         .slice(0, 12)
         .map((t) => redactMemoryText(t, opts.redact))
     : [];
+  // 1.6.0 修复轮 F2：自动捕获 note 二次拒绝宿主注入/goal 续跑提示（captureUserMessages 已先过滤，此处兜底其它自动路径）。
+  if (partial.kind !== FACT_KIND && safeTags.some((t) => String(t).toLowerCase() === "auto-capture")) {
+    const injReason = hostInjectedReason(safeText);
+    if (injReason) {
+      flog("自动捕获拒绝：宿主注入文本", { reason: injReason, chars: safeText.length });
+      flog("capture.rejected", { reason: injReason, chars: safeText.length, path: "addEntry" });
+      return undefined;
+    }
+  }
   // 1.4.3：项目名（partial 可显式带；否则从 meta:projects 的 path 推导，与 engine 同语义）
   let projName = typeof partial.projectName === "string" ? partial.projectName.slice(0, 80) : "";
   if (!projName && scope === SCOPE_PROJECT) {
@@ -1642,21 +1715,45 @@ async function addEntry(ctx, partial) {
       // 项目名推导失败不阻塞写入
     }
   }
+  // T304：新工具流水默认隔离（A 层 + tool-log 标签 + 最小审计 TTL）；关闭审计停写。
+  const recTs = typeof partial.ts === "number" && Number.isFinite(partial.ts) ? partial.ts : Date.now();
+  const toolDefaults = applyToolLogDefaults({ kind: partial.kind || "note", input: partial, tags: safeTags, ts: recTs, opts });
+  if (toolDefaults.blocked) {
+    flog("addEntry 跳过：工具流水审计已关闭（toolLogEnabled=false）", { kind: partial.kind });
+    return undefined;
+  }
+  // T304 P3-5：addEntry 自动隔离的 tool-log（项目域）同样受每日上限约束（不只 onToolAfter 计数）。
+  if ((partial.kind || "note") === "tool" && toolDefaults.layer === TOOL_LAYER && scope === SCOPE_PROJECT) {
+    try {
+      const tkeys = readRecentKeys(await sGet(ctx, toolLogWindowKey(SCOPE_PROJECT, pid)));
+      const trecs: Record<string, unknown>[] = [];
+      for (const tk of tkeys) {
+        const r = await sGet(ctx, tk);
+        if (r && typeof r === "object") trecs.push(r as Record<string, unknown>);
+      }
+      if (countToolLogToday(trecs as never, { pid, now: Date.now() }) >= toolLogDailyLimit(opts)) {
+        flog("addEntry 跳过：tool-log 每日配额已满", { pid, limit: toolLogDailyLimit(opts) });
+        return undefined;
+      }
+    } catch {
+      // 配额检查失败不阻塞写入（与 onToolAfter 一致）
+    }
+  }
   const record = {
     v: 2,
     id,
     // 可选 partial.ts：仅供导入器把原始时间戳带进记录（向后兼容，缺省即 now）。
-    ts: typeof partial.ts === "number" && Number.isFinite(partial.ts) ? partial.ts : Date.now(),
+    ts: recTs,
     sessionID: sessID || (typeof partial.sessionID === "string" ? partial.sessionID : ""),
     projectID: pid,
     scope,
     kind: partial.kind || "note",
     priority: Number.isFinite(Number(partial.priority)) ? Math.max(0, Math.min(9, Math.round(Number(partial.priority)))) : 4,
-    ephemeral: partial.ephemeral === true,
-    expiresAt: typeof partial.expiresAt === "number" ? partial.expiresAt : 0,
+    ephemeral: toolDefaults.ephemeral,
+    expiresAt: toolDefaults.expiresAt,
     title: clamp(safeTitle, MAX_TITLE),
     text: clamp(safeText, MAX_TEXT),
-    tags: safeTags,
+    tags: toolDefaults.tags,
     source: typeof partial.source === "string" ? partial.source : "opencode",
     projectName: projName,
     runtime: { host: "opencode", version: PLUGIN_VERSION },
@@ -1666,6 +1763,8 @@ async function addEntry(ctx, partial) {
     // 1.5.13：自动结论来源字段（origin/captureKind）透传并往返保留（CLI/导入/测试可用）。
     ...(partial.origin && typeof partial.origin === "object" && !Array.isArray(partial.origin) ? { origin: partial.origin } : {}),
     ...(typeof partial.captureKind === "string" && partial.captureKind.trim() ? { captureKind: partial.captureKind.trim().slice(0, 40) } : {}),
+    ...(toolDefaults.layer ? { layer: toolDefaults.layer } : {}),
+    ...(toolDefaults.plainTool ? { plainTool: true } : {}),
   };
   const ok = await sSet(ctx, id, record);
   if (!ok) return undefined;
@@ -1708,7 +1807,12 @@ async function addEntry(ctx, partial) {
     await sSet(ctx, META_RULES, [id, ...list].slice(0, 200));
     invalidateIronCache();
   }
-  await pushScopedRecent(ctx, id, scope, pid, opts, isFact);
+  // 1.6.0 修复轮 F1：tool-log 走专用窗口（不进普通 recent/facts、不计入 meta:count）。
+  if (isToolLogRecord(record)) {
+    await pushToolLogWindow(ctx, id, scope, pid, opts);
+  } else {
+    await pushScopedRecent(ctx, id, scope, pid, opts, isFact);
+  }
     if (!appendToCorpus(record, pid, opts)) invalidateCorpus();
     // P1：新条目异步补向量（运行时未就绪时队列会在后台触发懒加载）
     enqueueEmbed(ctx, id, embedTextForRecord(record));
@@ -2883,6 +2987,8 @@ function collectUserTexts(messages, limit = 5) {
  * 可用 skills 清单…）。这类文本若当成"用户消息"参与关键词与记忆，会污染检索。
  */
 function looksLikeInjection(text) {
+  // 1.6.0 修复轮 F2：共享注入判定（覆盖 goal 续跑/中段 untrusted_objective 等全文特征）。
+  if (isHostInjectedTextShared(text)) return true;
   const head = String(text || "").slice(0, 300);
   return (
     /^Instructions from:/i.test(head) ||
@@ -2910,21 +3016,8 @@ function looksLikeInjection(text) {
  * 被自动捕获后会再经蒸馏升级回注入池，形成「注入内容被再捕获」的自我增殖。
  */
 function isHostInjectedText(text) {
-  const head = String(text || "").trim().slice(0, 400);
-  if (!head) return false;
-  return (
-    /^<untrusted_objective>/i.test(head) ||
-    /^A goal is now active/i.test(head) ||
-    /^<system-update>/i.test(head) ||
-    /^<skill_content>/i.test(head) ||
-    /^<conversation-checkpoint>/i.test(head) ||
-    /^<background-result/i.test(head) ||
-    /^\[Synthetic context\]/i.test(head) ||
-    /^<memory source=/i.test(head) ||
-    /^\[agent-memory-context\]/i.test(head) ||
-    /shell id="sh_/i.test(head) ||
-    /state="completed" command=/i.test(head)
-  );
+  // 1.6.0 修复轮 F2：单一共享判定（engine/auto-capture-policy.mjs），不再维护第二套开头正则。
+  return isHostInjectedTextShared(text);
 }
 
 /** 空文本 / 宿主摘要 / 系统提醒 / 测试探针：不参与召回（占预算且几乎无复用价值）。 */
@@ -4240,6 +4333,196 @@ function renderRules(rules, opts) {
   return renderRulesDetailed(rules, opts).text;
 }
 
+// T309 P2-1：插件运行期心跳——每 60s 至多一次 touch dataDir/runtime-hosts.json（onPrompt/onContext/onToolAfter 调用）。
+let lastRuntimeHostTouchAt = 0;
+async function touchPluginRuntimeHost(ctx) {
+  try {
+    const dd = sharedDataDirs.get(ctx);
+    if (!dd) return;
+    const now = Date.now();
+    if (now - lastRuntimeHostTouchAt < 60000) return;
+    lastRuntimeHostTouchAt = now;
+    const mig = await import(new URL("./engine/migration-runtime.mjs", import.meta.url).href);
+    mig.touchRuntimeHost({ dataDir: dd, host: "opencode-plugin", pid: process.pid, heartbeatAt: now, version: PLUGIN_VERSION });
+  } catch {}
+}
+
+// T402：每轮 /goal 块（auto-hook 宿主；独立 goalBudgetTokens 槽与防复犯共用；不占 P0；非 active 不注入）。
+async function buildGoalForCtx(ctx, opts, rb) {
+  try {
+    const active = await sGet(ctx, "meta:goal:active");
+    if (!active || typeof active !== "object" || String(active.status || "active").toLowerCase() !== "active") return null;
+    const { planGoalInjection, goalBudgetAudit } = await import(new URL("./engine/goal-runtime.mjs", import.meta.url).href);
+    const plan = planGoalInjection({
+      goal: active,
+      host: "opencode",
+      recurrenceBlock: rb ? { text: rb.text, tokens: rb.tokens, included: rb.included, omitted: rb.omitted, total: rb.total, capTokens: rb.capTokens, overflow: rb.overflow } : null,
+      goalBudgetTokens: goalBudgetTokens(opts),
+    });
+    // 返回 plan 即使 goalBlock 为空（budget-exhausted 等）：onContext 需记录预算告警审计并提示，不静默。
+    return plan && plan.mode === "auto-hook" ? { ...plan, audit: goalBudgetAudit(plan) } : null;
+  } catch {
+    return null;
+  }
+}
+
+// T402 P2-1：将一次 /goal 注入计划写入 system（清旧 notice → 有目标块注入 [agent-memory-goal]，否则有 noticeBlock 注入 [agent-memory-goal-notice]；幂等）。
+// 独立 marker，不占 goal 槽、不触碰 P0；返回 {kind:"goal"|"notice"|"none", applied, changed, tokens} 供 onContext 记日志与测试。
+function applyGoalInjectionToSystem(system, gp, pendingConflict = null, opts: any = {}) {
+  if (!Array.isArray(system)) return { kind: "none", applied: false, changed: false, tokens: 0, authApplied: false };
+  const strip = (marker: string) => {
+    for (let i = system.length - 1; i >= 0; i--) {
+      const s = typeof system[i] === "string" ? system[i] : system[i] && typeof system[i].text === "string" ? system[i].text : "";
+      if (s.includes(marker)) system.splice(i, 1);
+    }
+  };
+  strip("[agent-memory-goal-notice]");
+  strip("[agent-memory-goal-conflict]");
+  strip("[agent-memory-goal-auth]");
+  let result: any = { kind: "none", applied: false, changed: false, tokens: 0 };
+  if (pendingConflict && typeof pendingConflict === "object" && pendingConflict.event === "goal.conflict.pending") {
+    // T403 P1-1：待拍板冲突简报块（≤300 tokens；复用 goal 槽、替代旧目标块、不触 P0），让模型向用户转述 A–E 选择。
+    strip("[agent-memory-goal]");
+    // r3 P3-3：按槽剩余渲染（不扣减防复犯会超槽）；上限 min(300, slotLeft)，下限 12；装不下最小行时 slotOverflow 显式告警。
+    const rawMax = Number(opts && opts.maxTokens);
+    const maxTokens = Math.max(12, Math.min(300, Number.isFinite(rawMax) && rawMax >= 0 ? rawMax : 300));
+    const slotLeft = Number.isFinite(Number(opts && opts.slotLeft)) ? Number(opts.slotLeft) : maxTokens;
+    const cb = renderPendingConflictBlock(pendingConflict, { maxTokens });
+    if (cb && cb.text) {
+      const r = applySystemBlock(system, "[agent-memory-goal-conflict]", cb.text);
+      result = { kind: "conflict", applied: r.applied === true, changed: r.changed === true, tokens: cb.tokens || 0, capTokens: cb.capTokens || maxTokens, slotOverflow: (cb.tokens || 0) > slotLeft || cb.overflow === true, confirmPending: cb.confirmPending === true };
+    }
+  } else if (gp && gp.goalBlock && typeof gp.goalBlock.text === "string" && gp.goalBlock.text) {
+    const r = applySystemBlock(system, "[agent-memory-goal]", gp.goalBlock.text);
+    result = { kind: "goal", applied: r.applied === true, changed: r.changed === true, tokens: gp.goalBlock.tokens || 0 };
+  } else if (gp && gp.noticeBlock && typeof gp.noticeBlock.text === "string" && gp.noticeBlock.text) {
+    const r = applySystemBlock(system, "[agent-memory-goal-notice]", gp.noticeBlock.text);
+    result = { kind: "notice", applied: r.applied === true, changed: r.changed === true, tokens: gp.noticeBlock.tokens || 0 };
+  }
+  // r3 P2-2：有效用户授权令牌经独立 [agent-memory-goal-auth] 块交模型（一次性/2 分钟；不占 goal/P0 槽）。
+  let authApplied = false;
+  const atk = opts && opts.authToken && typeof opts.authToken === "object" ? opts.authToken : null;
+  if (atk && atk.token && !atk.usedAt && Number(atk.expiresAt || 0) > Date.now()) {
+    const ab = renderUserAuthTokenBlock(atk, { maxTokens: 120 });
+    if (ab && ab.text) {
+      const ar = applySystemBlock(system, "[agent-memory-goal-auth]", ab.text);
+      authApplied = ar.applied === true;
+    }
+  }
+  return { ...result, authApplied };
+}
+
+// T306 P1-1/P2-1：防复犯块读取。索引路径：读专用索引 meta:restraint:p:<pid>/s:<session>/g（全量，有界）；
+// 仅当项目索引键缺失（旧库/手工数据）时做一次有界回退（每窗口最近 300 条，未读部分置 truncated→overflow），
+// 回退后写回空/迁移索引，后续每轮只读索引（无防复犯记录的项目每轮仅 3 次索引键 sGet）。
+function restraintIndexKeys(pid: string, sessionID: string): string[] {
+  const keys = [`meta:restraint:p:${sanitizeKey(pid)}`];
+  if (sessionID) keys.push(`meta:restraint:s:${sanitizeKey(sessionID)}`);
+  keys.push("meta:restraint:g");
+  return keys;
+}
+
+async function buildRestraintForCtx(ctx, sessionID: string, opts) {
+  const rPid = projectIDOf(ctx);
+  const projKey = `meta:restraint:p:${sanitizeKey(rPid)}`;
+  const sameScope = (rec: Record<string, unknown>) => {
+    const sc = rec.scope === "global" ? "global" : rec.scope === "session" ? "session" : "project";
+    if (sc === "global") return true;
+    if (sc === "session") return !!sessionID && String(rec.sessionID || "") === String(sessionID);
+    return String(rec.projectID || "") === String(rPid);
+  };
+  const seen = new Set<string>();
+  const recs: Record<string, unknown>[] = [];
+  let indexedRead = 0;
+  let storageGets = 0;
+  const rawById = new Map<string, unknown[]>();
+  for (const ik of restraintIndexKeys(rPid, sessionID)) {
+    storageGets++;
+    const rawIds = await sGet(ctx, ik);
+    if (Array.isArray(rawIds)) rawById.set(ik, rawIds);
+    if (!Array.isArray(rawIds)) continue;
+    for (const rid of rawIds) {
+      if (typeof rid !== "string" || seen.has(rid)) continue;
+      seen.add(rid);
+      storageGets++;
+      const rr = await sGet(ctx, rid);
+      if (rr && typeof rr === "object" && sameScope(rr as Record<string, unknown>)) {
+        recs.push(rr as Record<string, unknown>);
+        indexedRead++;
+      }
+    }
+  }
+  let recentRead = 0;
+  let truncated = false;
+  let source = indexedRead > 0 ? "index" : "none";
+  if (!rawById.has(projKey)) {
+    // P2-1：项目索引键缺失才回退（一次性迁移）：每窗口最多读最近 300 条（有界），未读部分置 truncated→overflow；
+    // 回退后写回本域索引（无记录写空数组），后续每轮只读索引，不再扫描 recent。
+    source = "recent";
+    const rKeys = [recentKey(SCOPE_PROJECT, rPid), recentKey(SCOPE_GLOBAL, GLOBAL_OWNER)];
+    if (sessionID) rKeys.push(recentKey(SCOPE_SESSION, sessionID));
+    const RB = /^(correction|taboo|preference)$/;
+    const foundProject: string[] = [];
+    const foundGlobal: string[] = [];
+    const foundSession: string[] = [];
+    const addFound = (rec: Record<string, unknown>) => {
+      if (rec.disabled === true) return;
+      if (typeof rec.supersededBy === "string" && rec.supersededBy.trim()) return;
+      if (rec.kind === "tool") return;
+      // r3 P2-1：回退迁移与引擎/渲染同口径——仅带合法 confirmedBy 的防复犯记录入索引/防复犯块。
+      if (rec.confirmedBy !== "user:cli" && rec.confirmedBy !== "user:gui") return;
+      const cat = String(rec.category || "").toLowerCase();
+      const tags = Array.isArray(rec.tags) ? (rec.tags as unknown[]).map((t) => String(t).toLowerCase()) : [];
+      const isR = (RB.test(cat) || tags.some((t) => RB.test(t))) && (tags.includes("longterm") || String(rec.layer || "").toUpperCase() === "H");
+      if (!isR || typeof rec.id !== "string") return;
+      const sc = rec.scope === "global" ? "global" : rec.scope === "session" ? "session" : "project";
+      if (sc === "global") foundGlobal.push(rec.id);
+      else if (sc === "session") foundSession.push(rec.id);
+      else foundProject.push(rec.id);
+    };
+    for (const wk of rKeys) {
+      storageGets++;
+      const ids = readRecentKeys(await sGet(ctx, wk));
+      const tail = ids.slice(-300);
+      if (ids.length > tail.length) truncated = true;
+      for (const rid of tail) {
+        if (seen.has(rid)) continue;
+        seen.add(rid);
+        storageGets++;
+        const rr = await sGet(ctx, rid);
+        if (rr && typeof rr === "object") {
+          const rec = rr as Record<string, unknown>;
+          recs.push(rec);
+          recentRead++;
+          if (sameScope(rec)) addFound(rec);
+        }
+      }
+    }
+    try {
+      const mergeIdx = (ik: string, found: string[]) => {
+        const prevRaw = rawById.get(ik);
+        const prev = Array.isArray(prevRaw) ? prevRaw.filter((x) => typeof x === "string") : [];
+        return [...new Set([...prev, ...found])].slice(-5000);
+      };
+      await sSet(ctx, projKey, mergeIdx(projKey, foundProject));
+      if (foundGlobal.length || rawById.has("meta:restraint:g")) await sSet(ctx, "meta:restraint:g", mergeIdx("meta:restraint:g", foundGlobal));
+      if (sessionID) {
+        const mySessFound = foundSession.filter((id) => {
+          const rr = recs.find((r) => r.id === id);
+          return rr && sameScope(rr);
+        });
+        const sessKey = `meta:restraint:s:${sanitizeKey(sessionID)}`;
+        if (mySessFound.length || rawById.has(sessKey)) await sSet(ctx, sessKey, mergeIdx(sessKey, mySessFound));
+      }
+    } catch {
+      // 索引迁移写入失败不阻塞本轮注入
+    }
+  }
+  const rb = renderRecurrenceBlock(recs as never, { budgetTokens: goalBudgetTokens(opts || {}), maxTokens: 200 });
+  const overflow = rb.overflow === true || truncated === true;
+  return { ...rb, overflow, source, indexedRead, recentRead, truncated, storageGets };
+}
+
 function renderBlock(records, total, now, opts, rules, p0Count = 0) {  const lines = [];
   let used = 0;
   const budget = opts && typeof opts.contextBudget === "number" ? opts.contextBudget : CONTEXT_BUDGET;
@@ -4350,6 +4633,7 @@ function renderBlock(records, total, now, opts, rules, p0Count = 0) {  const lin
 
 async function onPrompt(ctx, event) {
   try {
+    void touchPluginRuntimeHost(ctx);
     if (!event) return;
     const sessionID = String(event.sessionID || "");
     const messageID = String(event.messageID || "");
@@ -4357,7 +4641,131 @@ async function onPrompt(ctx, event) {
     // 1.5.13：捕获前剥离 handoff 标记段，避免把注入块当用户话语回写。
     const text = stripConclHandoffMarkers(rawPromptText);
 
+    // 1.5.13：记录 prompt（/goal 命令同样记录；原实现位于 /goal 分支之后会漏记，按 T402 r3 P3-3 前移）。
     rememberPrompt(sessionID, text);
+
+    // T403：存在待拍板目标冲突时，仅当用户文本给出明确决定（A/B/C/D+要求/E 取消）才应用；否则消息继续普通流程（让 LLM 问用户）。
+    try {
+      const pendingConflict = await sGet(ctx, "meta:goal:conflict-pending");
+      if (pendingConflict && typeof pendingConflict === "object" && pendingConflict.event === "goal.conflict.pending" && !/^\s*\/goal(?:\s|$)/.test(text)) {
+        const gcf = await import(new URL("./engine/goal-conflict.mjs", import.meta.url).href);
+        const memAdapter = { getMeta: (k) => sGet(ctx, k), setMeta: (k, v) => sSet(ctx, k, v), flush: () => {} };
+        const rr = await gcf.resolveConflictFromUserText(memAdapter, text, { actor: "user:opencode-prompt", userConfirmed: true, requireConfirm: true, now: Date.now() });
+        if (rr && rr.ok) {
+          if (rr.needsConfirm) {
+            flog("目标冲突决定待确认（取消/采用新需二次确认，不写 active）", { choice: rr.choice, prompt: rr.confirmPrompt, next: rr.next });
+            return;
+          }
+          flog("目标冲突已按用户决定处理（七要素拍板记录）", { action: rr.action, outcome: rr.outcome, goalId: rr.goal && rr.goal.goalId, status: rr.goal && rr.goal.status, revision: rr.goal && rr.goal.revision, choice: rr.choice, confirmed: rr.confirmed === true, conflictTypes: rr.resolution && rr.resolution.conflictTypes });
+          return;
+        }
+        if (rr && rr.code && rr.code !== "NO_USER_DECISION") flog("目标冲突决定未应用（继续等待/不擅自继续）", { code: rr.code, message: rr.message || "" });
+      }
+    } catch (err) {
+      flog("目标冲突决定处理异常（已吞掉，不擅自继续）", String(err));
+    }
+
+    // T404：验收确认 / 撤销验收重开 / 取消目标（插件用户直接消息通道；同一用户授权 actor=user:opencode-prompt）。
+    try {
+      const activeLife = await sGet(ctx, "meta:goal:active");
+      if (activeLife && typeof activeLife === "object" && activeLife.goalId && !/^\s*\/goal(?:\s|$)/.test(text)) {
+        const gl = await import(new URL("./engine/goal-lifecycle.mjs", import.meta.url).href);
+        const memLife = { getMeta: (k) => sGet(ctx, k), setMeta: (k, v) => sSet(ctx, k, v), flush: () => {} };
+        const nowLife = Date.now();
+        // 0) r3 P2-2：用户授权命令（授权完成/验收/取消/重开目标 [goalId]）→ 签发一次性 userConfirmToken（2 分钟；经 system [agent-memory-goal-auth] 块交模型，MCP memory_goal_* 携带 userConfirmToken）。
+        const acmd = gl.parseUserAuthorizationCommand(text);
+        if (acmd && acmd.matched) {
+          const authGoalId = acmd.goalId || activeLife.goalId;
+          const tk = await gl.issueUserConfirmToken(memLife, { goalId: authGoalId, actions: [acmd.action], actor: "user:opencode-prompt", now: nowLife, ttlMs: 120000 });
+          if (tk && tk.ok) flog("用户授权命令：已签发一次性 userConfirmToken（2 分钟；经 system [agent-memory-goal-auth] 块交模型）", { action: acmd.action, goalId: authGoalId, expiresAt: tk.record.expiresAt });
+          else flog("用户授权命令未签发", { code: tk && tk.code, action: acmd.action });
+          return;
+        }
+        // 1) 验收确认：仅 awaiting_acceptance 且用户明确肯定（绑定当前 goalId+revision）→ goal_complete（accepted/停注入/归档）
+        if (activeLife.status === "awaiting_acceptance") {
+          const pr = gl.parseAcceptanceReply(text, { goal: activeLife, asked: activeLife.acceptanceAsked, goalId: activeLife.goalId, revision: activeLife.revision, now: nowLife });
+          if (pr && pr.confirmed) {
+            const done = await gl.completeGoal(memLife, { goalId: activeLife.goalId, revision: activeLife.revision, actor: "user:opencode-prompt", userConfirmed: true, text, now: nowLife });
+            if (done && done.ok) {
+              flog("目标验收确认：goal_complete → accepted/停止注入/归档（归档前快照已写，P2-CONFIRM→P2-CANCEL）", { goalId: done.goal.goalId, revision: done.goal.revision, archived: done.archived, phasePath: done.phasePath });
+              return;
+            }
+            flog("验收确认未生效（保持等待）", { code: done && done.code, reason: done && done.reason });
+          } else {
+            // r3 P2-1：否定/继续回复（如“还没有，继续做第三步”“未达成”）→ 清 acceptanceAsked、回到 active 继续执行（重新注入目标块）。
+            const dc = gl.parseAcceptanceDecline(text);
+            if (dc && dc.matched) {
+              const rs = await gl.resumeAcceptance(memLife, { goalId: activeLife.goalId, revision: activeLife.revision, actor: "user:opencode-prompt", text, now: nowLife });
+              if (rs && rs.ok) flog("验收未达成/继续：否定/继续回复 → 清除 acceptanceAsked、回到 active 继续执行（重新注入目标块）", { goalId: rs.goal.goalId, revision: rs.revision, backTo: rs.backTo, cleared: rs.acceptanceAskedCleared === true });
+              else flog("验收否定/继续回复未生效", { code: rs && rs.code });
+              return;
+            }
+            if (/(验收|达成|通过|可以了|完成)/.test(text)) flog("验收确认不成立（需明确肯定语义，模糊/反问不算确认）", { reason: pr && pr.reason });
+          }
+        }
+        // 2) 撤销验收 / 重开目标 → goal_reopen（保留 accepted 审计、revision+1、重新注入）
+        const rp = gl.parseReopenText(text);
+        if (rp && rp.matched) {
+          const rr = await gl.reopenGoal(memLife, { goalId: activeLife.goalId, actor: "user:opencode-prompt", userConfirmed: true, text, now: nowLife });
+          if (rr && rr.ok) {
+            flog("撤销验收/重开目标：goal_reopen → active（revision+1，原 accepted 审计保留，重新注入）", { goalId: rr.goal.goalId, revision: rr.goal.revision, previousRevision: rr.previousRevision, auditPreserved: rr.auditPreserved });
+          } else {
+            flog("重开目标未应用", { code: rr && rr.code, goalId: activeLife.goalId });
+          }
+          return;
+        }
+        // 3) 取消目标命令（“取消目标 [goalId]”/“停止目标 [goalId]”整句；任一宿主会话均可发，由 master/账本入口校验归属与用户授权）
+        const cp = gl.parseCancelCommand(text);
+        if (cp && cp.matched && ["active", "awaiting_acceptance", "cancel_requested"].includes(String(activeLife.status))) {
+          const targetId = cp.goalId || activeLife.goalId;
+          const cr = await gl.cancelGoal(memLife, { goalId: targetId, actor: "user:opencode-prompt", issuedBy: { sessionId: sessionID, host: "opencode", channel: "prompt" }, reason: text.slice(0, 120), now: nowLife });
+          if (cr && cr.ok) {
+            flog("取消目标：request_cancel→层 A 围栏（≤10s，立即生效）→分支安全点/终态（不归档 accepted）", { goalId: targetId, status: cr.status, checkpoint: cr.checkpoint, fenceEffectiveMs: cr.fence && cr.fence.fenceEffectiveMs, crossSession: cr.request && cr.request.crossSession });
+          } else {
+            flog("取消目标被拒绝（归属/权限/状态校验；已审计）", { code: cr && cr.code, goalId: targetId });
+          }
+          return;
+        }
+      }
+    } catch (err) {
+      flog("目标验收/取消/重开处理异常（已吞掉）", String(err));
+    }
+
+    // T402：用户直接消息通道 /goal → 显式 channel=user-direct 解析并激活 master 目标（不冒充宿主包装；不按普通提问自动捕获）。
+    // 注：/goal 命令激活后直接 return，不进入普通捕获，也不触发 autoConclusion 会话同步（命令消息不作为会话结论同步来源）。
+    if (/^\s*\/goal(?:\s|$)/.test(text)) {
+      try {
+        const { parseGoalInput } = await import(new URL("./engine/goal-parser.mjs", import.meta.url).href);
+        const parsed = parseGoalInput({ text, host: "opencode", channel: "user-direct", sessionId: sessionID, projectId: projectIDOf(ctx) });
+        if (parsed && parsed.ok) {
+          const gr = await import(new URL("./engine/goal-runtime.mjs", import.meta.url).href);
+          const gcf = await import(new URL("./engine/goal-conflict.mjs", import.meta.url).href);
+          const prev = await sGet(ctx, gr.GOAL_ACTIVE_META_KEY).catch(() => null);
+          const memAdapter = { getMeta: (k) => sGet(ctx, k), setMeta: (k, v) => sSet(ctx, k, v), flush: () => {} };
+          // T403 P2-3：插件 /goal 分支改走引擎 activateGoalWithConflictCheck（与纯函数同一套冲突/幂等/覆盖逻辑，避免重发同目标覆盖丢 revision/合并约束）。
+          const act = await gcf.activateGoalWithConflictCheck(memAdapter, prev && typeof prev === "object" && prev.status === "active" ? prev : null, parsed, { now: Date.now(), actor: "user:opencode-prompt" });
+          if (act && act.ok) {
+            if (act.needsUserDecision) {
+              flog("目标冲突待用户拍板（不自行覆盖，七要素门禁）", { existingGoalId: prev && prev.goalId, incomingGoalId: act.pending && act.pending.incomingGoalId, types: act.conflict && act.conflict.types, gate: act.clarification && act.clarification.gate, actionsBlocked: act.clarification && act.clarification.actionsBlocked, briefValid: act.clarification && act.clarification.ok });
+            } else if (act.next === "keep-existing-same-goal") {
+              // 幂等：同目标重复 / 同文本同哈希跨会话（仅更新 sessionId；revision、合并约束、userDecision 保留不丢）。
+              flog("/goal 幂等：保留现有目标（revision/约束不变）", { goalId: act.goal && act.goal.goalId, revision: act.goal && act.goal.revision, sessionUpdated: act.sessionUpdated === true, idempotent: act.idempotent === true });
+            } else if (act.goal) {
+              await sSet(ctx, gr.GOAL_ACTIVE_META_KEY, act.goal);
+              flog("激活 /goal（发起者=master）", { goalId: act.goal.goalId, revision: act.goal.revision, source: act.goal.quoteSource, prevGoalId: prev && prev.goalId ? prev.goalId : "", replaced: !!(prev && prev.goalId && prev.goalId !== act.goal.goalId), next: "每轮 [agent-memory-goal] 注入" });
+            }
+          } else {
+            flog("/goal 激活未应用（不激活、不落普通记忆）", { code: act && act.code, reason: act && act.reason, sessionID });
+          }
+        } else {
+          // P3-5：解析失败不静默（记录原因，不激活、不落普通记忆）。
+          flog("/goal 解析失败（不激活、不落普通记忆）", { kind: parsed && parsed.kind, reason: parsed && parsed.reason, sessionID });
+        }
+      } catch (err) {
+        flog("/goal 激活异常（已吞掉）", String(err));
+      }
+      return;
+    }
 
     const opts = await memoryOptions(ctx);
     if (opts.autoConclusion === "on") await maybeSyncOpenCodeConversations(ctx, opts, "opencode-prompt");
@@ -4460,9 +4868,9 @@ function resultText(result) {
       }
       if (parts.length) return parts.join("\n");
     }
-    if (result.output !== undefined) return safeJson(result.output, MAX_TOOL_TEXT + 200);
+    if (result.output !== undefined) return safeJson(result.output, MAX_TEXT);
   }
-  return safeJson(result, MAX_TOOL_TEXT + 200);
+  return safeJson(result, MAX_TEXT);
 }
 
 /** 1.4.3：插件版本（project-meta.json 为唯一来源，package.json 兜底），写入每条记录的 runtime.version。 */
@@ -4488,16 +4896,17 @@ function errorText(error) {
   if (typeof error === "string") return error;
   if (typeof error === "object") {
     const message = typeof error.message === "string" ? error.message : "";
-    const metadata = error.metadata !== undefined ? safeJson(error.metadata, 300) : "";
-    const detail = error.error !== undefined ? safeJson(error.error, 300) : "";
-    return [message, detail, metadata].filter((s) => s && s.length > 0).join(" | ") || safeJson(error, 400);
+    const metadata = error.metadata !== undefined ? safeJson(error.metadata, 900) : "";
+    const detail = error.error !== undefined ? safeJson(error.error, 900) : "";
+    return [message, detail, metadata].filter((s) => s && s.length > 0).join(" | ") || safeJson(error, 900);
   }
-  return safeJson(error, 400);
+  return safeJson(error, 900);
 }
 
 function onToolAfter(ctx, event, skipSet) {
   return (async () => {
     try {
+      void touchPluginRuntimeHost(ctx);
       if (!event) return;
       const tool = String(event.tool || "");
       if (!tool) return;
@@ -4511,7 +4920,13 @@ function onToolAfter(ctx, event, skipSet) {
         flog("execute.after 去重命中", { tool, callID });
         return;
       }
-
+      // 1.6.0 修复轮 F1：完整预算（入参 ≤2000、结果 ≤1500/错误 ≤800、总 ≤4000），成功也写结果；
+      // 工具流水归 A 层 + TTL + tool-log 标签，不进 M 层/不占普通计数。
+      const opts = await memoryOptions(ctx);
+      if (!toolLogEnabled(opts)) {
+        flog("execute.after 跳过：toolLogEnabled=false", tool);
+        return;
+      }
       const status = event.status === "completed" ? "completed" : "error";
       const payload =
         status === "completed" ? resultText(event.result) : errorText(event.error);
@@ -4519,24 +4934,35 @@ function onToolAfter(ctx, event, skipSet) {
         flog("execute.after 跳过（结果为空）", tool);
         return;
       }
-
-      const inputHint = clamp(safeJson(event.input, MAX_INPUT_HINT + 200), MAX_INPUT_HINT);
-      const summaryOnly = status === "completed" && SUMMARY_ONLY_TOOLS.indexOf(tool) >= 0;
-      const text = summaryOnly
-        ? `调用: ${clamp(inputHint, SUMMARY_MAX)}`
-        : `调用: ${inputHint}\n结果: ${clamp(
-            payload,
-            status === "error" ? ERROR_KEEP_MAX : MAX_TOOL_TEXT,
-          )}`;
+      try {
+        const qPid = projectIDOf(ctx);
+        const tkeys = readRecentKeys(await sGet(ctx, toolLogWindowKey(SCOPE_PROJECT, qPid)));
+        const trecs = [];
+        for (const tk of tkeys) {
+          const r = await sGet(ctx, tk);
+          if (r && typeof r === "object") trecs.push(r);
+        }
+        if (countToolLogToday(trecs, { pid: qPid, now: Date.now() }) >= toolLogDailyLimit(opts)) {
+          flog("tool-log 跳过（每日配额已满）", { pid: qPid, limit: toolLogDailyLimit(opts) });
+          return;
+        }
+      } catch {}
+      const inputJson = safeJson(event.input, 12000);
+      const text = formatToolLogText({ input: inputJson, result: payload, status });
+      const ttlDays = toolLogTtlDays(opts);
+      const expiresAt = Date.now() + ttlDays * 86400000;
       await addEntry(ctx, {
         sessionID,
         kind: "tool",
+        priority: 4,
+        ephemeral: true,
+        expiresAt,
+        layer: TOOL_LAYER,
         dedupeKey: callID ? `t:${sessionID}:${callID}` : "",
         title: `${tool} · ${status}`,
         text,
-        tags: [tool, status],
+        tags: [tool, status, TOOL_LOG_TAG],
       });
-      if (summaryOnly) flog("execute.after 只存摘要", tool);
     } catch (err) {
       flog("execute.after 钩子异常（已吞掉）", String(err));
     }
@@ -4545,6 +4971,7 @@ function onToolAfter(ctx, event, skipSet) {
 
 async function onContext(ctx, event) {
   try {
+    void touchPluginRuntimeHost(ctx);
     if (!event) return;
     const hasSystem = Array.isArray(event.system);
     const msgs = Array.isArray(event.messages) ? event.messages : [];
@@ -4638,6 +5065,51 @@ async function onContext(ctx, event) {
         firstClause: firstClause.slice(0, 48),
       });
     }
+    // T306：每轮防复犯块（独立 goalBudgetTokens 槽 ≤200 tokens；不占/不挤 P0 预算，P0 块与 ruleText 原样不动）。
+    let restraintBlockForGoal = null;
+    try {
+      if (hasSystem) {
+        const rb = await buildRestraintForCtx(ctx, sessionID, opts);
+        restraintBlockForGoal = rb;
+        if (rb && rb.text) {
+          const r = applySystemBlock(event.system, "[agent-memory-restraint]", rb.text);
+          if (!r.applied) flog("防复犯块写入 system 失败（跳过）");
+          else flog("防复犯块注入 system（独立 goalBudgetTokens 槽，不占 P0）", { tokens: rb.tokens, included: rb.included, omitted: rb.omitted, overflow: rb.overflow, cap: rb.capTokens, source: rb.source });
+        }
+      }
+    } catch {
+      // 防复犯注入失败不影响 P0 与历史召回
+    }
+    // T402：auto-hook 每轮 /goal 块（≤300 tokens；与防复犯共用独立 goalBudgetTokens 槽；不占/不挤 P0；无活动目标不注入）。
+    // P2-1：预算耗尽/不足时 goalBlock 为空，改写独立 [agent-memory-goal-notice] 提示行（≤40 tokens，不占槽），避免目标消失而用户不知情。
+    try {
+      if (hasSystem) {
+        const gp = await buildGoalForCtx(ctx, opts, restraintBlockForGoal);
+        if (gp && gp.audit) flog("目标块预算告警（审计）", gp.audit);
+        const pcPend = await sGet(ctx, "meta:goal:conflict-pending");
+        const pendingConflict = pcPend && typeof pcPend === "object" && pcPend.event === "goal.conflict.pending" ? pcPend : null;
+        // r3 P2-2：有效用户授权令牌（一次性/2 分钟）→ [agent-memory-goal-auth] 块交模型（用于 MCP memory_goal_* 的 userConfirmToken）。
+        const authTokRec = await sGet(ctx, "meta:goal:user-token");
+        const authToken = authTokRec && typeof authTokRec === "object" && authTokRec.token && !authTokRec.usedAt && Number(authTokRec.expiresAt || 0) > Date.now() ? authTokRec : null;
+        // T403 r3 P3-3：冲突块按“独立槽剩余 = goalBudgetTokens - 防复犯 tokens”渲染（防复犯优先保留，不占/不挤 P0）。
+        const recTokens = restraintBlockForGoal && restraintBlockForGoal.tokens ? restraintBlockForGoal.tokens : 0;
+        const slotLeft = Math.max(0, goalBudgetTokens(opts) - recTokens);
+        const gi = applyGoalInjectionToSystem(event.system, gp, pendingConflict, { maxTokens: Math.min(300, slotLeft), slotLeft, authToken });
+        if (gi.kind === "conflict") {
+          if (!gi.applied) flog("目标冲突待拍板块写入 system 失败（跳过）");
+          else flog("目标冲突待拍板块注入 system（T403：请向用户转述 A–E；按剩余槽渲染，不占 P0）", { tokens: gi.tokens, cap: gi.capTokens, slotLeft, recTokens, slotOverflow: gi.slotOverflow === true, confirmPending: gi.confirmPending === true, existingGoalId: pendingConflict && pendingConflict.existingGoal && pendingConflict.existingGoal.goalId, incomingGoalId: pendingConflict && pendingConflict.incomingGoal && pendingConflict.incomingGoal.goalId, types: pendingConflict && pendingConflict.conflict && pendingConflict.conflict.types });
+        } else if (gi.kind === "goal") {
+          if (!gi.applied) flog("/goal 块写入 system 失败（跳过）");
+          else flog("/goal 块注入 system（T402 独立槽，不占 P0）", { mode: gp.mode, tokens: gp.goalBlock.tokens, cap: gp.goalBlock.capTokens, overflow: gp.goalBlock.overflow, allocationOk: gp.allocation && gp.allocation.ok, active: gp.active });
+        } else if (gi.kind === "notice") {
+          if (!gi.applied) flog("/goal 未注入提示写入 system 失败（跳过）");
+          else flog("/goal 未注入提示写入 system（预算不足显式告警，不占槽）", { tokens: gp.noticeBlock.tokens, warning: gp.warning, tip: gp.tip });
+        }
+        if (gi.authApplied && authToken) flog("用户授权令牌块注入 system（[agent-memory-goal-auth]；一次性/2 分钟；不占 goal/P0 槽）", { action: authToken.actions && authToken.actions.join("/"), goalId: authToken.goalId, expiresAt: authToken.expiresAt });
+      }
+    } catch {
+      // /goal 注入失败不影响 P0/防复犯/历史召回
+    }
     // 1.5.6 C3：P0 skill 索引常驻 system（会话级字节稳定；registry 变更才换文本）。
     try {
       const skillIndexText = activeDataDir ? skillIndexSnapshot(activeDataDir) : "";
@@ -4726,15 +5198,16 @@ async function onContext(ctx, event) {
     }
 
     const records = await loadRecentRecords(ctx, sessionID);
-    if (!records.length) {
+    const toolLogRecords = await loadToolLogRecords(ctx, sessionID).catch(() => []);
+    if (!records.length && !toolLogRecords.length) {
       flog("context 跳过（无记忆条目）");
       if (handoff) await appendConclHandoffOnly(msgs, handoff);
       return;
     }
 
     const now = Date.now();
-    // 重复动作提示：用原始 records（tool/user 不进注入，但要参与统计）
-    const habits = await pickHabitSuggestions(ctx, records, opts).catch(() => []);
+    // 重复动作提示：用原始 records + tool-log 专用窗口（tool/user 不进注入，但要参与统计；1.6.0 F1 后 tool 记录在专用窗口）
+    const habits = await pickHabitSuggestions(ctx, records.concat(toolLogRecords), opts).catch(() => []);
     const habitLines = renderHabitLines(habits);
 
     // 噪音剔除：宿主机摘要块（checkpoint）/ system-reminder / skills 清单不参与召回；
@@ -5549,6 +6022,12 @@ async function setup(ctx) {
       if (!store) store = new JournalStore(join(dataDir, "memory"));
       sharedStores.set(ctx, store);
       sharedDataDirs.set(ctx, dataDir);
+      // T309：运行时宿主登记（version/heartbeat -> dataDir/runtime-hosts.json）+ 启动自检迁移 hook（幂等；标记最新零写；异步不阻塞 setup）。
+      try {
+        const mig = await import(new URL("./engine/migration-runtime.mjs", import.meta.url).href);
+        mig.registerRuntimeHost({ dataDir, host: "opencode-plugin", pid: process.pid, startedAt: Date.now() - Math.round(process.uptime() * 1000), heartbeatAt: Date.now(), pluginPath: fileURLToPath(import.meta.url) });
+        Promise.resolve(mig.startupSelfCheckMigration({ dataDir, projectDir: (ctx.location && ctx.location.directory) || process.cwd(), reason: "startup-hook", wait: false })).catch(() => {});
+      } catch {}
       if (!store.dir) flog("使用插件 journal 库", { base: store.base });
       // 自愈：上次崩溃导致快照损坏/状态不一致时，后台重建（不阻塞启动）
       if (store.needsRepair) {
@@ -5835,6 +6314,9 @@ export const __olmTestHooks = {
   priorityScoreFactor,
   scoreEntry,
   isHostInjectedText,
+  addEntry,
+  captureUserMessages,
+  onToolAfter,
   headKeyOf,
   isDuplicateText,
   injectDecision,
@@ -5864,6 +6346,9 @@ export const __olmTestHooks = {
   ledgerOf,
   injectLedger,
   renderRules,
+  buildRestraintForCtx,
+  buildGoalForCtx,
+  applyGoalInjectionToSystem,
   contextGateConstants: {
     budgetRatio: CONTEXT_BUDGET_RATIO,
     budgetMin: CONTEXT_BUDGET_MIN,

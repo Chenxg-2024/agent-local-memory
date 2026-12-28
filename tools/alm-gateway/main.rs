@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
-struct Config { host: String, port: u16, gui_dir: String, backend_port: u16, data_dir: String, project: String, no_auth: bool, affinity: Option<usize> }
+struct Config { host: String, port: u16, gui_dir: String, backend_port: u16, data_dir: String, project: String, no_auth: bool, affinity: Option<usize>, product_version: String }
 
 #[derive(Default)]
 struct Snapshot { mcp: String, runtime: String, config: String, summary: String, computed_at_ms: Option<u64>, updated: Option<Instant> }
@@ -121,7 +121,7 @@ static INDEX_HTML: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 thread_local! { static RESP_KEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
 fn usage() -> ! {
-    eprintln!("usage: alm-gateway --port <1-65535> [--host 127.0.0.1] --gui-dir <dir> [--backend-port <port>] [--data-dir <dir>] [--project <dir>] [--no-auth]");
+    eprintln!("usage: alm-gateway --port <1-65535> [--host 127.0.0.1] --gui-dir <dir> [--backend-port <port>] [--data-dir <dir>] [--project <dir>] [--product-version <x.y.z>] [--no-auth]");
     std::process::exit(2);
 }
 
@@ -151,6 +151,33 @@ fn get_args() -> Vec<String> {
 #[cfg(not(windows))]
 fn get_args() -> Vec<String> { Vec::new() }
 
+// 1.6.0：/health 与 /api/runtime 的版本不再硬编码，改为 --product-version 或从包内 project-meta.json/runtime.json 读取（避免升级后仍报旧版）。
+fn extract_version_from_json(txt: &str) -> Option<String> {
+    let i = txt.find("\"version\"")?;
+    let rest = &txt[i + 9..];
+    let c = rest.find(':')?;
+    let rest2 = rest[c + 1..].trim_start();
+    if !rest2.starts_with('"') { return None; }
+    let rest3 = &rest2[1..];
+    let end = rest3.find('"')?;
+    let v = &rest3[..end];
+    if v.is_empty() { None } else { Some(v.to_string()) }
+}
+fn detect_version_from_gui_dir(gui_dir: &str) -> String {
+    let mut dir: Option<&Path> = Path::new(gui_dir).parent();
+    for _ in 0..3 {
+        let d = match dir { Some(x) => x, None => break };
+        for name in ["project-meta.json", "runtime.json"] {
+            let p = d.join(name);
+            if let Ok(txt) = fs::read_to_string(&p) {
+                if let Some(v) = extract_version_from_json(&txt) { return v; }
+            }
+        }
+        dir = d.parent();
+    }
+    String::from("0.0.0")
+}
+
 fn parse_args() -> Config {
     let args: Vec<String> = get_args().into_iter().skip(1).collect();
     let mut host = String::new();
@@ -161,6 +188,7 @@ fn parse_args() -> Config {
     let mut project = String::new();
     let mut no_auth = false;
     let mut affinity: Option<usize> = None;
+    let mut product_version = String::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -173,6 +201,7 @@ fn parse_args() -> Config {
             "--data-dir" => data_dir = next(),
             "--project" => project = next(),
             "--no-auth" => no_auth = true,
+            "--product-version" => product_version = next(),
             "--affinity" => {
                 let v = next();
                 affinity = usize::from_str_radix(v.trim_start_matches("0x"), 16).ok();
@@ -187,7 +216,8 @@ fn parse_args() -> Config {
     if !(host == "127.0.0.1" || host == "localhost" || host == "::1") { eprintln!("alm-gateway: loopback host only"); std::process::exit(2); }
     let port = match port { Some(p) => p, None => usage() };
     if gui_dir.is_empty() { usage(); }
-    Config { host, port, gui_dir, backend_port, data_dir, project, no_auth, affinity }
+    if product_version.is_empty() { product_version = detect_version_from_gui_dir(&gui_dir); }
+    Config { host, port, gui_dir, backend_port, data_dir, project, no_auth, affinity, product_version }
 }
 
 #[cfg(windows)]
@@ -472,8 +502,8 @@ fn handle(mut stream: TcpStream, cfg: Config, snap: Arc<RwLock<Snapshot>>, curre
             let age = if has { snapshot_age_ms(&s) } else { 999999 };
             (age, has && age <= 2000)
         };
-        let body = format!("{{\"ok\":true,\"name\":\"agent-memory\",\"version\":\"1.5.14\",\"server\":\"rust\",\"executor\":\"rust\",\"auth\":{},\"port\":{},\"pid\":{},\"backend\":{{\"reachable\":{},\"stateAgeMs\":{}}}}}",
-            if cfg.no_auth { "false" } else { "true" }, listen_port, std::process::id(), if backend_ok { "true" } else { "false" }, age);
+        let body = format!("{{\"ok\":true,\"name\":\"agent-memory\",\"version\":\"{}\",\"server\":\"rust\",\"executor\":\"rust\",\"auth\":{},\"port\":{},\"pid\":{},\"backend\":{{\"reachable\":{},\"stateAgeMs\":{}}}}}",
+            cfg.product_version, if cfg.no_auth { "false" } else { "true" }, listen_port, std::process::id(), if backend_ok { "true" } else { "false" }, age);
         RESP_KEEP.with(|c| c.set(client_keep));
         respond(&mut stream, 200, "application/json; charset=utf-8", body.as_bytes(), "");
         if client_keep { continue; }
@@ -494,7 +524,7 @@ fn handle(mut stream: TcpStream, cfg: Config, snap: Arc<RwLock<Snapshot>>, curre
         return;
     }
     if method == "GET" && path == "/api/runtime" {
-        let (body, age, cta) = { let s = snap.read().unwrap(); (if s.runtime.is_empty() { r#"{"ok":true,"version":"1.5.14","server":"rust"}"#.to_string() } else { s.runtime.clone() }, snapshot_age_ms(&s), s.computed_at_ms) };
+        let (body, age, cta) = { let s = snap.read().unwrap(); (if s.runtime.is_empty() { format!("{{\"ok\":true,\"version\":\"{}\",\"server\":\"rust\"}}", cfg.product_version) } else { s.runtime.clone() }, snapshot_age_ms(&s), s.computed_at_ms) };
         RESP_KEEP.with(|c| c.set(client_keep));
         respond(&mut stream, 200, "application/json; charset=utf-8", body.as_bytes(), &age_headers(age, cta));
         if client_keep { continue; }

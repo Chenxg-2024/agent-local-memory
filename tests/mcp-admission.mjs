@@ -203,7 +203,7 @@ try {
   if (ready) {
     const org = { origin: "http://127.0.0.1:" + gport };
     const caps = await req(gport, "/api/mcp-plugins/capabilities");
-    check("HTTP capabilities 返回 v1.5/productVersion 1.5.14", caps.status === 200 && caps.json && caps.json.standardVersion === "1.5" && caps.json.productVersion === "1.5.14" && Array.isArray(caps.json.standardFeatures) && caps.json.standardFeatures.includes("standard-compliance-admission"));
+    check("HTTP capabilities 返回 v1.5/productVersion 1.5.14", caps.status === 200 && caps.json && caps.json.standardVersion === "1.5" && caps.json.productVersion === "1.6.0" && Array.isArray(caps.json.standardFeatures) && caps.json.standardFeatures.includes("standard-compliance-admission"));
     const val = await req(gport, "/api/mcp-plugins/validate", "POST", JSON.stringify({ path: src, profile: "local" }), org);
     check("POST validate 静态报告", val.status === 200 && val.json && val.json.ok === true && /^[a-f0-9]{64}$/.test(val.json.manifestHash), JSON.stringify({ s: val.status, b: val.json && val.json.blockers }));
     const admNo = await req(gport, "/api/mcp-plugins/admit", "POST", JSON.stringify({ id, profile: "local" }), org);

@@ -83,7 +83,7 @@ try {
   const state = await call("POST", "/api/memories", { text: "当前进度 60%，下一步待拍板", kind: "note" });
   check("用户写进度/待办不拦截", state.status === 200 && state.json.ok === true, JSON.stringify(state.json));
 
-  const asset = await call("POST", "/api/memories", { text: "C:/work/Desktop/report.pdf 是本轮资产路径", kind: "note" });
+  const asset = await call("POST", "/api/memories", { text: "<local-path> 是本轮资产路径", kind: "note" });
   check("用户写资产路径不拦截", asset.status === 200 && asset.json.ok === true, JSON.stringify(asset.json));
 
   // 1.5.13：GUI 手动新增/编辑设 P0/P1 危险操作二次确认 + 冲突检查（T101）

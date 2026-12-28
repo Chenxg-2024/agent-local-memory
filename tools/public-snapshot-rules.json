@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "skip": ["docs", "history", "output", "trash", ".test-sandbox", ".git", "node_modules", "logs", "models", "runtime", "backups", "backup", "manifest.json"],
+  "policyFile": "../../docs/spec-kit/specs/008-1.6.0-fixed-r2/public-snapshot-policy.json",
+  "textExtensions": [".md", ".txt", ".json", ".mjs", ".js", ".cjs", ".ts", ".tsx", ".py", ".yml", ".yaml", ".toml", ".ps1", ".sh", ".cmd", ".bat", ".html", ".css", ".rs", ".xml"],
+  "replacements": [],
+  "redactLocalPaths": true
+}

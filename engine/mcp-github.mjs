@@ -27,9 +27,18 @@ export function parseRepo(input) {
   return { owner: m[1], repo: m[2], full: m[1] + "/" + m[2] };
 }
 
-export function isAllowedRepo(input) {
+export function isAllowedRepo(input, allowed = ALLOWED_REPOS) {
   try {
-    return ALLOWED_REPOS.includes(parseRepo(input).full.toLowerCase());
+    const list = (Array.isArray(allowed) && allowed.length ? allowed : ALLOWED_REPOS)
+      .map((x) => {
+        try {
+          return parseRepo(x).full.toLowerCase();
+        } catch {
+          return "";
+        }
+      })
+      .filter(Boolean);
+    return list.includes(parseRepo(input).full.toLowerCase());
   } catch {
     return false;
   }
@@ -121,7 +130,7 @@ export function selectReleaseSource(release) {
 
 export async function fetchLatestRelease(repoInput, options = {}) {
   const parsed = parseRepo(repoInput);
-  if (!isAllowedRepo(parsed.full)) throw ghError("repo-not-allowed", "仓库不在白名单：" + parsed.full);
+  if (!isAllowedRepo(parsed.full, options.allowedRepos)) throw ghError("repo-not-allowed", "仓库不在白名单：" + parsed.full);
   const fetchImpl = options.fetchImpl || fetch;
   const now = Date.now();
   const key = parsed.full.toLowerCase();

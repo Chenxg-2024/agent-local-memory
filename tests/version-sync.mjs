@@ -33,10 +33,15 @@ const skill = readFileSync(join(root, "skills/agent-local-memory-journal/SKILL.m
 const sfm = skill.match(/^version:\s*(.+)$/m);
 check("主 SKILL frontmatter 一致", !!sfm && sfm[1].trim() === version, sfm ? sfm[1].trim() : "缺失");
 
-const localSkill = readFileSync(join(root, "skills/local-memory/SKILL.md"), "utf8");
-const lfm = localSkill.match(/^version:\s*(.+)$/m);
-const lfmValue = lfm ? lfm[1].trim().replace(/^["']|["']$/g, "") : "";
-check("local-memory SKILL frontmatter 一致", !!lfm && lfmValue === version, lfmValue || "缺失");
+const projectBlueprintSkill = readFileSync(join(root, "skills/project-blueprint/SKILL.md"), "utf8");
+const pbfm = projectBlueprintSkill.match(/^version:\s*(.+)$/m);
+const pbfmValue = pbfm ? pbfm[1].trim().replace(/^["']|["']$/g, "") : "";
+check("project-blueprint SKILL frontmatter 一致", !!pbfm && pbfmValue === version, pbfmValue || "缺失");
+for (const extra of ["mermaid-flowchart-standard", "start-work-constraint"]) {
+  const txt = readFileSync(join(root, "skills", extra, "SKILL.md"), "utf8");
+  const m = txt.match(/^version:\s*(.+)$/m);
+  check(extra + " SKILL frontmatter 一致", !!m && m[1].trim().replace(/^["']|["']$/g, "") === version, m ? m[1].trim() : "缺失");
+}
 
 const html = readFileSync(join(root, "gui/index.html"), "utf8");
 check("GUI 使用版本占位符而非硬编码", html.includes("__ALM_VERSION__") && !/v?\d+\.\d+\.\d+ · 管理界面/.test(html));

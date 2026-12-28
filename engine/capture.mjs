@@ -40,7 +40,7 @@ export function evidenceOf(text, mode = "balanced") {
 }
 
 /** 捕获一轮：写 P6 索引 + P5 摘要/证据。 */
-export async function captureTurn(mem, { text, sessionID = "", turn = 0, source = "capture" } = {}) {
+export async function captureTurn(mem, { text, sessionID = "", turn = 0, source = "capture", v7Bridge = null, projectId = "", projectDir = "" } = {}) {
   const raw = String(text || "").trim();
   if (!raw) return { ok: false, reason: "empty" };
   if (raw.length < 24 || NOISE_RE.test(raw) || TOOL_RE.test(raw)) {
@@ -48,6 +48,9 @@ export async function captureTurn(mem, { text, sessionID = "", turn = 0, source 
   }
   const score = qualityScore(raw);
   if (score < 3) return { ok: false, reason: "low-score", score };
+  if (v7Bridge && typeof v7Bridge.captureTurn === "function") {
+    return await v7Bridge.captureTurn({ text: raw, sessionID, turn, source, mem, projectId: projectId || (mem && mem.pid) || "legacy-default", projectDir });
+  }
   const hash = textHash(raw);
   const p6 = await mem.add({
     text: `[P6 索引] session=${sessionID || "-"} turn=${turn} hash=${hash}`,

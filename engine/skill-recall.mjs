@@ -199,7 +199,7 @@ export function renderSkillCard(hit) {
   return [
     `[skill] ${s.name} (P${s.level}) — ${summary}`,
     `触发：${triggers}`,
-    `加载：skill(name="${s.name}") 或 memory skill show ${s.name}`,
+    `按需读取：memory_skill_read(name="${s.name}")（MCP）；CLI：memory skill show ${s.name}`,
   ].join("\n");
 }
 
@@ -381,4 +381,51 @@ export function writeSkillIndexFiles(dataDir, { projectId } = {}) {
     out.push(projectFile);
   }
   return { ok: true, files: out };
+}
+
+const callableCache = new Map();
+
+/** 1.6.0 F3：本地可调用自检——recall（按自身触发词/描述可被召回）+ get（active 可取正文）；60s 缓存，仅作 UI 徽章/验收自检。 */
+export function skillLocalCallable(dataDir, item, { projectId } = {}) {
+  if (!item || typeof item !== "object") return { recall: false, get: false, ok: false };
+  const cacheKey = [dataDir, item.id, item.updatedAt || "", item.bodySha || "", item.level, item.scope, item.projectId || "", projectId || ""].join("|");
+  const cached = callableCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < 60000) return cached.value;
+  let get = false;
+  let recall = false;
+  try {
+    const got = skillGet(dataDir, item.name, { projectId: item.scope === "project" ? item.projectId || projectId : undefined });
+    get = !!(got && got.ok === true && got.name === item.name);
+  } catch {}
+  try {
+    // P2-5：probe 不含技能名（避免恒真）；要求命中且至少两个非 name 信号（如 trigger+desc / trigger+exact）。
+    const probe = [item.whenToUse || "", item.description || "", ...(Array.isArray(item.triggers) ? item.triggers : [])]
+      .filter((x) => typeof x === "string" && x.trim())
+      .join(" ");
+    const hits = recallSkills(dataDir, probe, {
+      projectId: item.scope === "project" ? item.projectId || projectId : projectId || undefined,
+      limit: 20,
+      includeP2: true,
+    });
+    const hit = hits.find((h) => h.skill && (h.skill.id === item.id || h.skill.name === item.name));
+    const nonName = hit && Array.isArray(hit.signals) ? hit.signals.filter((x) => x !== "name") : [];
+    recall = !!hit && nonName.length >= 2;
+  } catch {}
+  const value = { recall, get, ok: recall && get };
+  if (callableCache.size > 500) {
+    for (const k of [...callableCache.keys()].slice(0, 100)) callableCache.delete(k);
+  }
+  callableCache.set(cacheKey, { at: Date.now(), value });
+  return value;
+}
+
+/** 1.6.0 F3：卡片短摘要（≤120 字，优先 whenToUse）。 */
+export function skillCardSummary(item) {
+  return String((item && (item.whenToUse || item.description)) || "").replace(/\s+/g, " ").trim().slice(0, CARD_SUMMARY_CHARS);
+}
+
+/** 1.6.0 F3：调用模式——P0 全局 active=常驻索引（每轮注入）；P1/P2=按需调用。 */
+export function skillCallMode(item) {
+  if (item && Number(item.level) === 0 && item.status === "active" && (item.scope || "global") === "global") return "resident";
+  return "on-demand";
 }

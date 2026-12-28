@@ -1,5 +1,5 @@
-// 统一 tar 调用：优先 Windows 自带 C:\Windows\System32\tar.exe（bsdtar），
-// 避免 PATH 里 Git/MSYS 的 GNU tar 把 C:\... 当成“远端主机 C”而报
+// 统一 tar 调用：优先 Windows 自带 <local-path>
+// 避免 PATH 里 Git/MSYS 的 GNU tar 把 <local-path> 当成“远端主机 C”而报
 // "Cannot connect to C: resolve failed"。
 import { existsSync } from "node:fs";
 import { join } from "node:path";

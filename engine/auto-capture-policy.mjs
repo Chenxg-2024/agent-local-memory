@@ -116,3 +116,55 @@ export function countAutoConclusionTodayInStore(store, { pid, now = Date.now() }
   if (!store || !store.map || typeof store.map.values !== "function") return 0;
   return countAutoConclusionToday(store.map.values(), { pid, now });
 }
+
+// 1.6.0 修复轮 F2：宿主注入/goal 续跑提示判定（共享唯一口径；插件 local-memory.ts、清理脚本与测试共用）。
+// 根因：原实现只在 local-memory.ts 用固定开头正则，漏掉 "Continue working toward the active goal." 与中段 <untrusted_objective>。
+const HOST_INJECTED_PATTERNS = [
+  /^Continue working toward the active goal/i,
+  /<untrusted_objective>/i,
+  /^A goal is now active/i,
+  /^<system-update>/i,
+  /^<skill_content\b/i,
+  /^<conversation-checkpoint>/i,
+  /^<background-result/i,
+  /^The objective below is/i,
+  /^Take the next concrete step/i,
+  /^If you are blocked and need something only the user can provide/i,
+  /The user resumed the goal/i,
+  /^\[Synthetic context\]/i,
+  /^<memory source=/i,
+  /^\[agent-memory-context\]/i,
+  /shell id="sh_/i,
+  /state="completed" command=/i,
+];
+
+// T401：goal-host 共享识别特征（与 goal-parser 共用；宿主包装的 /goal 块可解析但不得自动捕获入普通记忆；用户直接 /goal 不在此列）。
+export const GOAL_HOST_WRAPPER_TAGS = Object.freeze({
+  opencode: "opencode_goal",
+  codex: "codex_goal",
+  workbuddy: "workbuddy_goal",
+  pi: "pi_goal",
+  loomy: "loomy_goal",
+  hermes: "hermes_goal",
+});
+// 不锚定：宿主包装块位于正文中段（前有引导语）也必须被自动捕获过滤；用户直接 /goal 不在匹配内。
+export const GOAL_HOST_BLOCK_RE = /\[goal-host\b|\[\/goal-host\]|<\s*\/?\s*(?:active_goal|opencode_goal|codex_goal|workbuddy_goal|pi_goal|loomy_goal|hermes_goal)\b/i;
+export function isGoalCommandText(text) {
+  return /^\s*\/goal(?:\s|$)/.test(String(text == null ? "" : text));
+}
+export function isGoalHostBlockText(text) {
+  const t = String(text == null ? "" : text).trim();
+  return !!t && GOAL_HOST_BLOCK_RE.test(t);
+}
+
+export function hostInjectedReason(text) {
+  const t = String(text || "").trim();
+  if (!t) return "";
+  for (const re of HOST_INJECTED_PATTERNS) if (re.test(t)) return String(re);
+  if (isGoalHostBlockText(t)) return "goal-host-wrapper";
+  return "";
+}
+
+export function isHostInjectedText(text) {
+  return hostInjectedReason(text) !== "";
+}

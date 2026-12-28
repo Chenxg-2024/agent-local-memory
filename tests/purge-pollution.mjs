@@ -25,7 +25,7 @@ await store.ensureLoaded();
 await store.transaction((tx) => {
   tx.set("mem:0001-001-bad001", { v: 2, id: "mem:0001-001-bad001", ts: 1, projectID: "4fd89e3cd04010b4", scope: "project", kind: "note", title: "批量填充条目 0", text: "批量填充条目 0，用于验证 meta:recent 的容量治理与最旧条目回收" });
   tx.set("mem:0001-002-bad002", { v: 2, id: "mem:0001-002-bad002", ts: 2, projectID: "4fd89e3cd04010b4", scope: "project", kind: "fact", title: "存储前缀", text: "local-memory 插件约定：存储前缀使用 mem2，跨会话也不变" });
-  tx.set("mem:t_ses_test0001_call_edit_1", { v: 2, id: "mem:t_ses_test0001_call_edit_1", ts: 3, projectID: "4fd89e3cd04010b4", scope: "project", kind: "tool", title: "edit", text: "调用: {\"filePath\":\"C:/x.ts\"}" });
+  tx.set("mem:t_ses_test0001_call_edit_1", { v: 2, id: "mem:t_ses_test0001_call_edit_1", ts: 3, projectID: "4fd89e3cd04010b4", scope: "project", kind: "tool", title: "edit", text: "调用: {\"filePath\":\"<local-path>"}" });
   tx.set("mem:0001-003-cf001", { v: 2, id: "mem:0001-003-cf001", ts: 4, projectID: "proj_F", scope: "project", kind: "fact", title: "部署口径", text: "部署口径：生产环境只允许走 CI，禁止手推" });
   tx.set("vec:mem:0001-001-bad001", { dim: 4, vec: [1, 0, 0, 0] });
   tx.set("mem:0001-010-good01", { v: 2, id: "mem:0001-010-good01", ts: 10, projectID: "abcd1234abcd1234", scope: "project", kind: "note", title: "真实笔记", text: "真实项目笔记：这个项目要保留" });

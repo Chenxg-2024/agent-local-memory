@@ -14,9 +14,11 @@ import {
   realpathSync,
   openSync,
   closeSync,
+  readSync,
 } from "node:fs";
 import { join, basename, dirname, relative } from "node:path";
 import { tmpdir } from "node:os";
+import { Worker } from "node:worker_threads";
 import { resolveDataDir } from "./paths.mjs";
 import {
   SWEEP_DEFAULTS,
@@ -574,6 +576,8 @@ export function runSweep({ dataDir, mode = "deep", dryRun = false, now = Date.no
     }
 
     // 5) 历史无主白名单（深扫，系统 temp 顶层，超 3 天；osTmp=false 可隔离测试）。
+    // 1.6.0 修复轮 F9（P2-3）：目录先用 latestMtimeMs 快速判定（受 maxDeepFiles 限制）；截断/读取错误/未超期直接跳过，
+    // 不再对超大目录做全量 treeSize（曾因系统 temp 遗留大目录使 deep 清理持锁 >30s，测试轮询超时）。
     if (mode === "deep" && osTmp) {
       stats.roots.push("os-tmp");
       const cutoff = now - 3 * 86400000;
@@ -590,19 +594,15 @@ export function runSweep({ dataDir, mode = "deep", dryRun = false, now = Date.no
           stats.skipped++;
           continue;
         }
-        let size;
         let last;
         let truncated = false;
         let mErr = 0;
         if (e.isDirectory()) {
-          const sz = treeSize(target);
-          size = sz;
           const m = latestMtimeMs(target, { maxFiles: cfg.maxDeepFiles });
           last = m.maxMtimeMs;
           truncated = m.truncated;
           mErr = m.errors;
         } else {
-          size = { bytes: st.size, files: 1 };
           last = st.mtimeMs;
         }
         if (truncated || mErr > 0) {
@@ -610,6 +610,7 @@ export function runSweep({ dataDir, mode = "deep", dryRun = false, now = Date.no
           continue;
         }
         if (last === null || last === 0 || last > cutoff) continue;
+        const size = e.isDirectory() ? treeSize(target) : { bytes: st.size, files: 1 };
         add("legacy", target, osTmp, size.bytes, size.files);
       }
     }
@@ -717,6 +718,7 @@ export function runSweep({ dataDir, mode = "deep", dryRun = false, now = Date.no
     roots: stats.roots,
   });
 
+  invalidateSweepSizesCache(p.dataDir);
   return stats;
 }
 
@@ -734,12 +736,206 @@ export function sweepStatus(dataDir) {
     sizes,
     config: readSweepConfig(p.dataDir).config,
     auditTail: readAuditTail(p.audit, 20),
+    sizesComputedAt: new Date().toISOString(),
+    sizesApprox: false,
+    refreshing: false,
+  };
+}
+
+// ---------- 1.6.0 F7：快速状态（同步近似 + worker 后台精确统计 + 60s 缓存） ----------
+export const SWEEP_SIZES_TTL_MS = 60 * 1000;
+export const SWEEP_SIZES_FALLBACK_TTL_MS = 5 * 1000;
+export const SWEEP_SIZES_APPROX_MAX_ENTRIES = 2000;
+const sizesCache = new Map();
+const sizesFlight = new Map();
+
+function sweepSizeDirs(p) {
+  return { tmp: p.tmp, trash: p.trash, logs: p.logs, hooks: p.hooks };
+}
+
+/** 快速近似：depth 1 + 最多 maxEntries 条目（只统计根与一级子目录内的普通文件；超限标记 truncated）。 */
+export function approxTreeSize(dir, { maxEntries = SWEEP_SIZES_APPROX_MAX_ENTRIES } = {}) {
+  let bytes = 0;
+  let files = 0;
+  let count = 0;
+  let truncated = false;
+  const stack = [{ d: dir, depth: 0 }];
+  while (stack.length && !truncated) {
+    const { d, depth } = stack.pop();
+    let list = [];
+    try {
+      list = readdirSync(d, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of list) {
+      if (count >= maxEntries) {
+        truncated = true;
+        break;
+      }
+      count++;
+      const p = join(d, e.name);
+      try {
+        if (e.isSymbolicLink()) continue;
+        if (e.isDirectory()) {
+          if (depth < 1) stack.push({ d: p, depth: depth + 1 });
+        } else if (e.isFile()) {
+          bytes += statSync(p).size;
+          files++;
+        }
+      } catch {}
+    }
+  }
+  return { bytes, files, approx: true, ...(truncated ? { truncated: true } : {}) };
+}
+
+function approxSizes(dirs, opts = {}) {
+  const sizes = {};
+  for (const [key, dir] of Object.entries(dirs || {})) {
+    const r = approxTreeSize(dir, opts);
+    sizes[key] = { bytes: r.bytes, files: r.files, approx: true, ...(r.truncated ? { truncated: true } : {}) };
+  }
+  return sizes;
+}
+
+export function invalidateSweepSizesCache(dataDir) {
+  if (dataDir) sizesCache.delete(sweepPaths(dataDir).dataDir);
+  else sizesCache.clear();
+}
+
+export function isSweepSizesRefreshing(dataDir) {
+  return sizesFlight.has(sweepPaths(dataDir).dataDir);
+}
+
+/** 后台精确统计（worker_threads）：成功写缓存（60s TTL）；失败/超时写近似结果（fallback:true）不抛错。 */
+export function refreshSweepSizes(dataDir, options = {}) {
+  const p = sweepPaths(dataDir);
+  const key = p.dataDir;
+  if (sizesFlight.has(key)) return sizesFlight.get(key);
+  const dirs = sweepSizeDirs(p);
+  const workerUrl = options.workerUrl || new URL("./sweep-size-worker.mjs", import.meta.url);
+  const timeoutMs = Math.max(1000, Number(options.timeoutMs) || 30000);
+  const fallback = (error) => ({
+    sizes: approxSizes(dirs, { maxEntries: Number(options.approxMaxEntries) || SWEEP_SIZES_APPROX_MAX_ENTRIES }),
+    at: Date.now(),
+    computedAt: new Date().toISOString(),
+    approx: true,
+    fallback: true,
+    error: String(error || "worker failed"),
+  });
+  let resolveJob;
+  const job = new Promise((res) => {
+    resolveJob = res;
+  });
+  // 先占位 flight 再启动 worker：若 new Worker 同步抛错/同步 finish，finish 可正确清理占位（避免 flight 残留导致 refreshing 永远 true）。
+  sizesFlight.set(key, job);
+  let done = false;
+  let worker = null;
+  let timer = null;
+  const finish = (entry) => {
+    if (done) return;
+    done = true;
+    if (timer) clearTimeout(timer);
+    try {
+      if (worker) worker.terminate().catch(() => {});
+    } catch {}
+    sizesCache.set(key, entry);
+    if (sizesFlight.get(key) === job) sizesFlight.delete(key);
+    resolveJob(entry);
+  };
+  timer = setTimeout(() => finish(fallback("timeout")), timeoutMs);
+  try {
+    worker = new Worker(workerUrl, { workerData: { dirs } });
+    worker.once("message", (m) => {
+      if (m && m.ok && m.sizes) {
+        finish({ sizes: m.sizes, at: Date.now(), computedAt: new Date().toISOString(), approx: false, fallback: false });
+      } else {
+        finish(fallback((m && m.error) || "worker error"));
+      }
+    });
+    worker.once("error", (e) => finish(fallback((e && e.message) || e)));
+    worker.once("exit", (code) => {
+      if (!done && code !== 0) finish(fallback("worker exit " + code));
+    });
+  } catch (e) {
+    finish(fallback((e && e.message) || e));
+  }
+  return job;
+}
+
+/**
+ * 快速状态（无阻塞）：缓存 60s 命中直接返回；否则立即返回近似（sizesApprox:true, refreshing:true）并后台启动 worker 刷新。
+ * options: { refresh:true 跳过缓存, ttlMs, workerUrl, timeoutMs, approxMaxEntries }。
+ */
+export function sweepStatusFast(dataDir, options = {}) {
+  const p = sweepPaths(dataDir);
+  const key = p.dataDir;
+  const dirs = sweepSizeDirs(p);
+  const state = readJson(p.state, {});
+  const config = readSweepConfig(p.dataDir).config;
+  const auditTail = readAuditTail(p.audit, 20);
+  const now = Date.now();
+  const ttl = Number.isFinite(Number(options.ttlMs)) ? Number(options.ttlMs) : SWEEP_SIZES_TTL_MS;
+  const refresh = options.refresh === true;
+  const cached = sizesCache.get(key);
+  // P2-1：worker 失败回退的近似缓存只用短 TTL（默认 5s），到期后自动重试；精确缓存沿用 60s。
+  const fallbackTtl = Number.isFinite(Number(options.fallbackTtlMs)) ? Number(options.fallbackTtlMs) : SWEEP_SIZES_FALLBACK_TTL_MS;
+  const effTtl = cached && cached.fallback === true ? Math.min(ttl, fallbackTtl) : ttl;
+  let sizes;
+  let sizesComputedAt;
+  let sizesApprox;
+  let sizesFallback = false;
+  let sizesError = "";
+  let refreshing;
+  if (cached && !refresh && now - cached.at < effTtl) {
+    sizes = cached.sizes;
+    sizesComputedAt = cached.computedAt;
+    sizesApprox = cached.approx === true;
+    sizesFallback = cached.fallback === true;
+    sizesError = cached.error || "";
+    refreshing = sizesFlight.has(key);
+  } else {
+    sizes = approxSizes(dirs, { maxEntries: Number(options.approxMaxEntries) || SWEEP_SIZES_APPROX_MAX_ENTRIES });
+    sizesComputedAt = new Date(now).toISOString();
+    sizesApprox = true;
+    if (!sizesFlight.has(key)) refreshSweepSizes(p.dataDir, options).catch(() => {});
+    refreshing = true;
+  }
+  return {
+    ok: true,
+    dataDir: p.dataDir,
+    state,
+    sizes,
+    config,
+    auditTail,
+    sizesComputedAt,
+    sizesApprox,
+    refreshing,
+    ...(sizesFallback ? { sizesFallback: true, sizesError } : {}),
   };
 }
 
 function readAuditTail(file, limit) {
   try {
-    const lines = readFileSync(file, "utf8").trim().split(/\r?\n/).filter(Boolean);
+    // F7：大审计文件只读末尾 256KB（避免每次 status 全量读入拖慢 warm 响应）。
+    const st = statSync(file);
+    const maxBytes = 256 * 1024;
+    let text = "";
+    if (st.size > maxBytes) {
+      const fd = openSync(file, "r");
+      try {
+        const buf = new Uint8Array(maxBytes);
+        const n = readSync(fd, buf, 0, maxBytes, st.size - maxBytes);
+        text = new TextDecoder("utf-8").decode(buf.subarray(0, n));
+        const nl = text.indexOf("\n");
+        if (nl >= 0) text = text.slice(nl + 1);
+      } finally {
+        closeSync(fd);
+      }
+    } else {
+      text = readFileSync(file, "utf8");
+    }
+    const lines = text.trim().split(/\r?\n/).filter(Boolean);
     return lines
       .slice(-limit)
       .map((l) => {

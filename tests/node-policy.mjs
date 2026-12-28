@@ -16,17 +16,17 @@ check("Node 22.4 不支持", !isSupportedNodeVersion("22.4.9"));
 check("Node 22.5 支持", isSupportedNodeVersion("22.5.0"));
 check("Node 24 支持", isSupportedNodeVersion("v24.21.0"));
 
-const sys = chooseNodeMode({ systemPath: "C:/node.exe", systemVersion: "24.1.0", bundledExists: true });
-check("系统可用选 system", sys.mode === "system" && sys.nodePath === "C:/node.exe", JSON.stringify(sys));
-const old = chooseNodeMode({ systemPath: "C:/node.exe", systemVersion: "22.4.0", bundledExists: true });
+const sys = chooseNodeMode({ systemPath: "<local-path>", systemVersion: "24.1.0", bundledExists: true });
+check("系统可用选 system", sys.mode === "system" && sys.nodePath === "<local-path>", JSON.stringify(sys));
+const old = chooseNodeMode({ systemPath: "<local-path>", systemVersion: "22.4.0", bundledExists: true });
 check("系统过旧回退 bundled", old.mode === "bundled", JSON.stringify(old));
-const force = chooseNodeMode({ systemPath: "C:/node.exe", systemVersion: "24.1.0", bundledExists: true, forceBundled: true });
+const force = chooseNodeMode({ systemPath: "<local-path>", systemVersion: "24.1.0", bundledExists: true, forceBundled: true });
 check("强制包内", force.mode === "bundled", JSON.stringify(force));
 const none = chooseNodeMode({ systemPath: "", systemVersion: "", bundledExists: false });
 check("两者皆无 -> none", none.mode === "none", JSON.stringify(none));
 
-check("marker 合法", validateSystemNodeMarker({ mode: "system", path: "C:/node.exe", version: "24.1.0" }).ok === true);
-check("marker 旧版本拒绝", validateSystemNodeMarker({ mode: "system", path: "C:/node.exe", version: "20.0.0" }).ok === false);
+check("marker 合法", validateSystemNodeMarker({ mode: "system", path: "<local-path>", version: "24.1.0" }).ok === true);
+check("marker 旧版本拒绝", validateSystemNodeMarker({ mode: "system", path: "<local-path>", version: "20.0.0" }).ok === false);
 
 const manifest = JSON.parse(read("tools/install-manifest.json"));
 check("manifest packageChecks 含 node.exe", (manifest.packageChecks || []).includes("runtime/win32-x64/node.exe"));

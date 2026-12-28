@@ -211,6 +211,14 @@ if (!RUNTIME_MODE) {
     .slice(0, 4)
     .join(" | ");
   check("PowerShell 静态变量/语法检查", psv.status === 0, "exit=" + psv.status + (psv.status === 0 ? "" : psvBad ? " :: " + psvBad : ""));
+  // 1.5.14-fixed r3（U-38）：脚本静态规则集（禁 PS5.1 BOM 写入 / Ask-CloseHost 条件 / change-gate 全量参数）。
+  const stat = spawnSync(process.execPath, [join(W, "tools", "check-static-rules.mjs")], { cwd: W, encoding: "utf8", timeout: 180000 });
+  const statBad = String(stat.stdout || "")
+    .split(/\r?\n/)
+    .filter((l) => /FAIL/.test(l))
+    .slice(0, 4)
+    .join(" | ");
+  check("脚本静态规则集（U-38）", stat.status === 0, "exit=" + stat.status + (stat.status === 0 ? "" : statBad ? " :: " + statBad : ""));
 }
 
 // 4) 文档数字（源码仓严格；包内校验包内 REVIEW；运行时跳过源码仓文档）

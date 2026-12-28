@@ -59,6 +59,15 @@ try {
     now: Date.now() + 4 * 86400000,
     projects: [proj],
   });
+  // 1.6.0 修复轮 F9（P2-3）：engineDeep 用未来 now 触发 trash 过期，会把 state.lastDeepAt 写成 4 天后；
+  // GUI 启动时 deepSweepDue 会把它当“跨日”自动 spawn 无 projects 的 deep 子进程，与下面带 projects 的排队抢锁（偶发 30s 超时）。
+  // 这里把 state 的 lastDeepAt/lastRun 归一为当前时间（模拟“今天已深扫过”），GUI 启动不再自动 spawn。
+  const statePath = join(data, "tmp", "cleanup", "state.json");
+  const st0 = JSON.parse(readFileSync(statePath, "utf8"));
+  const nowIso = new Date().toISOString();
+  st0.lastDeepAt = nowIso;
+  st0.lastRun = nowIso;
+  writeFileSync(statePath, JSON.stringify(st0, null, 2) + "\n", "utf8");
   check(
     "deep 引擎删除过期 trash",
     engineDeep.ok === true && !existsSync(trashEntry),
@@ -154,10 +163,19 @@ try {
   );
 
   let deepState = null;
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 300; i++) {
     const s = await api("/api/sweep/status");
     deepState = s.body.state || null;
-    if (deepState && deepState.lastMode === "deep" && Date.parse(deepState.lastDeepAt || "") >= beforeDeep) break;
+    // 1.6.0 修复轮 F9（P2-3）：必须等到“带 projects 的 deep”写回（同时含 lastMode/lastDeepAt/lastProjects），
+    // 避免读到其它清理（fast 或自动 deep）的旧 state 误判通过/失败。
+    if (
+      deepState &&
+      deepState.lastMode === "deep" &&
+      Date.parse(deepState.lastDeepAt || "") >= beforeDeep &&
+      Array.isArray(deepState.lastProjects) &&
+      deepState.lastProjects.some((p) => String(p).includes("am-sweepgui"))
+    )
+      break;
     await wait(100);
   }
   check(

@@ -58,7 +58,13 @@ const init = await rpc("initialize", { protocolVersion: "2024-11-05", capabiliti
 check("initialize 握手", init.result && init.result.serverInfo.name === "agent-memory", JSON.stringify(init.result && init.result.serverInfo));
 
 const list = await rpc("tools/list", {}, 2);
-check("tools/list 10 个工具（含 memory_handoff）", list.result && list.result.tools.length === 10 && list.result.tools.some((t) => t.name === "memory_handoff"), list.result && String(list.result.tools.length));
+check(
+  "tools/list 18 个工具（含 memory_handoff / memory_skill_recall / memory_skill_read / memory_goal_get / ask / complete / cancel / reopen / resume）",
+  list.result &&
+    list.result.tools.length === 18 &&
+    ["memory_handoff", "memory_skill_recall", "memory_skill_read", "memory_goal_get", "memory_goal_ask", "memory_goal_complete", "memory_goal_cancel", "memory_goal_reopen", "memory_goal_resume"].every((n) => list.result.tools.some((t) => t.name === n)),
+  list.result && String(list.result.tools.length),
+);
 
 const add = await rpc("tools/call", { name: "memory_add", arguments: { text: "HTTP MCP 冒烟条目：端口 8765 是默认端口", q1: true, q2: true, q3: true } }, 3);
 const addText = add.result && add.result.content && add.result.content[0].text;

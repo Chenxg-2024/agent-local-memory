@@ -2,7 +2,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, copyFileSync, readdirSync } from "node:fs";
 import { join, dirname, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
-import { getSkill, recordSync, clearSync, listSkills } from "./skill-registry.mjs";
+import { getSkill, recordSync, clearSync, listSkills, getHostState, updateHostState, readArchiveIndex, removeHostArchiveEntry } from "./skill-registry.mjs";
 
 const MARKER = ".alm-managed.json";
 const MANAGED_RE = /(^|\n)alm-managed:\s*true(\r?\n|$)/;
@@ -169,7 +169,7 @@ function renderForHost(text, dataDir) {
  * 同步一个 active skill 到 targets（[{host, root}]）。
  * 目标 <root>/<id>/SKILL.md；冲突/用户改动/不可验证 → 跳过并报告。
  */
-export function syncSkill(dataDir, name, { targets = [], builtinRoot = "", projectId, force = false } = {}) {
+export function syncSkill(dataDir, name, { targets = [], builtinRoot = "", projectId, force = false, ignoreHostState = false } = {}) {
   const item = getSkill(dataDir, name, { includeRetired: true, projectId });
   if (!item) return { ok: false, error: "skill 不存在" };
   if (item.status !== "active") return { ok: false, error: "skill 未批准（candidate/rejected/retired 不可同步）" };
@@ -177,12 +177,58 @@ export function syncSkill(dataDir, name, { targets = [], builtinRoot = "", proje
   const seen = new Set();
   const results = [];
   const expectedText = injectManaged(renderForHost(item.text, dataDir), item);
+  // 1.6.0 F6：同步前读 hostState——excluded/archived 的宿主默认跳过；force 时显式解除排除并记 restoredAt。
+  const hsAll = (() => {
+    try {
+      return getHostState(dataDir);
+    } catch {
+      return {};
+    }
+  })();
   for (const t of targets) {
     if (!t || !t.root) continue;
     const key = resolve(t.root).toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
     const host = t.host || "unknown";
+    const hs = hsAll[host] || { excluded: [], archived: {} };
+    const excludedHit =
+      (Array.isArray(hs.excluded) && (hs.excluded.includes(item.name) || hs.excluded.includes(item.id))) ||
+      !!(hs.archived && (hs.archived[item.name] || hs.archived[item.id]));
+    if (excludedHit && force !== true && ignoreHostState !== true) {
+      results.push({ host, skipped: "excluded" });
+      continue;
+    }
+    if (excludedHit && force === true) {
+      try {
+        updateHostState(dataDir, (cur) => {
+          const h = cur[host] && typeof cur[host] === "object" ? cur[host] : { excluded: [], archived: {} };
+          h.excluded = (h.excluded || []).filter((n) => n !== item.name && n !== item.id);
+          if (h.archived) {
+            delete h.archived[item.name];
+            delete h.archived[item.id];
+          }
+          h.restoredAt = Object.assign({}, h.restoredAt || {}, { [item.name]: new Date().toISOString() });
+          cur[host] = h;
+          return cur;
+        });
+        // P2-1：强制同步解除归档时同步清理 _archive/index.json 条目与 tar，三处状态一致。
+        try {
+          const idxA = readArchiveIndex(dataDir);
+          for (const e of idxA.entries || []) {
+            if (String(e.host) !== host) continue;
+            if (!(e.name === item.name || e.name === item.id || (e.almId && (e.almId === item.id || e.almId === item.name)))) continue;
+            const rel = String(e.archive || "");
+            if (rel) {
+              try {
+                rmSync(join(dataDir, "skills", rel), { force: true });
+              } catch {}
+            }
+            removeHostArchiveEntry(dataDir, host, e.name);
+          }
+        } catch {}
+      } catch {}
+    }
     const dir = join(t.root, item.id);
     if (!inside(t.root, dir)) {
       results.push({ host, skipped: "outside" });

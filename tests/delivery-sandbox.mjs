@@ -50,7 +50,7 @@ function findZip() {  // 显式 --zip 优先：在解压包目录内运行时，
 
 function extract(zip, dir) {
   mkdirSync(dir, { recursive: true });
-  const tar = existsSync("C:/Windows/System32/tar.exe") ? "C:/Windows/System32/tar.exe" : "tar";
+  const tar = existsSync("<local-path>") ? "<local-path>" : "tar";
   return run(tar, ["-xf", zip, "-C", dir]);
 }
 

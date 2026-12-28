@@ -272,7 +272,7 @@
   .mv-table td,.mv-table th{padding:4px 8px}
   @media (max-width:900px){table.mv-grid{min-width:760px}}
 </style>
-<link rel="stylesheet" href="style.css?v=1511" />
+<link rel="stylesheet" href="style.css?v=1512" />
 </head>
 <body>
 <div class="app">
@@ -327,10 +327,15 @@
         </div>
       </div>
 
+      <div id="firstScreenError" class="first-screen-error" hidden role="alert">
+        <span id="firstScreenErrorMsg">首屏加载失败</span>
+        <button type="button" id="firstScreenRetry" class="btn primary">重试</button>
+      </div>
+
       <section class="kpis">
-        <div class="kpi"><div class="label">项目域条目</div><div class="num" id="kpiProject">—</div><div class="sub"><span class="trend" id="kpiToday">+0</span> 今日写入 · 片段窗口 5,000</div></div>
-        <div class="kpi"><div class="label">全局域条目</div><div class="num" id="kpiGlobal">—</div><div class="sub">跨项目口径 / 偏好 / 铁律</div></div>
-        <div class="kpi"><div class="label">可见条目</div><div class="num" id="kpiVisible">—</div><div class="sub">当前项目 + 全局 · 已隔离其他项目</div></div>
+        <div class="kpi"><div class="label">项目域条目</div><div class="num" id="kpiProject">—</div><div class="sub"><span class="trend" id="kpiToday">+0</span> 今日写入 · 片段窗口 5,000 · 不含工具流水(tool-log)</div></div>
+        <div class="kpi"><div class="label">全局域条目</div><div class="num" id="kpiGlobal">—</div><div class="sub">跨项目口径 / H 用户画像 / R0 全局铁律</div></div>
+        <div class="kpi"><div class="label">可见条目</div><div class="num" id="kpiVisible">—</div><div class="sub">当前项目 + 全局 · 已隔离其他项目 · 不含工具流水(tool-log)</div></div>
         <div class="kpi"><div class="label">向量索引</div><div class="num" id="kpiVec">—</div><div class="sub" id="kpiVecSub">bge-small-zh-v1.5 · int8 · 512 维</div></div>
       </section>
 
@@ -356,14 +361,14 @@
                 <th style="width:40px"><input id="chkAll" type="checkbox" /></th>
                 <th style="width:92px">时间</th>
                 <th style="width:62px">类型</th>
-                <th style="width:74px">优先级</th>
+                <th style="width:74px">分层（v7）</th>
                 <th style="width:118px">项目归属</th>
                 <th>标题 / 摘要</th>
                 <th style="width:104px">agent</th>
                 <th style="width:118px;text-align:right" class="op-col">操作</th>
               </tr>
             </thead>
-            <tbody id="rows"></tbody>
+            <tbody id="rows"><tr class="skeleton-row"><td colspan="8"><div class="sk-line"></div></td></tr><tr class="skeleton-row"><td colspan="8"><div class="sk-line"></div></td></tr><tr class="skeleton-row"><td colspan="8"><div class="sk-line"></div></td></tr><tr class="skeleton-row"><td colspan="8"><div class="sk-line"></div></td></tr><tr class="skeleton-row"><td colspan="8"><div class="sk-line"></div></td></tr><tr class="skeleton-row"><td colspan="8"><div class="sk-line"></div></td></tr></tbody>
           </table>
           </div>
           <div class="table-foot" id="tableFoot">
@@ -496,6 +501,9 @@
           </section>
           </template>
 <div id="modal" style="display:none"></div>
-<script src="app.js?v=1512"></script>
+<script src="host-skill-view.js?v=1600"></script>
+<script src="skill-layout.js?v=1600"></script>
+<script src="col-widths.js?v=1600"></script>
+<script src="app.js?v=1516"></script>
 </body>
 </html>

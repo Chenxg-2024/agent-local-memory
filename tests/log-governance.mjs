@@ -36,7 +36,7 @@ try {
   check("tail 正常读取", tail.ok && tail.text.includes("world"), JSON.stringify(tail).slice(0, 200));
   check("tail 脱敏", tail.ok && !tail.text.includes(valueX), tail.text);
   check("tail 拒绝路径穿越", tailLog(data, "../nope.txt", 10).ok === false);
-  check("tail 拒绝绝对路径", tailLog(data, "C:/Windows/win.ini", 10).ok === false);
+  check("tail 拒绝绝对路径", tailLog(data, "<local-path>", 10).ok === false);
 
   const cfg0 = logGovernanceConfig(data);
   check("config 三项存在", cfg0.ok && cfg0.config.logMaxMB >= 10 && cfg0.config.logRotateMB >= 1 && cfg0.config.logDays >= 1, JSON.stringify(cfg0.config));

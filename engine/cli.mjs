@@ -25,6 +25,7 @@ import { createExplicitHandoff } from "./handoff.mjs";
 import { listP0Candidates, nudgeP0Candidates, rejectP0Candidate, confirmP0Candidate, undoRejectP0Candidate, deferP0Candidate, mergeP0Candidates, resolveP0Conflict, coexistP0Candidate, restoreQuarantinedCandidates, reisolateQuarantinedCandidates, promoteQuarantinedCandidates, checkRuleConflictGate, P0_CONFLICT_PENDING } from "./p0-candidates.mjs";
 import { captureTurn, verifyP5, cleanupExpired, captureStatus } from "./capture.mjs";
 import { runSweep, sweepStatus, readSweepConfig, setSweepConfig } from "./sweep.mjs";
+import { SWEEP_EXIT_LOCKED } from "./sweep-schedule.mjs";
 import { applyBaseline, rollbackBaseline } from "./p0-baseline.mjs";
 import {
   registerBuiltins as registerSkillBuiltins,
@@ -41,6 +42,7 @@ import { recallSkills, writeSkillIndexFiles } from "./skill-recall.mjs";
 import { runAutoDistill, undoAutoDistill, autoDistillStatus } from "./autodistill.mjs";
 import { createRememberCandidate, listRememberCandidates, confirmRememberCandidate, rejectRememberCandidate } from "./remember.mjs";
 import { listP1Candidates, confirmP1Candidate, rejectP1Candidate } from "./p1-candidates.mjs";
+import { layerLabel, layerOfRecord, layerLegend, LAYER_ORDER, LAYERS, parseConditionStringChecked, parseLayerFilter } from "./v7/terms.mjs";
 import { isGlobalNonP0, GLOBAL_NON_P0_ERROR } from "./priority-policy.mjs";
 import { renderBrief, validateBrief } from "./decision-grill.mjs";
 import {
@@ -55,8 +57,8 @@ import { cpus, totalmem, homedir } from "node:os";
 import { resolveDataDir } from "./paths.mjs";
 import { readFileSync, writeFileSync, mkdirSync, chmodSync, existsSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { join, basename } from "node:path";
-import { spawn } from "node:child_process";
+import { join, basename, resolve } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const argv = process.argv.slice(2);
@@ -90,6 +92,44 @@ function parseArgs(list) {
 
 const { positional, flags } = parseArgs(argv);
 const cmd = positional.shift() || "help";
+// v7 F1: dispatch before opening the legacy store so v7 is fully decoupled from old engine side effects.
+if (cmd === "v7") {
+  const { runV7Cli } = await import("./v7/cli-v7.mjs");
+  process.exit(await runV7Cli(positional, flags));
+}
+if (argv.includes("--version") || argv.includes("-v")) {
+  process.stdout.write(VERSION + "\n");
+  process.exit(0);
+}
+// T309：migrate 命令在打开/初始化 store 前分派（--status/--pending-hosts 只读零写；显式迁移走版本标记+锁+receipt）。
+if (cmd === "migrate") {
+  const { readMigrationStatus, runMigrationRuntime, recheckPendingHosts } = await import("./migration-runtime.mjs");
+  const mDataDir = resolveDataDir(flags["data-dir"]);
+  const mProjectDir = flags.project || process.cwd();
+  let mr;
+  if (flags.status === true) {
+    mr = readMigrationStatus({ dataDir: mDataDir });
+  } else if (flags["pending-hosts"] === true) {
+    mr = recheckPendingHosts({ dataDir: mDataDir, installedAt: flags["installed-at"] || undefined });
+  } else {
+    mr = await runMigrationRuntime({ dataDir: mDataDir, projectDir: mProjectDir, apply: flags["dry-run"] !== true, force: flags.force === true, reason: "cli-explicit" });
+    // 只读/跳过（dry-run、up-to-date、lock-held）不写审计/不写数据目录（读路径零写）；仅真实执行才留审计。
+    if (mr.ran === true) {
+      try {
+        auditLog(mDataDir, { agent: "cli", type: "project.migrate", action: "cli", ok: mr.ok !== false, count: (mr.result && (mr.result.renamed + mr.result.versioned)) || 0, detail: "ran=" + (mr.ran === true) + " skipped=" + (mr.skipped === true) + " reason=" + (mr.reason || "") });
+      } catch {}
+    }
+    if (!flags.json) {
+      if (mr.skipped && mr.reason === "up-to-date") process.stdout.write("已迁移过（migrationTargetVersion = " + VERSION + "，跳过零写）\n");
+      else if (mr.skipped && mr.reason === "lock-held") process.stdout.write("迁移正在由其他执行者进行（锁占用，跳过）\n");
+      else if (mr.dryRun) process.stdout.write("迁移待执行（dry-run 只读，未写库）\n");
+      else if (mr.ok && mr.ran) process.stdout.write("迁移完成：补项目名 " + ((mr.result && mr.result.renamed) || 0) + " 条，补运行时版本 " + ((mr.result && mr.result.versioned) || 0) + " 条，归一 priority/ephemeral " + ((mr.result && mr.result.normalized) || 0) + " 条；migrationTargetVersion = " + VERSION + "；receipt = " + (mr.receiptPath || "") + "\n");
+      else process.stdout.write("迁移失败：" + String(mr.error || "") + "\n");
+    }
+  }
+  if (flags.json || flags.status === true || flags["pending-hosts"] === true) process.stdout.write(JSON.stringify(mr) + "\n");
+  process.exit(mr && mr.ok === false ? 1 : 0);
+}
 const mem = openMemory({
   projectDir: flags.project || process.cwd(),
   dataDir: flags["data-dir"],
@@ -98,6 +138,7 @@ const mem = openMemory({
 function out(text) {
   process.stdout.write(text + "\n");
 }
+
 
 // 1.5.6：版本查询（只读，便于安装后冒烟）
 if (argv.includes("--version") || argv.includes("-v")) {
@@ -139,10 +180,11 @@ function commaList(value) {
 function fmtHit(h, idx) {
   const r = h.record || h;
   const day = new Date(r.ts || Date.now()).toISOString().slice(0, 10);
+  const layerTxt = layerLabel(layerOfRecord(r));
   const tag = r.scope === "global" ? "[全局]" : "[项目]";
   const body = String(r.text || "").replace(/\s+/g, " ").trim().slice(0, 300);
   const score = h.score === undefined ? "" : " score=" + h.score.toFixed(2);
-  return `${idx + 1}. [${day}] (${r.kind}) ${tag} ${r.title}${score}\n   id=${r.id}\n   ${body}`;
+  return `${idx + 1}. [${day}] (${r.kind}) [${layerTxt}] ${tag} ${r.title}${score}\n   id=${r.id}\n   ${body}`;
 }
 
 /** 归一化后按字符二元组做 Jaccard，用于“相似记忆”冲突提示（不联网、不调模型）。 */
@@ -332,6 +374,8 @@ try {
         : flags["expires-at"]
           ? Number(flags["expires-at"])
           : 0,
+      // T304 P2-1：CLI 手动新增 kind=tool 默认普通记录；--tool-log 才写入工具流水审计（A 层+TTL）。
+      ...(flags.kind === "tool" ? { toolLog: flags["tool-log"] === true } : {}),
     };
     // 默认快写：不装载快照、不等待向量；--sync 走完整事务并建向量。
     const r =
@@ -350,7 +394,7 @@ try {
     if (flags.json) out(JSON.stringify(r));
     else if (r.skipped) out("已存在（幂等跳过）：" + r.id);
     else {
-      out("已写入：" + r.id + "\n域：" + (r.record.scope === "global" ? "全局" : "项目") + "\n标题：" + r.record.title);
+      out("已写入：" + r.id + "\n域：" + (r.record.scope === "global" ? "全局" : "项目") + "\n标题：" + r.record.title + "\n层：" + (r.record.layer || "M（默认）") + " · 到期：" + (r.record.expiresAt ? new Date(r.record.expiresAt).toLocaleString() : "—"));
       if (flags.conflict === true && flags["no-conflict"] !== true) {
         const pairs = (await findConflicts(mem, { threshold: 0.7, limit: 5 })).filter(
           (p) => p.a.id === r.id || p.b.id === r.id,
@@ -366,15 +410,28 @@ try {
       }
     }
   } else if (cmd === "search") {
+    const cParse = parseConditionStringChecked(flags.condition || flags.where || "");
+    if (!cParse.ok) { out(flags.json ? JSON.stringify({ ok: false, error: cParse.error, invalid: cParse.invalid }) : "条件无效：" + cParse.error + "（" + cParse.invalid + "）；可用键：layer,scope,kind,tag,status,title"); process.exit(2); }
+    const cond = cParse.cond;
+    const layerFlag = flags.layer !== undefined ? flags.layer : cond.layer;
+    const layerCheck = parseLayerFilter(layerFlag);
+    if (!layerCheck.ok) { out(flags.json ? JSON.stringify({ ok: false, error: "invalid-layer", invalid: layerCheck.invalid, allowed: layerLegend() }) : "分层条件无效：" + layerCheck.invalid + "；可用分层：" + layerLegend()); process.exit(2); }
     const query = positional.join(" ").trim();
-    const r = await mem.search(query, { scope: flags.scope || "all", limit: Number(flags.limit) || 20 });
+    const r = await mem.search(query, { scope: flags.scope || cond.scope || "all", limit: Number(flags.limit) || 20, includeToolLog: flags["include-tool-log"] === true || !!(layerCheck.layers && layerCheck.layers.includes("A")) || (flags.kind || cond.kind) === "tool", layer: layerFlag, kind: flags.kind || cond.kind, tag: flags.tag || cond.tag, tags: cond.tags, status: flags.status || cond.status, disabled: cond.disabled, title: flags.title || cond.title, condScope: cond.scope });
     if (flags.json) out(JSON.stringify(r, null, 2));
-    else if (!r.hits.length) out("没有命中（扫描 " + r.scanned + " 条）" + (r.note ? "，" + r.note : ""));
+    else if (!r.hits.length) out("没有命中（扫描 " + r.scanned + " 条）" + (r.note ? "，" + r.note : "") + (r.layerFilter ? "；分层筛选=" + layerLegend() : ""));
     else out("命中 " + r.hits.length + " 条：\n\n" + r.hits.map(fmtHit).join("\n"));
   } else if (cmd === "list") {
-    const r = await mem.list({ scope: flags.scope || "all", limit: Number(flags.limit) || 20 });
+    const cParse = parseConditionStringChecked(flags.condition || flags.where || "");
+    if (!cParse.ok) { out(flags.json ? JSON.stringify({ ok: false, error: cParse.error, invalid: cParse.invalid }) : "条件无效：" + cParse.error + "（" + cParse.invalid + "）；可用键：layer,scope,kind,tag,status,title"); process.exit(2); }
+    const cond = cParse.cond;
+    const layerFlag = flags.layer !== undefined ? flags.layer : cond.layer;
+    const layerCheck = parseLayerFilter(layerFlag);
+    if (!layerCheck.ok) { out(flags.json ? JSON.stringify({ ok: false, error: "invalid-layer", invalid: layerCheck.invalid, allowed: layerLegend() }) : "分层条件无效：" + layerCheck.invalid + "；可用分层：" + layerLegend()); process.exit(2); }
+    const statusVal = flags.status || cond.status || "";
+    const r = await mem.list({ scope: flags.scope || cond.scope || "all", limit: Number(flags.limit) || 20, includeToolLog: flags["include-tool-log"] === true || !!(layerCheck.layers && layerCheck.layers.includes("A")) || (flags.kind || cond.kind) === "tool", layer: layerFlag, kind: flags.kind || cond.kind, tag: flags.tag || cond.tag, tags: cond.tags, status: statusVal && !/^all$/i.test(statusVal) ? statusVal : undefined, disabled: cond.disabled, includeDisabled: /^all$/i.test(statusVal) || flags.includeDisabled === true, title: flags.title || cond.title, condScope: cond.scope });
     if (flags.json) out(JSON.stringify(r, null, 2));
-    else out("共 " + r.total + " 条，列出最近 " + r.items.length + " 条：\n\n" + r.items.map((rec, i) => fmtHit({ record: rec }, i)).join("\n"));
+    else out("共 " + r.total + " 条（分层：v7 官方分类；旧 P0–P6 仅兼容别名；图例：" + layerLegend() + "），列出最近 " + r.items.length + " 条：\n\n" + r.items.map((rec, i) => fmtHit({ record: rec }, i)).join("\n"));
   } else if (cmd === "disable" || cmd === "enable") {
     // 1.5.13：全局清单“忽略（停用）/恢复启用”的 CLI 等价入口，与 GUI 同一 setDisabled + 审计。
     const wantDisabled = cmd === "disable";
@@ -440,6 +497,7 @@ try {
           ? "failed（" + (r.vecError || "未知原因") + "；已索引 " + r.vecIndexed + " 条，已降级关键词）"
           : "lazy（首次检索时加载，已索引 " + r.vecIndexed + " 条）";
       out("可见条目 = " + r.visible + " | 向量 = " + vecLabel);
+      out("分层分布（v7 官方；当前项目+全局可见，不含停用/过期） = " + LAYER_ORDER.map((l) => LAYERS[l].label + " " + ((r.layers && r.layers[l]) || 0)).join(" | "));
       out("kind 分布 = " + JSON.stringify(r.kinds));
       const ovKeys = r.overrides && typeof r.overrides === "object" ? Object.keys(r.overrides) : [];
       const ovText = ovKeys.length
@@ -2191,7 +2249,8 @@ try {
           (r.pending ? "（批量超限，已降级 dry-run）" : "") +
           (r.locked ? "（已有清理任务在运行）" : ""),
       );
-    process.exit(r.ok ? 0 : 1);
+    // 1.6.0 修复轮 F9（P2-3）：锁被占用（locked:true，未写 state）用专用退出码，spawnSweep 不将其误判为 no-state 失败。
+    process.exit(r.locked ? SWEEP_EXIT_LOCKED : r.ok ? 0 : 1);
   } else if (cmd === "grill") {
     const file = typeof flags.validate === "string" ? flags.validate : typeof flags.file === "string" ? flags.file : "";
     if (!file) {
@@ -2554,7 +2613,7 @@ try {
       } else if (r.error === "low-value") {
         cliAudit({ type: "memory.gate", action: "low-value", ok: false, ids: [id], detail: "priority→P0 被拒绝：" + (r.detail || "低价值") });
         if (flags.json) out(JSON.stringify({ ok: false, error: "low-value", detail: r.detail || "低价值" }));
-        else out("拒绝：低价值内容不可设为 P0（" + (r.detail || "低价值") + "）");
+        else out("拒绝：低价值内容不可设为 R0 全局铁律（" + (r.detail || "低价值") + "）");
         process.exit(4);
       } else {
         out("失败：" + (r.error || "未知"));
@@ -2586,16 +2645,10 @@ try {
       out(flags.json ? JSON.stringify(r) : "已标记 " + (r.marked || 0) + " 条（agent=" + agent + "，缺失 " + (r.missing || 0) + "）");
     }
   } else if (cmd === "migrate") {
-    // 1.4.3：旧记录自动迁移（补 projectName / runtime.version），幂等。
+    // T309：migrate 已在打开 store 前分派（见文件上部）；此分支保留为防御性兜底。
     const r = await mem.migrate();
     cliAudit({ type: "project.migrate", action: "cli", count: (r.renamed || 0) + (r.versioned || 0), detail: "renamed=" + (r.renamed || 0) + " versioned=" + (r.versioned || 0) });
-    out(
-      flags.json
-        ? JSON.stringify(r)
-        : r.skipped
-          ? "已迁移过（meta:migrate:version = " + VERSION + "，跳过）"
-          : "迁移完成：补项目名 " + (r.renamed || 0) + " 条，补运行时版本 " + (r.versioned || 0) + " 条，归一 priority/ephemeral " + (r.normalized || 0) + " 条",
-    );
+    out(flags.json ? JSON.stringify(r) : "迁移完成");
   } else if (cmd === "jobs") {
     const n = autoJobs({ items: Number(flags.items) || 0 });
     out(flags.json ? JSON.stringify({ jobs: n }) : `并行度 = ${n}（auto）`);
@@ -2733,14 +2786,45 @@ try {
         process.exit(1);
       }
       // 1.4.7：旧 GUI 进程可能仍带旧鉴权；显式重启以加载免凭据版本。
+      // 1.5.14-fixed r3（U-35）：pid 与 backendPid 分开 try/catch（旧 gateway 已死不得跳过后端回收），
+      // 并在拉起新实例前按同一 dataRoot 收敛孤儿 --backend-only 后端（命令行身份匹配，不靠旧 gui.pid 单点）。
+      let oldPid = 0;
+      let oldBpid = 0;
       try {
         const raw = JSON.parse(readFileSync(join(dataRoot, "gui.pid"), "utf8"));
-        const pid = Number(raw && raw.pid);
-        oldGuiPidForAudit = pid > 0 ? pid : 0;
-        if (pid > 0) process.kill(pid, "SIGTERM");
-        const bpid = Number(raw && raw.backendPid);
-        oldBackendPidForAudit = bpid > 0 ? bpid : 0;
-        if (bpid > 0 && bpid !== pid) process.kill(bpid, "SIGTERM");
+        oldPid = Number(raw && raw.pid) || 0;
+        oldBpid = Number(raw && raw.backendPid) || 0;
+      } catch {}
+      oldGuiPidForAudit = oldPid > 0 ? oldPid : 0;
+      oldBackendPidForAudit = oldBpid > 0 ? oldBpid : 0;
+      const killOne = (p) => { try { if (p > 0 && p !== process.pid) process.kill(p, "SIGTERM"); } catch {} };
+      killOne(oldPid);
+      if (oldBpid !== oldPid) killOne(oldBpid);
+      try {
+        const normDr = (s) => String(s || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+        const want = normDr(resolve(dataRoot));
+        let procList = [];
+        if (process.platform === "win32") {
+          const ps = "$ErrorActionPreference='SilentlyContinue'; Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -match 'gui-server\\.mjs' -and $_.CommandLine -match '--backend-only' } | ForEach-Object { [pscustomobject]@{ pid=[int]$_.ProcessId; cmd=[string]$_.CommandLine } } | ConvertTo-Json -Compress";
+          const r = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", timeout: 20000, windowsHide: true });
+          try { const j = JSON.parse(String(r.stdout || "").trim() || "[]"); procList = Array.isArray(j) ? j : [j]; } catch {}
+        } else {
+          const r = spawnSync("ps", ["-eo", "pid=,args="], { encoding: "utf8", timeout: 15000 });
+          for (const line of String(r.stdout || "").split(/\r?\n/)) {
+            const m = line.trim().match(/^(\d+)\s+(.*)$/);
+            if (m) procList.push({ pid: Number(m[1]), cmd: m[2] });
+          }
+        }
+        for (const p of procList) {
+          const cmd = String((p && p.cmd) || "");
+          if (!/gui-server\.mjs/i.test(cmd) || !/--backend-only/i.test(cmd)) continue;
+          const dm = cmd.match(/--data-dir\s+("[^"]+"|\S+)/i);
+          const dr = dm ? dm[1].replace(/^"|"$/g, "") : "";
+          if (!dr || normDr(resolve(dr)) !== want) continue;
+          const pid = Number(p && p.pid) || 0;
+          if (!pid || pid === process.pid || pid === oldPid || pid === oldBpid) continue;
+          try { process.kill(pid, "SIGTERM"); } catch {}
+        }
       } catch {}
       for (let i = 0; i < 20; i++) {
         await new Promise((r) => setTimeout(r, 200));
@@ -2768,7 +2852,7 @@ try {
           const backendPort = await pickFreePort();
           const backend = spawn(process.execPath, [guiScript, "--backend-only", "--host", "127.0.0.1", "--port", String(backendPort), "--data-dir", dataRoot, "--project", flags.project || process.cwd(), ...authArgs], { detached: true, stdio: "ignore", windowsHide: true });
           backend.unref();
-          const gw = spawn(gatewayBin, ["--host", "127.0.0.1", "--port", String(portNum), "--gui-dir", guiDir, "--backend-port", String(backendPort), "--data-dir", dataRoot, "--project", flags.project || process.cwd(), ...authArgs], { detached: true, stdio: "ignore", windowsHide: true });
+          const gw = spawn(gatewayBin, ["--host", "127.0.0.1", "--port", String(portNum), "--gui-dir", guiDir, "--backend-port", String(backendPort), "--data-dir", dataRoot, "--project", flags.project || process.cwd(), "--product-version", VERSION, ...authArgs], { detached: true, stdio: "ignore", windowsHide: true });
           gw.unref();
           try { writeFileSync(join(dataRoot, "gui.pid"), JSON.stringify({ pid: gw.pid, backendPid: backend.pid, backendPort, version: VERSION, port: portNum, at: Date.now(), server: "rust" }), "utf8"); } catch {}
           for (let i = 0; i < 24 && !(await healthy()); i++) await new Promise((r) => setTimeout(r, 200));
@@ -2882,16 +2966,17 @@ try {
     }
   } else {
     out("agent-memory CLI\n\n" +
-      "  memory add \"内容\" [--kind fact|note|user|tool] [--scope global|project] [--title 标题] [--tags a,b]\n" +
-      "             [--priority 2|3|4] [--q1 --q2 --q3]（P0/P1 走候选，P5/P6 走 capture；全局只留 P0，scope=global 非 P0 需 --allow-global-non-p0）\n" +
+      "  memory add \"内容\" [--kind fact|note|user|tool] [--scope global|project] [--title 标题] [--tags a,b] [--tool-log]\n" +
+      "             [--priority 2|3|4] [--q1 --q2 --q3]（P0/P1 走候选，P5/P6 走 capture；全局只留 P0，scope=global 非 P0 需 --allow-global-non-p0；kind=tool 默认普通记录，--tool-log 写工具流水审计 A 层+30 天 TTL）\n" +
       "  memory priority <mem:id> <0-6>   （0=铁律，1–3=蒸馏层，4=明细，5=摘要，6=索引/归档；改级到 0/1 必须带 --confirm，缺值退出码 2，未裁决 L0/L1 冲突退出码 3；全局非 0 需 --allow-global-non-p0）\n" +
       "  memory p0-candidates [--json] | --confirm <id|all> | --reject <id> | --undo-reject <id> | --defer <id> [--days 7]\n" +
       "             | --merge <idA>,<idB> | --coexist <id> | --resolve <idA>,<idB> --keep keep-a|keep-b|merge|defer|reject\n" +
       "             | --quarantine-restore <id> | --quarantine-reisolate <id> | --quarantine-promote <id|all> --confirm（隔离候选；缺值/缺 confirm 退出码 2；L0/L1 冲突退出码 3）\n" +
       "             [--sync]（完整事务 + 建向量）[--embed]（快写 + 建向量）[--conflict]（相似检查）\n" +
       "  memory disable <id...> | memory enable <id...>（全局清单忽略/恢复启用，审计 memory.disable/enable）\n" +
-      "  memory search \"关键词\" [--scope all|global|project] [--limit 20] [--json]\n" +
-      "  memory list [--limit 20] [--scope ...] [--json]\n" +
+      "  记忆分层（v7 官方）：R0 全局铁律 / R1 项目铁律 / M 项目记忆 / T 场景策略 / H 用户画像 / G 治理与蒸馏 / A 原始归档；旧 P0–P6 仅作兼容别名\n" +
+      "  memory search \"关键词\" [--layer R0|R1|M|T|H|G|A] [--condition \"layer=R0,scope=global,kind=fact,tag=...,status=active\"] [--scope all|global|project] [--limit 20] [--json]\n" +
+      "  memory list [--layer ...] [--condition \"layer=M,kind=fact,status=active\"] [--limit 20] [--scope ...] [--status active|disabled|all] [--json]\n" +
       "  memory forget <mem:id> --confirm（删除前自动生成部分备份；缺 --confirm 退出码 2 不删）\n" +
       "  memory stats [--json]\n" +
       "  memory config [--apply '{\"hotWindow\":5000}'] [--clear] [--agent codex|opencode|pi|workbuddy|loomy]\n" +

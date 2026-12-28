@@ -398,8 +398,8 @@ check(
 // ── 路径 ────────────────────────────────────────────────────────────
 
 const pathCases = [
-  ["盘符路径", "C:/work/scripts/example.mjs", "绝对路径"],
-  ["路径中夹带盘符", "docs/C:/temp/file.md", "盘符"],
+  ["盘符路径", "<local-path>", "绝对路径"],
+  ["路径中夹带盘符", "docs/<local-path>", "盘符"],
   ["POSIX 绝对路径", "/home/example/scripts/example.mjs", "绝对路径"],
   ["反斜杠路径", "docs\\资产台账.md", "POSIX"],
   ["越出项目根", "../outside.mjs", ".."],

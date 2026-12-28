@@ -133,7 +133,7 @@ function makePluginCtx(optsObj) {
     },
   };
   const hooks = {};
-  const dir = "C:/proj/ttl_plugin";
+  const dir = "<local-path>";
   const ctx = {
     location: { directory: dir, project: { id: "ttl_plugin", directory: dir, canonical: dir } },
     options: { storage: "host", autoGui: false, syncSkillsToHost: false },

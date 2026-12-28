@@ -27,10 +27,10 @@ check("GUI 元数据没有孤儿参数", extra.length === 0, "extra=" + extra.jo
 check("GUI 从 /api/config/meta 动态取 keys", /metaRes\.keys/.test(app) && /keys\.map/.test(app), "");
 check("GUI 参数数量一致", OPTION_KEYS.length === metaKeys.length, "OPTION_KEYS=" + OPTION_KEYS.length + " meta=" + metaKeys.length);
 check("参数归纳分类：PARAM_GROUPS 定义且所有参数有合法分组", /const PARAM_GROUPS = \[/.test(gui) && /PARAM_META\[k\]\.group = PARAM_GROUP_OF\[k\]/.test(gui) && /const PARAM_GROUP_OF = \{[\s\S]*globalMax: "rules"[\s\S]*autoCapture: "capture"[\s\S]*autoGui: "ops"/.test(gui), "");
-check("P0 预算为可编辑参数（CLI/GUI 共用 p0BudgetTokens，范围 200–20000）", OPTION_KEYS.includes("p0BudgetTokens") && /p0BudgetTokens: \{ label: "P0 预算", type: "number", min: P0_BUDGET_MIN, max: P0_BUDGET_MAX/.test(gui) && /label: "P0 预算", key: "p0BudgetTokens", tokens: P0_BUDGET_TOKENS, editable: true/.test(gui) && /p0BudgetTokens: num\(merged\.p0BudgetTokens, DEFAULTS\.p0BudgetTokens, P0_BUDGET_MIN, P0_BUDGET_MAX\)/.test(readFileSync(join(root, "engine/memory-engine.mjs"), "utf8")), "");
+check("R0 全局铁律预算为可编辑参数（CLI/GUI 共用 p0BudgetTokens，范围 200–20000）", OPTION_KEYS.includes("p0BudgetTokens") && /p0BudgetTokens: \{ label: "R0 全局铁律预算", type: "number", min: P0_BUDGET_MIN, max: P0_BUDGET_MAX/.test(gui) && /label: "R0 全局铁律预算", key: "p0BudgetTokens", tokens: P0_BUDGET_TOKENS, editable: true/.test(gui) && /p0BudgetTokens: num\(merged\.p0BudgetTokens, DEFAULTS\.p0BudgetTokens, P0_BUDGET_MIN, P0_BUDGET_MAX\)/.test(readFileSync(join(root, "engine/memory-engine.mjs"), "utf8")), "");
 check("CLI 与插件参数同样支持 p0BudgetTokens", /p0BudgetTokens/.test(lm) && /p0BudgetTokens: num\(src\.p0BudgetTokens, P0_BUDGET_TOKENS, P0_BUDGET_MIN, P0_BUDGET_MAX\)/.test(lm) && /p0BudgetTokens/.test(lm.match(/const OPTION_KEYS = \[[\s\S]*?\];/) || "" ) && /p0BudgetTokens/.test(cli), "");
 check("GUI 参数页有分类筛选/分组渲染与 P0 预算可编辑输入", /qGroup/.test(app) && /groupLabel\(groupOf\(k\)\)/.test(app) && /p0CardConfig/.test(app) && /cfg_p0BudgetTokens/.test(app) && /可编辑/.test(app) && !/固定，不可编辑/.test(app) && /groupedHtml/.test(app), "");
-check("参数名称按用户口径（P0 铁律独立字符预算 / P0 预算 / 每轮注入字符预算）", /label: "P0 铁律独立字符预算"/.test(gui) && /label: "每轮注入字符预算"/.test(gui) && /label: "P0 预算"/.test(gui), "");
+check("参数名称按 v7 分层口径（R0 全局铁律独立字符预算 / R0 全局铁律预算 / 每轮注入字符预算）", /label: "R0 全局铁律独立字符预算"/.test(gui) && /label: "每轮注入字符预算"/.test(gui) && /label: "R0 全局铁律预算"/.test(gui), "");
 
 const td = mkdtempSync(join(tmpdir(), "am-gui-params-"));
 try {

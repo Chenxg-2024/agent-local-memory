@@ -1,6 +1,6 @@
 # Pi 适配（实测 1.6.0）
 
-环境：Windows，`pi` 1.6.0，安装目录 `D:\npm-global`，用户资源目录 `~/.pi/agent/`。
+环境：Windows，`pi` 1.6.0，安装目录 `<local-path> `~/.pi/agent/`。
 
 Pi 的三种扩展点：
 

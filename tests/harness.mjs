@@ -68,7 +68,7 @@ function makeCtx(projectID = "proj_demo", storage = makeStorage()) {
   if (!storage.map.has("meta:opts")) {
     storage.map.set("meta:opts", { v: 1, set: { autoCapture: "all", contextGate: false } });
   }
-  const dir = "C:/proj/" + String(projectID).replace(/^proj_/, "");
+  const dir = "<local-path>" + String(projectID).replace(/^proj_/, "");
   const ctx = {
     location: { directory: dir, project: { id: projectID, directory: dir, canonical: dir } },
     options: { storage: "host" },
@@ -189,14 +189,14 @@ check("去重集合键存在 seen:p:<sessionID>",
 console.log("\n=== 5. execute.after 钩子：摘要 + 噪音跳过 + 去重 ===");
 await hooks["tool:execute.after"]({
   tool: "read", sessionID: SID, agent: "build", messageID: "msg_2", id: "call_read_1",
-  input: { filePath: "C:/x.ts" }, status: "completed",
+  input: { filePath: "<local-path>" }, status: "completed",
   result: { content: "A".repeat(50000) },
 });
 check("噪音工具 read 被跳过", countEntries(storage) === 2, `entries=${countEntries(storage)}`);
 
 await hooks["tool:execute.after"]({
   tool: "edit", sessionID: SID, agent: "build", messageID: "msg_2", id: "call_edit_1",
-  input: { filePath: "C:/x.ts" }, status: "completed",
+  input: { filePath: "<local-path>" }, status: "completed",
   result: { content: "B".repeat(5000) },
 });
 const afterEdit = countEntries(storage);
@@ -204,7 +204,7 @@ check("非噪音工具 edit 被记录", afterEdit === 3, `entries=${afterEdit}`)
 
 await hooks["tool:execute.after"]({
   tool: "edit", sessionID: SID, agent: "build", messageID: "msg_2", id: "call_edit_1",
-  input: { filePath: "C:/x.ts" }, status: "completed",
+  input: { filePath: "<local-path>" }, status: "completed",
   result: { content: "B".repeat(5000) },
 });
 check("同一 callID 重复触发不重复写入", countEntries(storage) === 3, `entries=${countEntries(storage)}`);
@@ -217,7 +217,12 @@ await hooks["tool:execute.after"]({
 check("error 状态也记录", countEntries(storage) === 4, `entries=${countEntries(storage)}`);
 
 const toolRec = [...storage.map.entries()].map(([, v]) => v).find((v) => v && v.kind === "tool");
-check("工具条目正文被截断到 ~1000 字符", toolRec && toolRec.text.length <= 1200, toolRec && `len=${toolRec.text.length}`);
+// 1.6.0 修复轮 F1：工具流水预算改为 入参≤2000/结果≤1500/总≤4000（成功也写结果，超预算显式省略计数），不再截断到 ~1000。
+check(
+  "工具条目正文按 F1 预算保留（≤4000，结果超 1500 显式省略计数）",
+  toolRec && toolRec.text.length <= 4000 && toolRec.text.length > 1200 && /超出预算省略 \d+ 字/.test(toolRec.text),
+  toolRec && `len=${toolRec.text.length}`,
+);
 check("工具条目标题含工具名与状态", toolRec && /edit · completed/.test(toolRec.title), toolRec && toolRec.title);
 
 console.log("\n=== 6. context 钩子：末尾注入 + 预算 + system 稳定 ===");
@@ -373,8 +378,11 @@ for (let i = 1; i < FILL; i++) {
 const projDom = ([...storage.map.keys()].map((k) => (k.match(/^meta:recent:p:(.+)$/) || [])[1]).filter(Boolean)[0]) || "";
 const recent = storage.map.get("meta:recent:p:" + projDom) || [];
 const memKeys = [...storage.map.keys()].filter((k) => k.startsWith("mem:"));
+// 1.6.0 修复轮 F1：tool-log 记录（kind=tool 且 layer=A 或 tags 含 tool-log）不计入 meta:count，统计“实际”时排除。
+const isToolLogRec = (v) =>
+  !!(v && v.kind === "tool" && (String(v.layer || "").toUpperCase() === "A" || (Array.isArray(v.tags) && v.tags.map((x) => String(x).toLowerCase()).includes("tool-log"))));
 const projectKeys = [...storage.map.entries()]
-  .filter(([k, v]) => k.startsWith("mem:") && v && v.scope === "project" && String(v.projectID || "") === projDom)
+  .filter(([k, v]) => k.startsWith("mem:") && v && v.scope === "project" && String(v.projectID || "") === projDom && !isToolLogRec(v))
   .map(([k]) => k);
 check(`meta:recent 被裁剪到 ≤ ${CAP}+${TRIM_BATCH}（惰性批删的软上限）`,
   recent.length <= CAP + TRIM_BATCH, `recent=${recent.length}`);
@@ -389,7 +397,7 @@ check("计数 meta:count 与实际条目数一致",
 storage.map.set("meta:count:p:" + projDom, 1);
 await t({ action: "add", q1: true, q2: true, q3: true, text: "计数漂移自愈测试条目" });
 const healedKeys = [...storage.map.entries()]
-  .filter(([k, v]) => k.startsWith("mem:") && v && v.scope === "project" && String(v.projectID || "") === projDom)
+  .filter(([k, v]) => k.startsWith("mem:") && v && v.scope === "project" && String(v.projectID || "") === projDom && !isToolLogRec(v))
   .map(([k]) => k);
 check("计数漂移在写入后自愈",
   Number(storage.map.get("meta:count:p:" + projDom)) === healedKeys.length,

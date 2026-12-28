@@ -3,7 +3,7 @@ import { openMemory } from "./memory-engine.mjs";
 import { checkMemoryWrite } from "./memory-gate.mjs";
 import { createExplicitHandoff } from "./handoff.mjs";
 import { isGlobalNonP0, GLOBAL_NON_P0_ERROR } from "./priority-policy.mjs";
-import { skillSearch, skillGet, auditSkillEvent } from "./skill-recall.mjs";
+import { skillSearch, skillGet, recallSkills, renderSkillCard, skillCallMode, auditSkillEvent } from "./skill-recall.mjs";
 import { resolve, relative, isAbsolute } from "node:path";
 import { VERSION } from "./version.mjs";
 
@@ -17,6 +17,8 @@ export const TOOLS = [
         query: { type: "string", description: "关键词或问题" },
         scope: { type: "string", enum: ["all", "project", "global"] },
         limit: { type: "number", description: "返回条数（默认 20）" },
+        kind: { type: "string", enum: ["note", "user", "tool", "fact"], description: "可选：按类型过滤；kind=tool 时包含工具流水(tool-log)" },
+        includeToolLog: { type: "boolean", description: "可选：包含工具调用流水(tool-log)；默认不含" },
         projectDir: { type: "string", description: "可选：指定项目目录" },
       },
       required: ["query"],
@@ -38,6 +40,7 @@ export const TOOLS = [
         q1: { type: "boolean", description: "Q1：下次新开对话没有它会做错吗？" },
         q2: { type: "boolean", description: "Q2：从现有文件/系统完全查不到吗？" },
         q3: { type: "boolean", description: "Q3：30 天后仍成立吗？" },
+        toolLog: { type: "boolean", description: "仅 kind=tool：默认 false=普通工具记录（可见、不自动到期）；true=写入工具流水审计（A 层+tool-log 标签+30 天 TTL，默认搜索/召回/统计不含）" },
         projectDir: { type: "string" },
       },
       required: ["text", "q1", "q2", "q3"],
@@ -58,12 +61,14 @@ export const TOOLS = [
   },
   {
     name: "memory_list",
-    description: "列出最近的记忆条目（分域计数）。",
+    description: "列出最近的记忆条目（分域计数；默认不含工具流水 tool-log，kind=tool 或 includeToolLog=true 可含）。",
     inputSchema: {
       type: "object",
       properties: {
         scope: { type: "string", enum: ["all", "project", "global"] },
         limit: { type: "number" },
+        kind: { type: "string", enum: ["note", "user", "tool", "fact"], description: "可选：按类型过滤；kind=tool 时包含工具流水(tool-log)" },
+        includeToolLog: { type: "boolean", description: "可选：包含工具调用流水(tool-log)；默认不含" },
         projectDir: { type: "string" },
       },
     },
@@ -134,6 +139,124 @@ export const TOOLS = [
       required: ["name"],
     },
   },
+  {
+    name: "memory_skill_recall",
+    description: "MCP 自带 Skill 按需召回：P0 常驻索引已自动注入不依赖本工具；P1 调用本工具才返回卡片（P2 默认不召回，includeP2=true 才含）。返回卡片含摘要/触发词/加载方式。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "当前任务/用户文本（关键词）" },
+        limit: { type: "number", description: "返回卡片数（默认 3，最多 20）" },
+        includeP2: { type: "boolean", description: "是否包含 P2（默认 false）" },
+        projectDir: { type: "string" },
+      },
+      required: ["prompt"],
+    },
+  },
+  {
+    name: "memory_skill_read",
+    description: "MCP 自带 Skill 按需读取正文（仅 active；≤200 行，超出截断并返回 path）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        maxLines: { type: "number", description: "最多返回行数（默认 200）" },
+        projectDir: { type: "string" },
+      },
+      required: ["name"],
+    },
+  },
+  {
+    name: "memory_goal_get",
+    description: "显式返回最新 /goal 块（explicit-mcp 宿主按需调用、每次幂等返回最新块，不宣称自动每轮注入；auto-hook 宿主可查；无活动目标返回 active=false）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        host: { type: "string", description: "宿主类型（opencode/codex/workbuddy/pi/loomy/hermes/generic-mcp/shell），默认 generic-mcp" },
+        projectDir: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "memory_goal_ask",
+    description: "目标达成后主动验收询问：将 active 目标置为 awaiting_acceptance（停注入），返回绑定 goalId/revision 的验收询问文本（模型据此向用户提问）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        goalId: { type: "string", description: "可选：必须匹配当前活动目标" },
+        actor: { type: "string", description: "发起询问方（默认 assistant）" },
+        projectDir: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "memory_goal_complete",
+    description: "验收确认后 goal_complete：校验明确肯定语义+当前 goalId+revision+已询问 → accepted/停止注入/归档（归档前写快照，accepted 审计保留）。模糊/反问/否定/子命令不算确认。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        goalId: { type: "string" },
+        revision: { type: "number" },
+        text: { type: "string", description: "用户验收回复原文（如 验收合格/达成目标/通过/可以了）" },
+        actor: { type: "string", description: "用户授权通道标识（user:cli / user:mcp 等）" },
+        userConfirmed: { type: "boolean", description: "默认 true；显式 false 时拒绝" },
+        userConfirmToken: { type: "string", description: "非用户通道（MCP）执行需用户通道签发的一次性确认令牌（issueUserConfirmToken；同用户授权通道凭据）" },
+        projectDir: { type: "string" },
+      },
+      required: ["goalId", "revision", "text", "actor"],
+    },
+  },
+  {
+    name: "memory_goal_cancel",
+    description: "取消目标（任一宿主会话/CLI/MCP 可发）：携带 goalId+actor，经 master/账本入口校验归属与用户授权后代写 cancel_requested（层 A 围栏 ≤10s 立即生效），无分支时直接终态 canceled（不归档 accepted）；无权限/不匹配拒绝并审计。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        goalId: { type: "string" },
+        revision: { type: "number" },
+        actor: { type: "string", description: "用户授权通道标识（user:cli / user:mcp 等）" },
+        reason: { type: "string" },
+        sessionId: { type: "string" },
+        host: { type: "string" },
+        userConfirmToken: { type: "string", description: "非用户通道（MCP）执行需用户通道签发的一次性确认令牌" },
+        projectDir: { type: "string" },
+      },
+      required: ["goalId", "actor"],
+    },
+  },
+  {
+    name: "memory_goal_reopen",
+    description: "误接受恢复 goal_reopen：用户发“撤销验收/重开目标”后按归档前快照恢复为 Active（原 accepted 审计保留、revision+1、重新注入）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        goalId: { type: "string" },
+        actor: { type: "string", description: "用户授权通道标识（user:cli / user:mcp 等）" },
+        text: { type: "string", description: "用户原文（撤销验收/重开目标 等）" },
+        reason: { type: "string" },
+        userConfirmToken: { type: "string", description: "非用户通道（MCP）执行需用户通道签发的一次性确认令牌" },
+        projectDir: { type: "string" },
+      },
+      required: ["goalId", "actor", "text"],
+    },
+  },
+  {
+    name: "memory_goal_resume",
+    description: "验收询问后用户回复否定/继续（如“还没有，继续做第三步”“未达成”）→ 清除 acceptanceAsked、回到 active 继续执行（重新注入目标块）；模糊/反问不处理。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        goalId: { type: "string" },
+        revision: { type: "number" },
+        text: { type: "string", description: "用户否定/继续回复原文（必填，需匹配否定/继续语义）" },
+        reason: { type: "string" },
+        actor: { type: "string", description: "调用方声明（仅记 actorDeclaredBy）" },
+        userConfirmToken: { type: "string", description: "非用户通道（MCP）执行需用户通道签发的一次性 resume 令牌" },
+        projectDir: { type: "string" },
+      },
+      required: ["goalId", "text"],
+    },
+  },
 ];
 
 export function textResult(obj) {
@@ -183,7 +306,7 @@ export function createDispatcher({ projectDir, dataDir, agent } = {}) {
     } catch {}
     try {
       if (name === "memory_search") {
-        return textResult(await m.search(args.query, { scope: args.scope || "all", limit: args.limit || 20 }));
+        return textResult(await m.search(args.query, { scope: args.scope || "all", limit: args.limit || 20, kind: args.kind || undefined, includeToolLog: args.includeToolLog === true || args.kind === "tool" }));
       }
       if (name === "memory_add") {
         const gate = checkMemoryWrite({
@@ -212,6 +335,8 @@ export function createDispatcher({ projectDir, dataDir, agent } = {}) {
           tags: args.tags,
           priority: pr,
           source: agentName || "mcp",
+          // T304 P2-1：手动 MCP 写入 kind=tool 默认普通记录；显式 toolLog:true 才写工具流水审计。
+          ...(args.kind === "tool" ? { toolLog: args.toolLog === true } : {}),
         });
         m.flush();
         return textResult(r);
@@ -223,7 +348,7 @@ export function createDispatcher({ projectDir, dataDir, agent } = {}) {
         return textResult(r);
       }
       if (name === "memory_list") {
-        return textResult(await m.list({ scope: args.scope || "all", limit: args.limit || 20 }));
+        return textResult(await m.list({ scope: args.scope || "all", limit: args.limit || 20, kind: args.kind || undefined, includeToolLog: args.includeToolLog === true || args.kind === "tool" }));
       }
       if (name === "memory_forget") {
         const r = await m.forget(args.id);
@@ -279,6 +404,80 @@ export function createDispatcher({ projectDir, dataDir, agent } = {}) {
           name: r.name,
           truncated: r.truncated === true,
         });
+        return textResult(r);
+      }
+      if (name === "memory_skill_recall") {
+        const prompt = String(args.prompt || "").trim();
+        if (!prompt) return errorResult("SKILL_PROMPT", "prompt 不能为空");
+        const limit = Math.max(1, Math.min(20, Number(args.limit) || 3));
+        const hits = recallSkills(m.dataDir, prompt, { projectId: m.pid, limit, includeP2: args.includeP2 === true });
+        const items = hits.map((h) => ({
+          id: h.skill.id,
+          name: h.skill.name,
+          level: h.skill.level,
+          scope: h.skill.scope,
+          score: h.score,
+          signals: h.signals,
+          callMode: skillCallMode(h.skill),
+          summary: String(h.skill.whenToUse || h.skill.description || "").replace(/\s+/g, " ").trim().slice(0, 120),
+          card: renderSkillCard(h),
+        }));
+        auditSkillEvent(m.dataDir, {
+          event: "recall",
+          agent: agentName || "mcp",
+          project: m.pid,
+          query: prompt,
+          count: items.length,
+        });
+        return textResult({ items, indexAlwaysInjected: true });
+      }
+      if (name === "memory_skill_read") {
+        const maxLines = Math.max(1, Math.min(500, Number(args.maxLines) || 200));
+        const r = skillGet(m.dataDir, args.name, { projectId: m.pid, maxLines });
+        if (!r) return errorResult("SKILL_NOT_FOUND", "找不到 skill: " + args.name);
+        if (r.ok === false) return errorResult("SKILL_NOT_ACTIVE", r.error);
+        auditSkillEvent(m.dataDir, {
+          event: "read",
+          agent: agentName || "mcp",
+          project: m.pid,
+          name: r.name,
+          truncated: r.truncated === true,
+        });
+        return textResult(r);
+      }
+      if (name === "memory_goal_get") {
+        const { loadActiveGoal, explicitGoalGet } = await import("./goal-runtime.mjs");
+        const goal = await loadActiveGoal(m);
+        const host = String(args.host || "generic-mcp").toLowerCase();
+        const rb = await m.recurrenceBlock();
+        const r = explicitGoalGet({ goal, host, recurrenceBlock: rb });
+        return textResult(r);
+      }
+      if (name === "memory_goal_ask") {
+        const gl = await import("./goal-lifecycle.mjs");
+        const r = await gl.askAcceptance(m, { goalId: String(args.goalId || ""), actor: String(args.actor || "assistant"), now: Date.now() });
+        return textResult(r);
+      }
+      if (name === "memory_goal_complete") {
+        const gl = await import("./goal-lifecycle.mjs");
+        // T404 r2 P2-2：MCP 非用户通道：actor 由传输层推导为 mcp:agent；args.actor 仅记 actorDeclaredBy；须携带用户通道签发的 userConfirmToken。
+        const r = await gl.completeGoal(m, { goalId: String(args.goalId || ""), revision: Number(args.revision), actor: "mcp:agent", declaredActor: String(args.actor || ""), userConfirmToken: String(args.userConfirmToken || ""), userConfirmed: args.userConfirmed !== false, text: String(args.text || ""), now: Date.now() });
+        return textResult(r);
+      }
+      if (name === "memory_goal_cancel") {
+        const gl = await import("./goal-lifecycle.mjs");
+        const r = await gl.cancelGoal(m, { goalId: String(args.goalId || ""), revision: args.revision == null ? undefined : Number(args.revision), actor: "mcp:agent", declaredActor: String(args.actor || ""), userConfirmToken: String(args.userConfirmToken || ""), issuedBy: { sessionId: String(args.sessionId || ""), host: String(args.host || "generic-mcp"), channel: "mcp" }, reason: String(args.reason || ""), now: Date.now() });
+        return textResult(r);
+      }
+      if (name === "memory_goal_reopen") {
+        const gl = await import("./goal-lifecycle.mjs");
+        const r = await gl.reopenGoal(m, { goalId: String(args.goalId || ""), actor: "mcp:agent", declaredActor: String(args.actor || ""), userConfirmToken: String(args.userConfirmToken || ""), userConfirmed: true, text: String(args.text || ""), reason: String(args.reason || ""), now: Date.now() });
+        return textResult(r);
+      }
+      if (name === "memory_goal_resume") {
+        const gl = await import("./goal-lifecycle.mjs");
+        // T404 r4 P3-2：MCP 非用户通道 actor=mcp:agent；args.actor 仅声明；需用户通道签发的 resume 令牌；text 必填匹配否定/继续语义。
+        const r = await gl.resumeAcceptance(m, { goalId: String(args.goalId || ""), revision: args.revision == null ? undefined : Number(args.revision), actor: "mcp:agent", declaredActor: String(args.actor || ""), userConfirmToken: String(args.userConfirmToken || ""), text: String(args.text || ""), reason: String(args.reason || ""), now: Date.now() });
         return textResult(r);
       }
       return textResult({ error: "未知工具: " + name });

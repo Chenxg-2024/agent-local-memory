@@ -1,0 +1,160 @@
+{
+  "schema": 4,
+  "flowId": "A",
+  "name": "最小示例",
+  "version": "4.0.0",
+  "status": "draft",
+  "owner": "Ansel · Chen",
+  "purpose": "演示单一源生成干净流程图、节点表与执行计划",
+  "scope": "最小可校验流程",
+  "nonGoals": "不实现运行时调度器",
+  "roles": {
+    "user": "用户",
+    "master": "ALM",
+    "workers": [
+      "worker-1"
+    ],
+    "reviewer": "GLM"
+  },
+  "groups": {
+    "S1": "入口与执行",
+    "S2": "收尾"
+  },
+  "externalSystems": [
+    "本地文件"
+  ],
+  "entry": "START",
+  "exits": [
+    "END"
+  ],
+  "specTasksTests": [
+    "spec.md",
+    "tasks.md",
+    "scripts/check-flowchart.test.mjs"
+  ],
+  "changeLog": [
+    {
+      "version": "4.0.0",
+      "date": "2026-12-27",
+      "note": "初始示例"
+    }
+  ],
+  "review": {
+    "reviewers": [
+      "GLM"
+    ],
+    "signoff": "",
+    "status": "draft"
+  },
+  "retention": {
+    "goalSupportDays": 30,
+    "taskEventDays": 30,
+    "handoffDays": 30,
+    "rawSnapshotDays": 7,
+    "auditDays": 7,
+    "confirmedMemory": "forever",
+    "hostSession": "never"
+  },
+  "stateMachines": [],
+  "parallel": [],
+  "nodes": [
+    {
+      "id": "START",
+      "kind": "start",
+      "group": "S1",
+      "name": "开始",
+      "desc": "流程开始",
+      "actor": "ALM",
+      "role": "system",
+      "views": {
+        "user": "图中 START",
+        "agent": "flow.exec.json#START"
+      }
+    },
+    {
+      "id": "G-01",
+      "kind": "action",
+      "group": "S1",
+      "name": "执行动作",
+      "desc": "执行动作并产出证据",
+      "actor": "ALM",
+      "role": "master",
+      "trigger": "入口触发",
+      "entry": "START 后",
+      "inputs": [
+        "输入"
+      ],
+      "hostFallback": "MCP 显式调用",
+      "anchor": "file.mjs fn",
+      "command": "node test.mjs",
+      "permissions": "只读/可写边界",
+      "budget": "≤1s；并发 1",
+      "idempotency": "按 ID 幂等",
+      "outputs": [
+        "产物路径"
+      ],
+      "decision": "无",
+      "assertions": [
+        "断言通过"
+      ],
+      "evidence": [
+        "日志/trace"
+      ],
+      "userPrompt": "用户可见提示",
+      "state": "task-store",
+      "recovery": "恢复/回滚点",
+      "errors": "错误码/重试/回退",
+      "termination": "完成定义",
+      "gate": {
+        "type": "none",
+        "note": "无"
+      },
+      "tests": [
+        "T-01"
+      ],
+      "requirements": [
+        "spec/task"
+      ],
+      "validation": "check-flowchart --strict",
+      "risks": [
+        "风险/未决问题"
+      ],
+      "scope": "project",
+      "retention": "taskEventDays",
+      "perfBaseline": "无",
+      "views": {
+        "user": "图中 G-01",
+        "agent": "flow.exec.json#G-01"
+      }
+    },
+    {
+      "id": "END",
+      "kind": "end",
+      "group": "S2",
+      "name": "结束",
+      "desc": "流程结束",
+      "actor": "ALM",
+      "role": "system",
+      "views": {
+        "user": "图中 END",
+        "agent": "flow.exec.json#END"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "E-01",
+      "from": "START",
+      "to": "G-01",
+      "label": "启动",
+      "type": "normal"
+    },
+    {
+      "id": "E-02",
+      "from": "G-01",
+      "to": "END",
+      "label": "完成",
+      "type": "normal"
+    }
+  ]
+}

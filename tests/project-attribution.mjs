@@ -43,12 +43,12 @@ check("B4 add() 写入即登记项目目录", metaA[pidA] && metaA[pidA].path ==
 const legacyDir = mkdtempSync(join(tmpdir(), "am-attr-legacy-"));
 writeFileSync(join(legacyDir, "memory.snapshot.json"), JSON.stringify({
   "mem:u_legacyrecord0001": { id: "mem:u_legacyrecord0001", title: "旧库记录", text: "旧库记录", kind: "note", scope: "project", projectID: "cafebabe", ts: Date.now() },
-  "meta:projects": { cafebabe: { path: "D:/legacy/project", projectName: "legacy" } },
+  "meta:projects": { cafebabe: { path: "<local-path>", projectName: "legacy" } },
 }), "utf8");
 const legacyMem = openMemory({ projectDir: projB, dataDir: legacyDir, detectRoot: false });
 legacyMem.store.refresh(true);
 const legacyMeta = (await legacyMem.store.get("meta:projects")) || {};
-check("B2 旧库 meta:projects 回补", legacyMeta["cafebabe"]?.path === "D:/legacy/project", JSON.stringify(legacyMeta));
+check("B2 旧库 meta:projects 回补", legacyMeta["cafebabe"]?.path === "<local-path>", JSON.stringify(legacyMeta));
 
 // ── 4) 落盘归属闸门：旧实例落盘不抹别处新登记 ──
 const memStale = openMemory({ projectDir: projA, dataDir, detectRoot: false });
@@ -74,7 +74,7 @@ await memReload.store.transaction((tx) => {
   tx.set("mem:u_trueorphan0001", { id: "mem:u_trueorphan0001", title: "真孤儿", text: "非法 pid", kind: "note", scope: "project", projectID: "not-a-hex!", ts: now });
   tx.set("mem:u_pathless00002", { id: "mem:u_pathless00002", title: "无登记桶", text: "合法 pid 但无登记", kind: "note", scope: "project", projectID: "a1b2c3d4", ts: now });
   const meta = tx.get("meta:projects") || {};
-  meta["e5f60718"] = { path: "Z:/definitely-missing-dir", projectName: "stale" };
+  meta["e5f60718"] = { path: "<local-path>", projectName: "stale" };
   tx.set("meta:projects", meta);
   tx.set("mem:u_globalorigin01", { id: "mem:u_globalorigin01", title: "全局来源", text: "来源 C:\\work\\proj", kind: "fact", scope: "global", projectID: "*", ts: now });
 });
@@ -108,7 +108,7 @@ const zero = await memReload.config();
 check("B10b 设 0 生效", zero.params.globalPriorityMax === 0, String(zero.params.globalPriorityMax));
 
 // ── 9) 手工归位：不存在目录拒绝、dry 只读、apply 登记、占用则归并 ──
-const bad = await manualAssociate(memReload, { pid: "aaaabbbb", path: "Z:/no-such-dir", apply: false });
+const bad = await manualAssociate(memReload, { pid: "aaaabbbb", path: "<local-path>", apply: false });
 check("B8 不存在目录拒绝", bad.ok === false && /不存在/.test(String(bad.error)), String(bad.error));
 await memReload.store.transaction((tx) => {
   tx.set("mem:u_manualb000001", { id: "mem:u_manualb000001", title: "手工桶", text: "x", kind: "note", scope: "project", projectID: "aaaabbbb", ts: now });

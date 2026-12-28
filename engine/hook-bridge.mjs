@@ -397,7 +397,7 @@ async function main() {
     ruleCount = rules.length;
     const ruleLines = rules.map((r) => {
       const title = clean(r.title || r.text.slice(0, 80));
-      const body = clean(r.text).slice(0, 300);
+      const body = clean(r.text);
       return `- [铁律] ${title}${body && body !== title ? " :: " + body : ""}`;
     });
     // 1.4.4 评审修复（P1-3）：铁律最多占注入预算的 40%，历史召回保底 60%。

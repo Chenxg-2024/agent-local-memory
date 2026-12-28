@@ -15,12 +15,50 @@ import { repoRootOf, docsDirOf, findDoc, scriptsDirOf } from "../engine/project-
 const W = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const ROOT = repoRootOf(W);
 const DOCS = docsDirOf(W);
-const HOME = homedir();
-// 运行时目录默认从当前用户推导，不写死作者机器；可用第 3 个参数覆盖。
-const RT = process.argv[4] || join(HOME, ".config", "opencode", "plugins", "agent-local-memory");
-const PKG = process.argv[2] ? resolve(process.argv[2]) : "";
-const EXPECT_ZIP = String(process.argv[3] || "").toUpperCase();
+const argAfter = (name, def) => {
+  const i = process.argv.indexOf("--" + name);
+  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : def;
+};
+// 位置参数：跳过 --flag 与其值（--home/--data-dir/--runtime/--zip/--package），兼容旧用法 [pkg] [zip] [runtimeDir] --predeploy。
+const positional = [];
+{
+  const flagWithValue = new Set(["--home", "--data-dir", "--runtime", "--zip", "--package"]);
+  for (let i = 2; i < process.argv.length; i++) {
+    const a = process.argv[i];
+    if (flagWithValue.has(a)) {
+      i++;
+      continue;
+    }
+    if (String(a).startsWith("--")) continue;
+    positional.push(a);
+  }
+}
+const posArg = (i) => positional[i - 2] || "";
+const HOME = resolve(argAfter("home", homedir()));
+const DATA_DIR = resolve(argAfter("data-dir", join(HOME, ".agent-memory")));
+// 运行时目录默认从当前用户推导，不写死作者机器；可用第 3 个位置参数或 --runtime 覆盖。
+const RT = posArg(4) || argAfter("runtime", "") || join(HOME, ".config", "opencode", "plugins", "agent-local-memory");
+const PKG = posArg(2) ? resolve(posArg(2)) : "";
+const EXPECT_ZIP = String(posArg(3) || argAfter("zip", "")).toUpperCase();
 const PREDEPLOY = process.argv.includes("--predeploy");
+const SKIP_RUNTIME = process.argv.includes("--skip-runtime");
+// 1.6.0 F6：读 registry.hostState——已排除同步/已归档的托管 skill 对宿主比对列豁免（EXEMPT，不计 DIFF）。
+let hostState = {};
+try {
+  const regFile = join(DATA_DIR, "skills", "registry.json");
+  if (existsSync(regFile)) {
+    const reg = JSON.parse(readFileSync(regFile, "utf8"));
+    if (reg && reg.hostState && typeof reg.hostState === "object") hostState = reg.hostState;
+  }
+} catch {}
+let exempt = 0;
+const hostStateOf = (hostKey) => {
+  const hn = String(hostKey).startsWith("loomy") ? "loomy" : String(hostKey);
+  const cur = hostState[hn] && typeof hostState[hn] === "object" ? hostState[hn] : {};
+  const excluded = Array.isArray(cur.excluded) ? cur.excluded : [];
+  const archived = cur.archived && typeof cur.archived === "object" ? cur.archived : {};
+  return { excluded, archived };
+};
 const META = JSON.parse(readFileSync(join(W, "project-meta.json"), "utf8"));
 const DELIVERY_DOC = String(META.version) + "-DELIVERY.md";
 
@@ -52,7 +90,7 @@ cmp("BLUEPRINT 工作副本" + (PKG ? "↔包" : ""), [findDoc(W, "BLUEPRINT.md"
 for (const file of ["CHANGELOG.md", "README.md", "BLUEPRINT.md", "VERSIONING.md"]) {
   cmp(file + " 工作副本↔包", PKG ? [findDoc(W, file), join(PKG, file)] : [findDoc(W, file)]);
 }
-cmp("SKILL(local-memory) 工作副本↔包", PKG ? [join(W, "skills/local-memory/SKILL.md"), join(PKG, "skills/local-memory/SKILL.md")] : [join(W, "skills/local-memory/SKILL.md")]);
+cmp("SKILL(project-blueprint) 工作副本↔包", PKG ? [join(W, "skills/project-blueprint/SKILL.md"), join(PKG, "skills/project-blueprint/SKILL.md")] : [join(W, "skills/project-blueprint/SKILL.md")]);
 cmp("SKILL(journal) 工作副本↔包", PKG ? [join(W, "skills/agent-local-memory-journal/SKILL.md"), join(PKG, "skills/agent-local-memory-journal/SKILL.md")] : [join(W, "skills/agent-local-memory-journal/SKILL.md")]);
 for (const f of ["local-memory.ts", "engine/shard.mjs", "engine/memory-engine.mjs", "engine/gui-server.mjs", "engine/length-standard.mjs", "engine/habits.mjs", "gui/app.js", "tests/run-all.mjs", "tools/full-consistency.mjs"]) {
   cmp(f + " 工作副本↔包", PKG ? [join(W, f), join(PKG, f)] : [join(W, f)]);
@@ -67,19 +105,23 @@ if (!PKG) {
 }
 
 // 运行时安装目录（--predeploy 时跳过：部署前运行时必然是旧版）
-if (PREDEPLOY) {
+if (PREDEPLOY || SKIP_RUNTIME) {
   skipped++;
-  console.log("SKIP  运行时安装目录（--predeploy：待部署；部署后去掉本参数重跑）");
+  console.log(
+    "SKIP  运行时安装目录（" + (PREDEPLOY ? "--predeploy：待部署；部署后去掉本参数重跑" : "--skip-runtime：仅宿主豁免校验") + "）",
+  );
 } else {
   cmp("CHANGELOG 运行时↔工作副本", [join(RT, "CHANGELOG.md"), findDoc(W, "CHANGELOG.md")]);
   cmp("BLUEPRINT 运行时↔工作副本", [join(RT, "BLUEPRINT.md"), findDoc(W, "BLUEPRINT.md")]);
   cmp("install.ps1 运行时↔工作副本", [join(RT, "install.ps1"), join(scriptsDirOf(W), "install.ps1")]);
   cmp("gui/app.js 运行时↔工作副本", [join(RT, "gui/app.js"), join(W, "gui/app.js")]);
-  for (const s of ["local-memory", "agent-local-memory-journal", "project-governance"]) {
+  for (const s of ["agent-local-memory-journal", "project-governance"]) {
     cmp("运行时插件skills " + s + " ↔ 工作副本", [join(RT, "skills", s, "SKILL.md"), join(W, "skills", s, "SKILL.md")]);
     cmp("薄启动器 " + s + " 运行时↔工作副本", [join(RT, "skills", s, "bin", "governance.mjs"), join(W, "skills", s, "bin", "governance.mjs")]);
   }
 
+  }
+  if (!PREDEPLOY) {
   // 各宿主已装 skill（存在才比；含中文分类目录副本）。
   // 路径从当前用户推导；Loomy 根目录带随机 id，用扫描而非写死。
   const hosts = {
@@ -89,14 +131,18 @@ if (PREDEPLOY) {
     pi: join(HOME, ".pi", "agent", "skills"),
     workbuddy: join(HOME, ".workbuddy", "skills"),
   };
-  for (const root of [join("C:/Users/Public/Loomy"), join("C:/Users/Public/Loomy")]) {
-    try {
-      for (const e of readdirSync(root, { withFileTypes: true })) {
-        if (!e.isDirectory()) continue;
-        const p = join(root, e.name, "opencode", "skills");
-        if (existsSync(p)) hosts["loomy-" + e.name] = p;
-      }
-    } catch {}
+  // 1.6.0 F6：临时 HOME 沙盘不扫描真实公共 Loomy 目录（仅真实 HOME 才扫，与 engine/skills.mjs 一致）。
+  const isRealHome = resolve(HOME).toLowerCase() === resolve(homedir()).toLowerCase();
+  if (isRealHome) {
+    for (const root of [join("<local-path>")]) {
+      try {
+        for (const e of readdirSync(root, { withFileTypes: true })) {
+          if (!e.isDirectory()) continue;
+          const p = join(root, e.name, "opencode", "skills");
+          if (existsSync(p)) hosts["loomy-" + e.name] = p;
+        }
+      } catch {}
+    }
   }
   const cn = "记忆与蒸馏";
   const nodeExe = process.platform === "win32"
@@ -121,7 +167,22 @@ if (PREDEPLOY) {
     return shaText(src);
   };
   for (const [h, p] of Object.entries(hosts)) {
-    for (const s of ["local-memory", "agent-local-memory-journal", "project-governance"]) {
+    for (const s of ["agent-local-memory-journal", "project-governance"]) {
+      const hsState = hostStateOf(h);
+      const hsExcluded = hsState.excluded.includes(s);
+      const hsArchived = !!hsState.archived[s];
+      const presentFiles = [join(p, s), join(p, cn, s)].map((d) => join(d, "SKILL.md")).filter((f) => existsSync(f));
+      if (hsExcluded) {
+        exempt++;
+        console.log("EXEMPT  已装 " + s + " " + h + "（hostState 排除）  " + (presentFiles.length ? sha(presentFiles[0]) : "absent"));
+        continue;
+      }
+      if (hsArchived && presentFiles.length === 0) {
+        exempt++;
+        console.log("EXEMPT  已装 " + s + " " + h + "（hostState 归档·宿主无副本）  absent");
+        continue;
+      }
+      // P2-7：archived 但宿主仍有副本时不豁免，继续比对（不同判 DIFF；相同则 SAME）。
       for (const dir of [join(p, s), join(p, cn, s)]) {
         const f = join(dir, "SKILL.md");
         if (!existsSync(f)) continue;
@@ -154,5 +215,9 @@ if (EXPECT_ZIP) {
   console.log("SKIP  包哈希记录核对（未传 expectedZipSha256）");
 }
 
-console.log(bad === 0 ? "ALL CONSISTENT" + (skipped ? "（跳过 " + skipped + " 项）" : "") : "INCONSISTENT count=" + bad);
+console.log(
+  bad === 0
+    ? "ALL CONSISTENT" + (skipped || exempt ? "（" + (skipped ? "跳过 " + skipped + " 项" : "") + (skipped && exempt ? "，" : "") + (exempt ? "豁免 " + exempt + " 项" : "") + "）" : "")
+    : "INCONSISTENT count=" + bad,
+);
 process.exit(bad ? 1 : 0);

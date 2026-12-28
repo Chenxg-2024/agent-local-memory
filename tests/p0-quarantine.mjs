@@ -132,7 +132,7 @@ try {
   check("未裁决冲突可由 GUI 冲突列表读取且含该对 ID", cfList.status === 200 && cfRows.some((x) => x && x.resolved === false && [x.a, x.b].map(String).includes(l0Rule.id) && [x.a, x.b].map(String).includes(qConflict.id)), JSON.stringify(cfRows.slice(-2)));
   const serverJs = readFileSync(fileURLToPath(new URL("../engine/gui-server.mjs", import.meta.url)), "utf8");
   const appJs = readFileSync(fileURLToPath(new URL("../gui/app.js", import.meta.url)), "utf8");
-  check("GUI 静态：合并单表含已隔离候选类别与恢复/直接晋升/重新隔离入口", ["data-mv-toggle", "data-mv-detail", "data-mv-all", "data-mv-row", "mv-table", "已隔离候选", "data-pq-restore", "data-pq-promote", "恢复候选", "直接晋升 P0", "data-p0=\"reisolate\"", "已从隔离恢复", "重新隔离", "/api/p0/candidates/quarantine/restore", "/api/p0/candidates/quarantine/promote", "/api/p0/candidates/quarantine/reisolate"].every((s) => appJs.includes(s)), "app.js markers");
+  check("GUI 静态：合并单表含已隔离候选类别与恢复/直接晋升/重新隔离入口", ["data-mv-toggle", "data-mv-detail", "data-mv-all", "data-mv-row", "mv-table", "已隔离候选", "data-pq-restore", "data-pq-promote", "恢复候选", "直接晋升 R0 全局铁律", "data-p0=\"reisolate\"", "已从隔离恢复", "重新隔离", "/api/p0/candidates/quarantine/restore", "/api/p0/candidates/quarantine/promote", "/api/p0/candidates/quarantine/reisolate"].every((s) => appJs.includes(s)), "app.js markers");
   check("后端路由：quarantine restore/reisolate/promote 均存在", ["/api/p0/candidates/quarantine/restore", "/api/p0/candidates/quarantine/reisolate", "/api/p0/candidates/quarantine/promote"].every((s) => serverJs.includes(s)), "server routes");
   check("旧只读隔离文案已替换为可操作表格（无旧 details 只读说明）", !appJs.includes("只读审计；不会自动删除、写入 P0 或执行合并"), "old read-only quarantine text");
 

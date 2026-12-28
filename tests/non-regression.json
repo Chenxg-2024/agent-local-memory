@@ -16,6 +16,17 @@
     "bench-7nodes": "R2 7 关键节点基准与 SLO 实测脚本（手动慢基准，非每日回归）",
     "bench-load-worker": "R2 基准压测 worker 线程（由 bench-7nodes 启动）",
     "node-lag-acceptance": "R2 Node 事件循环 lag 主验收脚本（可写一次性沙箱直连 Node 并发8快照+写负载：10s 预热+60s，约 80s 手动慢验收）",
-    "plugin-glm-isolated-propagation.mjs": "R2 真实 plugin-glm 隔离实例暂停/恢复传播补测（临时数据目录/随机端口/临时 profile，autoStart=false 不触碰真实 9030 与真实数据；需本机已安装 plugin-glm，手动验收脚本）"
+    "plugin-glm-isolated-propagation.mjs": "R2 真实 plugin-glm 隔离实例暂停/恢复传播补测（临时数据目录/随机端口/临时 profile，autoStart=false 不触碰真实 9030 与真实数据；需本机已安装 plugin-glm，手动验收脚本）",
+    "v7-quality-gate.mjs": "v7 套件：由 tests/v7-e4-atomic-summary.mjs 统一 spawn 执行并在 E4 汇总校验（期望输出 V7 QUALITY GATE OK），不单列默认回归",
+    "v7-identity.mjs": "v7 套件：由 tests/v7-e4-atomic-summary.mjs 统一 spawn 执行并在 E4 汇总校验（期望输出 V7 IDENTITY OK），不单列默认回归",
+    "v7-archive.mjs": "v7 套件：由 tests/v7-e4-atomic-summary.mjs 统一 spawn 执行并在 E4 汇总校验（期望输出 V7 ARCHIVE OK），不单列默认回归",
+    "v7-distill-patrol.mjs": "v7 套件：由 tests/v7-e4-atomic-summary.mjs 统一 spawn 执行并在 E4 汇总校验（期望输出 V7 DISTILL PATROL OK），不单列默认回归",
+    "v7-memory-layers.mjs": "v7 套件：由 tests/v7-e4-atomic-summary.mjs 统一 spawn 执行并在 E4 汇总校验（期望输出 V7 MEMORY LAYERS OK），不单列默认回归",
+    "v7-budget-perm.mjs": "v7 套件：由 tests/v7-e4-atomic-summary.mjs 统一 spawn 执行并在 E4 汇总校验（期望输出 V7 BUDGET PERM OK），不单列默认回归",
+    "v7-five-projects-e2e.mjs": "v7 套件：由 tests/v7-e4-atomic-summary.mjs 统一 spawn 执行并在 E4 汇总校验（期望输出 V7 E2 FIVE PROJECTS OK），不单列默认回归",
+    "v7-hundred-checkpoints.mjs": "v7 套件：由 tests/v7-e4-atomic-summary.mjs 统一 spawn 执行并在 E4 汇总校验（期望输出 V7 E3 CHECKPOINTS），不单列默认回归",
+    "v7-cli.mjs": "v7 套件：由 tests/v7-e4-atomic-summary.mjs 统一 spawn 执行并在 E4 汇总校验（期望输出 V7 CLI OK），不单列默认回归",
+    "v7-gui.mjs": "v7 套件：由 tests/v7-e4-atomic-summary.mjs 统一 spawn 执行并在 E4 汇总校验（期望输出 V7 GUI OK），不单列默认回归",
+    "v7-legacy-bridge.mjs": "v7 套件：由 tests/v7-e4-atomic-summary.mjs 统一 spawn 执行并在 E4 汇总校验（期望输出 V7 LEGACY BRIDGE OK），不单列默认回归"
   }
 }

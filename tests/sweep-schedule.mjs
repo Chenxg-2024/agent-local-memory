@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSandbox, resolveDataDir } from "../engine/paths.mjs";
 import { sweepPaths } from "../engine/sweep.mjs";
-import { sweepDue, deepSweepDue, maybeSweep, recordSpawnFailure, backoffMs, loadProjectPaths, ATTEMPT_WATCHDOG_MS, FAST_INTERVAL_MS } from "../engine/sweep-schedule.mjs";
+import { sweepDue, deepSweepDue, maybeSweep, recordSpawnFailure, backoffMs, loadProjectPaths, ATTEMPT_WATCHDOG_MS, FAST_INTERVAL_MS, SWEEP_EXIT_LOCKED } from "../engine/sweep-schedule.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "am-sched-"));
 openSandbox(root);
@@ -83,6 +83,35 @@ try {
   const stAfter = JSON.parse(readFileSync(stateFile, "utf8"));
   check("spawn 后 state 更新", Date.parse(stAfter.lastFastAt) > oldTs, JSON.stringify(stAfter));
 
+  // 1.6.0 修复轮 F9（P2-3）：清理锁被占用（locked:true）→ CLI 专用退出码 75 → 不记 spawnErrors/no-state、不写退避。
+  const lockFile = join(dd, "tmp", "cleanup", ".lock");
+  writeFileSync(lockFile, JSON.stringify({ pid: process.pid, ts: Date.now() }), "utf8");
+  writeFileSync(stateFile, JSON.stringify({ lastFastAt: new Date(oldTs).toISOString() }), "utf8");
+  let lockedExit = null;
+  let lockedResolve;
+  const lockedDone = new Promise((resolve) => {
+    lockedResolve = resolve;
+  });
+  const rLocked = maybeSweep(dd, {
+    onExit: (code) => {
+      lockedExit = code;
+      lockedResolve();
+    },
+  });
+  const lockedFinished = await Promise.race([
+    lockedDone.then(() => true),
+    new Promise((res) => setTimeout(() => res(false), 8000)),
+  ]);
+  const stLocked = JSON.parse(readFileSync(stateFile, "utf8"));
+  check(
+    "锁被占用走专用退出码 75 不记失败",
+    rLocked.ok === true && lockedFinished && lockedExit === SWEEP_EXIT_LOCKED && !stLocked.spawnErrors && !stLocked.nextRetryAt && !stLocked.lastSpawnError,
+    JSON.stringify({ exit: lockedExit, finished: lockedFinished, spawnErrors: stLocked.spawnErrors, nextRetryAt: stLocked.nextRetryAt, lastSpawnError: stLocked.lastSpawnError }),
+  );
+  try {
+    rmSync(lockFile, { force: true });
+  } catch {}
+
   const fixed = Date.parse("2026-12-12T12:00:00Z");
   writeFileSync(stateFile, JSON.stringify({}));
   check("deep 无记录视为到期", deepSweepDue(dd, { now: fixed }).due === true, "");
@@ -90,6 +119,10 @@ try {
   check("当日深扫过不到期", deepSweepDue(dd, { now: fixed }).due === false, "");
   writeFileSync(stateFile, JSON.stringify({ lastDeepAt: "2026-12-12T11:00:00Z", nextRetryAt: "2026-12-12T13:00:00Z" }));
   check("deep 退避期不到期", deepSweepDue(dd, { now: fixed }).due === false, "");
+  // 1.6.0 修复轮 F9（P2-3）：未来 lastDeepAt（时钟回拨/测试注入）与 sweepDue 一致按到期处理（返回 last:0）。
+  writeFileSync(stateFile, JSON.stringify({ lastDeepAt: "2026-12-15T11:00:00Z" }));
+  const futureDue = deepSweepDue(dd, { now: fixed });
+  check("deep 未来时间按到期处理", futureDue.due === true && futureDue.last === 0, JSON.stringify(futureDue));
 } finally {
   try {
     rmSync(root, { recursive: true, force: true });

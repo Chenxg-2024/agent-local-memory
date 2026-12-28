@@ -2,8 +2,9 @@
   "schema": 1,
   "name": "agent-local-memory",
   "product": "agent-memory",
-  "version": "1.5.14",
-  "releaseLabel": "1.5.14-fixed-r2",
+  "version": "1.6.0",
+  "releaseLabel": "1.6.0-fixed-r2",
+  "buildTag": "fixed-r2-20261226",
   "description": "Cross-agent persistent memory for OpenCode / Codex / WorkBuddy / Pi / Loomy / Hermes",
   "agents": [
     "opencode",

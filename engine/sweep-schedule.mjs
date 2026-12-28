@@ -7,6 +7,8 @@ import { sweepPaths } from "./sweep.mjs";
 
 export const FAST_INTERVAL_MS = 12 * 3600000;
 export const ATTEMPT_WATCHDOG_MS = 10 * 60000;
+// 1.6.0 修复轮 F9（P2-3）：清理锁被其他进程占用时 CLI 的专用退出码（不是失败，不记 spawnErrors/退避）。
+export const SWEEP_EXIT_LOCKED = 75;
 
 function readState(dataDir) {
   try {
@@ -39,6 +41,8 @@ export function deepSweepDue(dataDir, { now = Date.now() } = {}) {
   if (retryAt > now) return { due: false, retryAt: st.nextRetryAt };
   const last = Date.parse(st.lastDeepAt || "") || 0;
   if (!last) return { due: true };
+  // 未来时间（时钟回拨/测试注入）与 sweepDue 一致：视为无效记录、到期。否则会被当成“跨日”反复触发。
+  if (last > now + 60000) return { due: true, last: 0 };
   return { due: new Date(last).toDateString() !== new Date(now).toDateString() };
 }
 
@@ -118,7 +122,9 @@ export function spawnSweep(dataDir, { mode = "fast", onExit, projects } = {}) {
     };
     child.once("error", (err) => fail(String((err && err.message) || err)));
     child.once("exit", (code) => {
-      if (code !== 0) {
+      if (code === SWEEP_EXIT_LOCKED) {
+        // 1.6.0 修复轮 F9（P2-3）：已有清理任务持锁，本子进程早退未写 state 属正常跳过；不记失败、不退避。
+      } else if (code !== 0) {
         fail("exit=" + code);
       } else {
         try {

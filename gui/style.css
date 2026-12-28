@@ -142,6 +142,11 @@ th .col-resize { position: absolute; right: 0; top: 0; width: 6px; height: 100%;
 .skill-sub { color: #94a3b8; font-size: 10.5px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; }
 .skill-preview { white-space: pre-wrap; font: 11.5px/1.7 Consolas, "Microsoft YaHei", monospace; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 9px; padding: 12px; max-height: 52vh; overflow: auto; color: #334155; }
 .skill-preview-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+/* 1.6.0-fixed-r2 M5 T502：Skill 查询/筛选/批量操作栏固定在列表滚动区之外（sticky 紧贴 66px 顶栏），长列表仅在 #libScroll 内滚动 */
+.skill-fixed-bar { position: sticky; top: 66px; z-index: 6; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; margin-bottom: 10px; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; box-shadow: 0 6px 18px rgba(15, 23, 42, .06); }
+.skill-fixed-bar .alm-toolbar { margin-bottom: 0; }
+.skill-scroll { max-height: min(62vh, 720px); overflow-y: auto; overflow-x: hidden; padding: 12px; background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; }
+.skill-scroll:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
 
 /* 底部路径 */
 .status { flex-wrap: wrap; row-gap: 4px; }
@@ -174,3 +179,11 @@ th .col-resize { position: absolute; right: 0; top: 0; width: 6px; height: 100%;
 .mcp-acts { display: inline-flex; gap: 4px; flex-wrap: wrap; }
 .mcp-acts .btn { padding: 3px 7px; font-size: 10.5px; }
 @media (max-width: 760px) { .mcp-grid { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); } .mcp-card { width: 100%; } }
+/* T201 首屏：骨架屏 + 错误重试态 */
+.first-screen-error { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 12px; padding: 10px 14px; border: 1px solid #fecaca; border-radius: 10px; background: #fef2f2; color: #b91c1c; font-size: 12px; }
+.first-screen-error[hidden] { display: none; }
+.skeleton-row td { padding-top: 10px; padding-bottom: 10px; }
+.sk-line { height: 14px; border-radius: 6px; background: linear-gradient(90deg, #eef2f7 25%, #f8fafc 37%, #eef2f7 63%); background-size: 400% 100%; animation: sk-shimmer 1.2s ease-in-out infinite; }
+.first-screen-loading .kpi .num { color: transparent; border-radius: 6px; background: linear-gradient(90deg, #eef2f7 25%, #f8fafc 37%, #eef2f7 63%); background-size: 400% 100%; animation: sk-shimmer 1.2s ease-in-out infinite; }
+.first-screen-loading .table-foot { opacity: .45; }
+@keyframes sk-shimmer { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }

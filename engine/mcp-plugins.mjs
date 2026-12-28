@@ -828,6 +828,105 @@ function killPid(pid) {
   } catch {}
 }
 
+// 1.6.0 修复轮 F10（P0）：强制清理插件进程（含 native 暂停保留进程、子进程树、野进程）。
+// 匹配：运行锁 pid、health.pid、命令行含插件 root（正/反斜杠）、命令行含 manifest lifecycle 脚本名。
+function normWinPath(p) {
+  return String(p || "").replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+}
+function listPluginProcesses(dataDir, id, entry, rootOverride, options = {}) {
+  const root = rootOverride || (entry && entry.sourceDir) || join(pluginsRoot(dataDir), id);
+  const rootNorm = normWinPath(root);
+  const rootSlash = rootNorm.replace(/\\/g, "/");
+  const lock = readRunLock(dataDir, id);
+  const pids = new Set();
+  if (lock && Number(lock.pid) > 0 && pidAlive(lock.pid)) pids.add(Number(lock.pid));
+  if (entry && entry.health && Number(entry.health.pid) > 0 && pidAlive(entry.health.pid)) pids.add(Number(entry.health.pid));
+  // 默认只按 lock/health pid（快）；scanWild=true 时才做一次 PowerShell 扫描（端口占用者 + 命令行含 root 的野进程）。
+  if (options.scanWild === false) return [...pids];
+  const mf = (entry && entry.manifest) || {};
+  let port = Number(mf.port) || 0;
+  if (!port) {
+    try {
+      const u = new URL(String(mf.url || (mf.health && mf.health.url) || ""));
+      port = Number(u.port) || 0;
+    } catch {}
+  }
+  if (process.platform === "win32") {
+    try {
+      const q = (s) => "'" + String(s).replace(/'/g, "''") + "'";
+      const ps =
+        "$ErrorActionPreference='SilentlyContinue'; $pids=@(); " +
+        (port > 0 ? "try { Get-NetTCPConnection -LocalPort " + port + " -State Listen | ForEach-Object { $pids += [int]$_.OwningProcess } } catch {}; " : "") +
+        "$r=" + q(rootNorm) + "; $rs=" + q(rootSlash) + "; $rb=$r+'\\'; $rsb=$rs+'/'; " +
+        "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | ForEach-Object { $c=([string]$_.CommandLine).ToLower(); if ($c.Contains($rb) -or $c.Contains($rsb) -or $c.EndsWith($r) -or $c.EndsWith($rs)) { $pids += [int]$_.ProcessId } }; " +
+        "$pids | Sort-Object -Unique | ConvertTo-Json -Compress";
+      const r = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", timeout: 8000, windowsHide: true });
+      let arr = [];
+      try {
+        const j = JSON.parse(String(r.stdout || "").trim() || "[]");
+        arr = Array.isArray(j) ? j : [j];
+      } catch {}
+      for (const p of arr) {
+        const pid = Number(p) || 0;
+        if (pid > 0 && pid !== process.pid && pid !== process.ppid && pidAlive(pid)) pids.add(pid);
+      }
+    } catch {}
+  }
+  return [...pids];
+}
+
+export async function forceKillPluginProcesses(dataDir, id, entry, options = {}) {
+  const root = options.root || (entry && entry.sourceDir) || join(pluginsRoot(dataDir), id);
+  const mf = (entry && entry.manifest) || options.manifest || {};
+  const fakeEntry = { id, sourceDir: root, manifest: mf };
+  const killed = [];
+  const scanWild = options.scanWild !== false;
+  const pids = listPluginProcesses(dataDir, id, fakeEntry, root, { scanWild });
+  for (const pid of pids) {
+    if (!pidAlive(pid)) continue;
+    killPid(pid);
+    killed.push(pid);
+  }
+  if (rustLifecycleReady()) {
+    try {
+      const jt = await rustLifecycleTerminate(fakeEntry, dataDir);
+      if (jt && jt.ok && Array.isArray(jt.pids)) {
+        for (const p of jt.pids) {
+          if (pidAlive(p)) {
+            killPid(p);
+            killed.push(Number(p));
+          }
+        }
+      }
+    } catch {}
+  }
+  const deadline = Date.now() + Math.max(500, Number(options.timeoutMs) || 3000);
+  let remaining = [];
+  while (Date.now() < deadline) {
+    remaining = pids.filter((p) => pidAlive(p));
+    if (!remaining.length) break;
+    await delay(120);
+  }
+  if (!remaining.length && scanWild) {
+    const again = listPluginProcesses(dataDir, id, fakeEntry, root, { scanWild: true }).filter((p) => pidAlive(p));
+    if (again.length) {
+      for (const p of again) {
+        killPid(p);
+        killed.push(p);
+      }
+      await delay(300);
+      remaining = again.filter((p) => pidAlive(p));
+    }
+  }
+  if (!remaining.length) {
+    try {
+      const lk = readRunLock(dataDir, id);
+      if (lk && lk.external !== true && !pidAlive(lk.pid)) rmSync(runtimeLockPath(dataDir, id), { force: true });
+    } catch {}
+  }
+  return { ok: remaining.length === 0, killed: [...new Set(killed)], remaining };
+}
+
 const RUST_LIFECYCLE_EXE = process.platform === "win32" ? fileURLToPath(new URL("../tools/alm-gateway/alm-lifecycle.exe", import.meta.url)) : "";
 function rustLifecycleReady() { return !!RUST_LIFECYCLE_EXE && existsSync(RUST_LIFECYCLE_EXE); }
 function rustLifecycleKey(entry, dataDir) {
@@ -1345,18 +1444,35 @@ export async function stopPlugin(dataDir, id, options = {}) {
     }).catch(() => {});
   };
   const stop = entry.manifest && entry.manifest.lifecycle && entry.manifest.lifecycle.stop;
+  const forceKill = options.force !== false;
   if (!stop) {
     if (!running) {
+      let fk = { ok: true, killed: [], remaining: [] };
+      if (forceKill) fk = await forceKillPluginProcesses(dataDir, id, entry, { timeoutMs: 2500, scanWild: options.scanWild === true });
+      if (!fk.ok) return { ok: false, running: true, unsupportedStop: true, error: "仍有进程存活：" + fk.remaining.join(","), remaining: fk.remaining };
       try { rmSync(runtimeLockPath(dataDir, id), { force: true }); } catch {}
       if (entry.lastHealth === "healthy" || pauseWanted) await updateStopped();
-      return { ok: true, running: false, alreadyStopped: true };
+      return { ok: true, running: false, alreadyStopped: true, ...(fk.killed.length ? { terminatedByJob: true, terminatedPids: fk.killed } : {}) };
+    }
+    if (forceKill && !(lock && lock.external === true && !(Number(lock.pid) > 0))) {
+      const fk = await forceKillPluginProcesses(dataDir, id, entry, { timeoutMs: 3000, scanWild: options.scanWild === true });
+      if (fk.ok) {
+        try { rmSync(runtimeLockPath(dataDir, id), { force: true }); } catch {}
+        await updateStopped();
+        return { ok: true, running: false, terminatedByJob: true, terminatedPids: fk.killed, forced: true };
+      }
+      return { ok: false, running: true, unsupportedStop: true, error: "manifest 未声明 lifecycle.stop 且强制停止失败：" + fk.remaining.join(","), remaining: fk.remaining };
     }
     return { ok: false, running: true, unsupportedStop: true, error: "manifest 未声明 lifecycle.stop，请手动停止" };
   }
   if (!running) {
+    let fk = { ok: true, killed: [], remaining: [] };
+    // 外部手动实例（external-unmanaged，未纳管）不被 ALM 停止/强杀；其余无锁野进程按 root/端口强制清理。
+    if (forceKill && entry.externalUnmanaged !== true) fk = await forceKillPluginProcesses(dataDir, id, entry, { timeoutMs: 2500, scanWild: options.scanWild === true });
+    if (!fk.ok) return { ok: false, running: true, error: "仍有进程存活：" + fk.remaining.join(","), remaining: fk.remaining };
     if (pauseWanted) await updateStopped();
     else if (entry.lastHealth === "healthy") await updateEntry(dataDir, id, (e) => { e.lastHealth = "stale"; e.lastError = ""; }).catch(() => {});
-    return { ok: true, running: false, alreadyStopped: true };
+    return { ok: true, running: false, alreadyStopped: true, ...(fk.killed.length ? { terminatedByJob: true, terminatedPids: fk.killed } : {}) };
   }
   const limit = Math.min(15000, Math.max(1000, Number(options.stopTimeoutMs) || 13000));
   const r = await runLifecycle(entry, stop, { home, dataDir, maxTimeoutMs: limit });
@@ -1386,11 +1502,27 @@ export async function stopPlugin(dataDir, id, options = {}) {
         log(dataDir, "stop " + id + " job-residual-terminated pids=" + terminatedPids.join(","));
       }
     }
+    if (forceKill) {
+      const fk = await forceKillPluginProcesses(dataDir, id, entry, { timeoutMs: 2500, scanWild: options.scanWild === true });
+      if (!fk.ok) {
+        await updateEntry(dataDir, id, (e) => { e.lastHealth = "error"; e.lastError = "停止后仍有进程存活：" + fk.remaining.join(","); }).catch(() => {});
+        return { ok: false, running: true, error: "停止后仍有进程存活：" + fk.remaining.join(","), remaining: fk.remaining };
+      }
+      terminatedPids = [...new Set([...terminatedPids, ...fk.killed])];
+    }
     return { ok: true, running: false, code: r.code, ...(terminatedPids.length ? { terminatedByJob: true, terminatedPids } : {}) };
   }
   const fr = await forceStopOwnedJob(dataDir, id, entry, target, pauseWanted, r.error || ("stop exit=" + r.code));
   if (fr.ok) {
     return { ok: true, running: false, code: r.code, terminatedByJob: true, terminatedPids: fr.pids || [], stopError: r.error || ("stop exit=" + r.code) };
+  }
+  if (forceKill) {
+    const fk = await forceKillPluginProcesses(dataDir, id, entry, { timeoutMs: 3000, scanWild: options.scanWild === true });
+    if (fk.ok) {
+      try { rmSync(runtimeLockPath(dataDir, id), { force: true }); } catch {}
+      await updateStopped();
+      return { ok: true, running: false, code: r.code, terminatedByJob: true, terminatedPids: fk.killed, forced: true, stopError: r.error || ("stop exit=" + r.code) };
+    }
   }
   await updateEntry(dataDir, id, (e) => { e.lastHealth = "error"; e.lastError = r.error || ("stop exit=" + r.code); }).catch(() => {});
   return { ok: false, running, error: r.error || ("stop exit=" + r.code), code: r.code };
@@ -1886,7 +2018,8 @@ export async function togglePlugin(dataDir, id, enabled, options = {}) {
     e.guard = { ...(e.guard || {}), state: "off", nextAttemptAt: 0 };
   });
   if (!set.ok) return set;
-  const st = await stopPlugin(dataDir, id, { ...options, pause: false, internal: true });
+  // 关闭托管运行只停止 ALM 托管实例，不强制杀外部手动实例（external-unmanaged 不受保护但不被 ALM 杀）。
+  const st = await stopPlugin(dataDir, id, { ...options, pause: false, internal: true, force: false });
   return { ...st, autostart: false, serviceEnabled: false };
 }
 
@@ -1936,7 +2069,7 @@ export async function stopAutostartPlugins(dataDir) {
     // 兼容旧条目：serviceEnabled 未定义且 autostart=true 仍按旧 teardown 停止。
     if (p.autostart === true && p.serviceEnabled === undefined && stopSupportedOf(p)) {
       try {
-        const r = await stopPlugin(dataDir, p.id, { pause: false, internal: true });
+        const r = await stopPlugin(dataDir, p.id, { pause: false, internal: true, force: false });
         if (r.ok) stopped.push(p.id);
       } catch {}
     }
@@ -2467,9 +2600,13 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
         runLock = readRunLock(dataDir, id);
       }
       if (prev) {
-        const stopResponse = await stopPlugin(dataDir, id, { home, pause: false, internal: true });
+        const stopResponse = await stopPlugin(dataDir, id, { home, pause: false, internal: true, force: true });
         if (!stopResponse.ok) {
           return { ok: false, code: stopResponse.unsupportedStop ? "running-unsupported-stop" : "stop-failed", error: "升级前停止运行实例失败：" + (stopResponse.error || "unknown"), blockers: [healthBlocker("stop-failed", stopResponse.error || "stop failed")] };
+        }
+        const fkPrev = await forceKillPluginProcesses(dataDir, id, prev, { timeoutMs: 3000, scanWild: true });
+        if (!fkPrev.ok) {
+          return { ok: false, code: "stop-failed", error: "升级前清理旧实例/野进程失败，仍有进程存活：" + fkPrev.remaining.join(","), blockers: [healthBlocker("stop-failed", "wild processes remain: " + fkPrev.remaining.join(","))] };
         }
         // 停止后必须确认 health 身份消失（插件端口可能延迟释放；最多等 2s）。
         const stopDeadline = Date.now() + 2000;
@@ -2570,8 +2707,9 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
       agents: {},
       autostart,
       ...(serviceEnabled !== undefined ? { serviceEnabled } : {}),
-      ...(prev && prev.pausedByUser === true ? { pausedByUser: true } : {}),
-      ...(serviceEnabled === true ? { desired: (prev && prev.pausedByUser === true) ? "paused" : "run" } : (prev && prev.desired ? { desired: prev.desired } : {})),
+      // 1.6.0 修复轮 F10：显式 autostart/serviceEnabled=true 的更新/安装清除暂停标记（更新后按托管开关启动）；否则保留原暂停态。
+      ...(prev && prev.pausedByUser === true && options.autostart !== true && options.serviceEnabled !== true ? { pausedByUser: true } : {}),
+      ...(serviceEnabled === true ? { desired: (prev && prev.pausedByUser === true && options.autostart !== true && options.serviceEnabled !== true) ? "paused" : "run" } : (prev && prev.desired ? { desired: prev.desired } : {})),
       ...(installerSkippedDiagnostic ? { installerDiagnostic: { skipped: true, reason: "no-run-installer", at: now() } } : {}),
     ...(prev && prev.adoptedFromPreseed === true ? { adoptedFromPreseed: true } : {}),
       ...(prev && prev.adoptedFromUnmarked === true ? { adoptedFromUnmarked: true } : {}),
@@ -2645,6 +2783,9 @@ export async function installPlugin(dataDir, sourceDir, options = {}) {
     }
 
     if (lock) lock.renew();
+    // 1.6.0 修复轮 F10（P0）：注册能力前强制清理该插件野进程（同 root/命令/端口），确认无存活后再写注册表。
+    const fkWild = await forceKillPluginProcesses(dataDir, id, { sourceDir: target, manifest: finalManifest }, { timeoutMs: 3000, scanWild: true });
+    if (!fkWild.ok) throw new Error("注册前仍有野进程存活：" + fkWild.remaining.join(","));
     const commitFn = typeof options.commitRegistryImpl === "function" ? options.commitRegistryImpl : commitRegistry;
     const committed = await commitFn(dataDir, (cur) => {
       if (cur.plugins[id] && options.force !== true) return { ok: false, error: "插件已存在：" + id + "（升级请用 force）" };
@@ -2839,6 +2980,12 @@ export async function adoptPlugin(dataDir, dir, options = {}) {
     const installedDetected = detectPlugin(root);
     const finalManifest = validateManifest({ ...installedDetected.manifest, id });
     backupPlan = backupInstallState(dataDir, home, id, hostAgents, finalManifest, root, opId);
+    // 1.6.0 修复轮 F10（P0）：接管/重新接管注册能力前强制清理野进程（含手动启动/暂停保留实例）；
+    // 同 root 健康实例（healthClass=matching）按既有语义直接采纳不杀（pid 不变）。
+    if (healthClass.kind !== "matching") {
+      const fkWild = await forceKillPluginProcesses(dataDir, id, { sourceDir: root, manifest: finalManifest }, { timeoutMs: 3000, scanWild: true });
+      if (!fkWild.ok) throw new Error("接管前仍有野进程存活：" + fkWild.remaining.join(","));
+    }
     atomicWrite(join(root, "mcp-plugin.json"), JSON.stringify(finalManifest, null, 2) + "\n");
     const entry = {
       id,
@@ -2989,8 +3136,10 @@ export async function rollbackPlugin(dataDir, id, options = {}) {
     if (!running && healthClass.kind === "matching") {
       writeRunLock(dataDir, id, { pid: 0, external: true, root: target, version: entry.version || "" });
     }
-    const st = await stopPlugin(dataDir, id, { home, pause: false, internal: true });
+    const st = await stopPlugin(dataDir, id, { home, pause: false, internal: true, force: true });
     if (!st.ok) return { ok: false, code: "stop-failed", error: "回滚前停止失败：" + (st.error || "unknown") };
+    const fk = await forceKillPluginProcesses(dataDir, id, entry, { timeoutMs: 3000, scanWild: true });
+    if (!fk.ok) return { ok: false, code: "stop-failed", error: "回滚前仍有进程存活：" + fk.remaining.join(",") };
     stopped = true;
   }
   let swapped = false;
@@ -3810,7 +3959,7 @@ export async function setGlobalEnabled(dataDir, enabled) {
     for (const p of Object.values(reg.plugins || {}).filter(Boolean)) {
       const lock = readRunLock(dataDir, p.id);
       if (isRunning(p, lock) && stopSupportedOf(p)) {
-        const r = await stopPlugin(dataDir, p.id, { pause: false, internal: true });
+        const r = await stopPlugin(dataDir, p.id, { pause: false, internal: true, force: false });
         if (r.ok) stopped.push(p.id);
       }
     }
@@ -3848,17 +3997,22 @@ export async function uninstallPlugin(dataDir, id, options = {}) {
   if (!entry) return { ok: false, error: "未安装插件 " + id };
   const lock = readRunLock(dataDir, id);
   const running = isRunning(entry, lock);
-  if (running) {
-    if (stopSupportedOf(entry)) {
-      const st = await stopPlugin(dataDir, id, { ...options, pause: false, internal: true });
-      if (!st.ok) return { ok: false, running: true, error: "插件仍在运行，请先停止：" + (st.error || "") };
-    } else if (lock && lock.external === true) {
-      const h = await healthOk(entry.manifest, { timeoutMs: 800 });
-      if (h.ok) return { ok: false, running: true, unsupportedStop: true, error: "插件运行中且不支持自动停止，请先手动停止后刷新再卸载" };
-      try { rmSync(runtimeLockPath(dataDir, id), { force: true }); } catch {}
-    } else {
-      return { ok: false, running: true, unsupportedStop: true, error: "插件运行中且不支持自动停止，请先手动停止后刷新再卸载" };
+  if (running && stopSupportedOf(entry)) {
+    const st = await stopPlugin(dataDir, id, { ...options, pause: false, internal: true, force: true });
+    if (!st.ok) {
+      const fk = await forceKillPluginProcesses(dataDir, id, entry, { timeoutMs: 3000, scanWild: true });
+      if (!fk.ok) return { ok: false, running: true, error: "插件仍在运行，强制停止失败：" + (st.error || "") + " / " + fk.remaining.join(","), remaining: fk.remaining };
     }
+  }
+  // 1.6.0 修复轮 F10（P0）：无论锁/状态如何，卸载前强制清理该插件全部进程（含 native 暂停保留进程与野进程），确认无存活后才归档/移除注册。
+  const fkAll = await forceKillPluginProcesses(dataDir, id, entry, { timeoutMs: 3000, scanWild: true });
+  if (!fkAll.ok) return { ok: false, running: true, error: "卸载前仍有进程存活，拒绝删除：" + fkAll.remaining.join(","), remaining: fkAll.remaining };
+  if (lock && lock.external === true && !(Number(lock.pid) > 0)) {
+    return { ok: false, running: true, unsupportedStop: true, error: "外部实例运行中（无 pid 可强制停止），请先手动停止后刷新再卸载" };
+  }
+  if (entry.manifest && entry.manifest.health && entry.manifest.health.url) {
+    const hAfter = await healthOk(entry.manifest, { timeoutMs: 600, root: entry.sourceDir });
+    if (hAfter.ok) return { ok: false, running: true, error: "卸载前 health 仍可访问（进程未停止），拒绝删除" };
   }
   const home = options.home || homedir();
   if (!options.keepSkill && entry.skill && entry.skill.name) {

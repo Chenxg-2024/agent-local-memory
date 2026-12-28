@@ -1,0 +1,4 @@
+bin.name = "alm-fastcheck"
+args = ["selftest"]
+status.code = 0
+fs.sandbox = true

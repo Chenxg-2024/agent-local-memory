@@ -107,7 +107,7 @@ try {
     check("/api/gateway/snapshot 返回 mcp/runtime/config/summary/computedAt", s1.status === 200 && s1.json && s1.json.ok && s1.json.mcp && Array.isArray(s1.json.mcp.items) && s1.json.runtime && s1.json.config && s1.json.summary && Array.isArray(s1.json.summary.items) && typeof s1.json.computedAt === "number" && Date.now() - s1.json.computedAt <= 2000, JSON.stringify({ age: s1.json ? Date.now() - s1.json.computedAt : -1 }));
     await sleep(260);
     const s2 = await req(b.port, "/api/gateway/snapshot");
-    check("快照 worker 固定周期主动刷新（computedAt 前进且新鲜）", s2.status === 200 && s2.json && s2.json.computedAt > s1.json.computedAt && Date.now() - s2.json.computedAt <= 2000, "c1=" + (s1.json && s1.json.computedAt) + " c2=" + (s2.json && s2.json.computedAt));
+    check("快照事件驱动刷新（网关快照路由超新鲜度阈值后触发 worker，computedAt 前进且新鲜；无周期定时器）", s2.status === 200 && s2.json && s2.json.computedAt > s1.json.computedAt && Date.now() - s2.json.computedAt <= 2000, "c1=" + (s1.json && s1.json.computedAt) + " c2=" + (s2.json && s2.json.computedAt));
     const legacy = await req(b.port, "/api/mcp-plugins");
     const sum = await req(b.port, "/api/mcp-plugins/summary");
     const cfg = await req(b.port, "/api/gui/config");
@@ -121,7 +121,7 @@ try {
       if (e && e.maxObservedMs >= 50) break;
       await sleep(80);
     }
-    check("事件循环监测捕获单次 120ms 阻塞（maxObservedMs）", blk.status === 200 && e && e.maxObservedMs >= 50, JSON.stringify({ status: blk.status, max: e && e.maxObservedMs, peakP95: e && e.peakP95Ms, windows: e && e.windows && e.windows.length }));
+    check("事件循环监测捕获单次 120ms 阻塞（maxObservedMs）", blk.status === 200 && e && e.maxObservedMs >= 50, JSON.stringify({ status: blk.status, max: e && e.maxObservedMs, peakP95: e && e.peakP95Ms, windows: e && e.windows && e.windows.length, blk: blk.json && { ok: blk.json.ok, blockedMs: blk.json.blockedMs, spins: blk.json.spins, error: blk.json.error }, blkMs: blk.ms }));
     check("事件循环窗口保留最近 12 个且含 p50/p95/p99/max", e && Array.isArray(e.windows) && e.windows.length >= 1 && e.windows.length <= 12 && typeof e.windows[0].p95Ms === "number" && typeof e.windows[0].p99Ms === "number");
     // 持续阻塞断言 P95 升高（连续 3 次 120ms 阻塞，窗口 100ms）
     for (let i = 0; i < 3; i++) { await req(b.port, "/api/__bench/block", "POST", JSON.stringify({ ms: 120 }), { origin: "http://127.0.0.1:" + b.port }); await sleep(30); }

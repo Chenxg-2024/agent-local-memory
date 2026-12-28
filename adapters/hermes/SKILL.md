@@ -1,7 +1,7 @@
 ---
 name: agent-local-memory-journal
 description: Cross-agent persistent memory. Recall project/global facts before work, and write decisions, preferences and reusable findings back with the local agent-local-memory engine.
-version: 1.5.14
+version: 1.6.0
 platforms: [linux, macos, windows]
 metadata:
   hermes:

@@ -91,7 +91,7 @@ try {
   check("classify AGENTS 不因信号改判", classifyPath("AGENTS.md").target === "." && classifyPath("AGENTS.md").role === "governance");
   check("classify Windows 写法归一化", classifyPath("programfiles\\vendor\\tool.py").role === "input" && classifyPath("programfiles\\vendor\\tool.py").target === "programfiles");
   check("classify ./AGENTS.md", classifyPath(".\\AGENTS.md").target === ".");
-  check("classify project 外路径", classifyPath("D:/outside/x.md", undefined, { project: pdir }).target === null);
+  check("classify project 外路径", classifyPath("<local-path>", undefined, { project: pdir }).target === null);
   const amb = classifyPath("output/投标文件/市场调研数据采购项目-响应文件.pdf");
   check("classify 采购项目歧义（六目录内）", amb.role === "unknown" && amb.target === "output" && amb.needsHuman === true && JSON.stringify(amb.candidates) === JSON.stringify(["programfiles", "output"]));
   const ambTop = classifyPath("XX采购项目响应文件.docx");

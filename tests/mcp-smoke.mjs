@@ -56,7 +56,7 @@ const init = await rpc("initialize", { protocolVersion: "2024-11-05", capabiliti
 check("initialize 握手", init.result && init.result.serverInfo.name === "agent-memory", JSON.stringify(init.result && init.result.serverInfo));
 
 const list = await rpc("tools/list", {});
-check("tools/list 返回 10 个工具（含 memory_handoff）", list.result && list.result.tools.length === 10 && list.result.tools.some((t) => t.name === "memory_handoff"), list.result && list.result.tools.map((t) => t.name).join(","));
+check("tools/list 返回 18 个工具（含 memory_handoff、F3 memory_skill_recall/memory_skill_read、T402 memory_goal_get、T404 memory_goal_ask/complete/cancel/reopen/resume）", list.result && list.result.tools.length === 18 && ["memory_handoff", "memory_skill_recall", "memory_skill_read", "memory_goal_get", "memory_goal_ask", "memory_goal_complete", "memory_goal_cancel", "memory_goal_reopen", "memory_goal_resume"].every((n) => list.result.tools.some((t) => t.name === n)), list.result && list.result.tools.map((t) => t.name).join(","));
 
 const add = await rpc("tools/call", {
   name: "memory_add",

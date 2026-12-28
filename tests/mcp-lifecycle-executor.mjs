@@ -76,8 +76,18 @@ try {
     const lock = "tree-" + Date.now().toString(36);
     const sp = await callHelperSpawn([lock, scripts, "9000", process.execPath, join(scripts, "tree.mjs"), join(scripts, "leaf.mjs"), pidFile]);
     const parentPid = Number(String(sp.stdout || "").trim().split(/\s+/)[0]) || 0;
-    for (let i = 0; i < 30 && !existsSync(pidFile); i++) await sleep(100);
-    const tpid = existsSync(pidFile) ? JSON.parse(readFileSync(pidFile, "utf8")) : { parent: 0, child: 0 };
+    // 1.6.0 修复轮 F9：pidFile 由子进程 writeFileSync 写入，existsSync 可能先于内容落盘可见（Windows 偶发读到空文件 → JSON.parse 异常）；
+    // 改为轮询直到可解析（最多 3s），避免并发/IO 负载下偶发 Unexpected end of JSON input。
+    let tpid = { parent: 0, child: 0 };
+    for (let i = 0; i < 30; i++) {
+      if (existsSync(pidFile)) {
+        try {
+          tpid = JSON.parse(readFileSync(pidFile, "utf8"));
+          break;
+        } catch {}
+      }
+      await sleep(100);
+    }
     cleanupPids.push(parentPid, tpid.parent, tpid.child);
     check("spawn 返回 pid 且进程树存活", sp.code === 0 && parentPid > 0 && pidAlive(parentPid), JSON.stringify({ code: sp.code, parentPid, stderr: sp.stderr.slice(0, 80) }));
     check("spawn 后再派生后裔进程", tpid.parent === parentPid && tpid.child > 0 && pidAlive(tpid.child), JSON.stringify(tpid));

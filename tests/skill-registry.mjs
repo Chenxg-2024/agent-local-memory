@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync, mkdirSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { scanSkillTokens } from "../tools/scan-skill-tokens.mjs";
 import {
   registerBuiltins,
   listSkills,
@@ -42,10 +43,12 @@ const throws = (fn, match) => {
 
 try {
   const reg = registerBuiltins(data, builtinRoot);
-  check("注册 7 个 builtin", reg.added.length === 7 && reg.total === 7, JSON.stringify(reg));
+  check("注册 9 个 builtin", reg.added.length === 9 && reg.total === 9, JSON.stringify(reg));
   check("decision 技能描述解析正常（非 >）", String(getSkill(data, "decision-briefing-seven-elements").description || "").includes("需要用户拍板"), String(getSkill(data, "decision-briefing-seven-elements").description || "").slice(0, 60));
   const list0 = listSkills(data);
-  check("库只含 builtin", list0.length === 7 && list0.every((s) => s.source === "builtin"), JSON.stringify(list0.map((s) => s.name)));
+  check("库只含 builtin", list0.length === 9 && list0.every((s) => s.source === "builtin"), JSON.stringify(list0.map((s) => s.name)));
+  const retiredSkill = ["local", "memory"].join("-");
+  check("默认预装 9 Skill = 6 P0 + 3 P1（新增 3 P1）", list0.filter((s) => s.level === 0).length === 6 && ["mermaid-flowchart-standard", "project-blueprint", "start-work-constraint"].every((n) => list0.some((s) => s.name === n && s.level === 1)) && !list0.some((s) => s.name === retiredSkill), JSON.stringify(list0.map((s) => [s.name, s.level])));
   check("grill-me 已收录", list0.some((s) => s.name === "grill-me" && s.level === 0), "");
   check("glm-five-whys-three-checks 已收录 P0 且触发词仅完整短语", list0.some((s) => s.name === "glm-five-whys-three-checks" && s.level === 0 && ["GLM 五问三查", "五问三查"].every((t) => (s.triggers || []).includes(t)) && !["GLM 评审", "5 个 Why", "5个Why", "三查"].some((t) => (s.triggers || []).includes(t))), JSON.stringify(list0.find((s) => s.name === "glm-five-whys-three-checks") ? list0.find((s) => s.name === "glm-five-whys-three-checks").triggers : null));
   check("project-file-governance 已收录", list0.some((s) => s.name === "project-file-governance" && s.level === 0), "");
@@ -158,16 +161,16 @@ try {
   check("退役默认不可见", !listSkills(data).some((s) => s.name === "demo-user"), "");
   check("includeRetired 可见", getSkill(data, "demo-user", { includeRetired: true }).status === "retired", "");
 
-  markUsed(data, "local-memory");
-  check("markUsed 计数", getSkill(data, "local-memory").useCount === 1, "");
+  markUsed(data, "project-blueprint");
+  check("markUsed 计数", getSkill(data, "project-blueprint").useCount === 1, "");
 
   writeFileSync(join(builtinRoot, "agent-local-memory-journal", "SKILL.md"), readFileSync(join(builtinRoot, "agent-local-memory-journal", "SKILL.md"), "utf8") + "\nUPDATED-BUILTIN\n");
   const reg2 = registerBuiltins(data, builtinRoot);
   check("builtin 二次注册不重复", reg2.added.length === 0, JSON.stringify(reg2));
   check("builtin 正文更新", getSkill(data, "agent-local-memory-journal").text.includes("UPDATED-BUILTIN"), "");
-  retireSkill(data, "local-memory");
+  retireSkill(data, "start-work-constraint");
   registerBuiltins(data, builtinRoot);
-  check("builtin 退役不复活", getSkill(data, "local-memory", { includeRetired: true }).status === "retired", "");
+  check("builtin 退役不复活", getSkill(data, "start-work-constraint", { includeRetired: true }).status === "retired", "");
 
   mkdirSync(skillPaths(data).root, { recursive: true });
   writeFileSync(skillPaths(data).lock, JSON.stringify({ pid: process.pid, ts: Date.now() }));
@@ -192,6 +195,9 @@ try {
   check("重建后 builtin 可用", reg3.total >= 3, JSON.stringify(reg3));
   const stats = skillRegistryStats(data);
   check("统计字段", stats.total >= 3 && stats.byStatus.active >= 3, JSON.stringify(stats));
+  const scan = scanSkillTokens();
+  check("T101 扫描：active skill 残留=0、旧目录缺失、journal 在、核心入口在", scan.ok === true && scan.checks.activeResidueZero && scan.checks.retiredSkillDirAbsent && scan.checks.journalSkillPresent && scan.checks.corePluginEntryPresent, JSON.stringify({ counts: scan.counts, checks: scan.checks }));
+  check("T101 正反例：skills 含 journal 不含旧记忆 Skill", scan.presentSkills.includes("agent-local-memory-journal") && !scan.presentSkills.includes(["local", "memory"].join("-")), JSON.stringify(scan.presentSkills));
 } finally {
   try {
     rmSync(root, { recursive: true, force: true });

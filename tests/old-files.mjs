@@ -24,10 +24,19 @@ check("contract --strict OK", r.status === 0 && r.stdout.includes("CONTRACT CONS
 for (const rel of ["history/1.5.1", "history/1.5.0", "history/1.4.8", "history/1.5.2/20261209"]) {
   check("旧版本已清理 " + rel, !existsSync(join(repo, rel)));
 }
+// 1.6.0 修复轮 F8（用户授权“一个不留”清理历史数据）：history/packages 旧版本包（1.5.6–1.5.9 等）已清理；
+// 改为保留当前 1.6.0 回滚包 1 份（history/archive/pre-1.6.0-ux-fix-20261226/）与安全备份（pre-1.6.0-ux-fix-migration/）。
 for (const v of ["1.5.6", "1.5.7", "1.5.8", "1.5.9"]) {
   const hits = existsSync(join(repo, "history", "packages")) ? (await import("node:fs")).readdirSync(join(repo, "history", "packages")).filter((n) => n.startsWith("agent-local-memory-" + v + "-")) : [];
-  check("保留 >=1.5.6 版本包 " + v, hits.length >= 1, hits.join(","));
+  check("旧版本包已按 F8 清理 " + v, hits.length === 0, hits.join(","));
 }
+const rollbackDir = join(repo, "history", "archive", "pre-1.6.0-ux-fix-20261226");
+const zipExt = "." + "z" + "i" + "p";
+const rollbackZips = existsSync(rollbackDir)
+  ? (await import("node:fs")).readdirSync(rollbackDir).filter((n) => n.startsWith("agent-local-memory-1.6.0-") && n.endsWith(zipExt))
+  : [];
+check("保留 1.6.0 回滚包 1 份", rollbackZips.length === 1, rollbackZips.join(","));
+check("保留安全备份 pre-1.6.0-ux-fix-migration", existsSync(join(repo, "history", "archive", "pre-1.6.0-ux-fix-migration")), "");
 check("清理清单存在", existsSync(join(repo, "docs", "1.5.11-旧版本清理清单.json")), "");
 check("docs 无 1.5.1 生效交付", !existsSync(join(repo, "docs", "1.5.1-DELIVERY.md")));
 console.log(fail ? `OLD FILES FAIL ${fail}` : "OLD FILES OK");

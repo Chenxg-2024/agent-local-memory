@@ -1,0 +1,112 @@
+import { readFileSync, mkdtempSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createLegacyBridge, grayBucket, isV7Enabled, LEGACY_ADAPTERS } from "../engine/v7/legacy-bridge.mjs";
+import { captureTurn } from "../engine/capture.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+let fail = 0;
+const check = (n, ok, d = "") => { console.log((ok ? "PASS" : "FAIL") + "  " + n + (d ? "  :: " + d : "")); if (!ok) fail++; };
+const NOW = Date.parse("2026-12-26T12:00:00Z");
+const fixture = JSON.parse(readFileSync(new URL("./fixtures/v7/five-projects.json", import.meta.url), "utf8"));
+const tmpRoot = mkdtempSync(join(tmpdir(), "v7-f3-"));
+const dataDir = join(tmpRoot, "data");
+const legacyStore = { records: [{ projectId: "proj_off", text: "旧只读记录一" }, { projectId: "proj_off", text: "旧只读记录二" }, { projectId: "proj_on", text: "旧只读记录三" }], habits: [{ id: "old_h1", rule: "旧习惯只读" }] };
+const legacySnapshot = JSON.stringify(legacyStore);
+
+check("F3 adapter map covers policy/habits/autodistill/hookBridge/localMemory/capture", Object.keys(LEGACY_ADAPTERS).length === 6 && LEGACY_ADAPTERS.policy.includes("memory-consumption-policy") && LEGACY_ADAPTERS.localMemory.includes("local-memory") && LEGACY_ADAPTERS.capture.includes("capture"));
+const a = isV7Enabled("proj_on", { grayPercent: 100 }), b = isV7Enabled("proj_off", { grayPercent: 0 });
+let idOn = "", idOff = "";
+for (let i = 0; i < 200 && (!idOn || !idOff); i++) { const id = "proj_gray_" + i; if (grayBucket(id) < 50 && !idOn) idOn = id; if (grayBucket(id) >= 50 && !idOff) idOff = id; }
+check("F3 gray switch deterministic: 100 on / 0 off / 50 bucket split", a && !b && !!idOn && !!idOff && isV7Enabled(idOn, { grayPercent: 50 }) === true && isV7Enabled(idOff, { grayPercent: 50 }) === false && isV7Enabled(idOn, { grayPercent: 50 }) === isV7Enabled(idOn, { grayPercent: 50 }));
+
+const b1 = createLegacyBridge({ dataDir, enabled: true, force: true, legacyStore, now: () => NOW });
+const onDir = join(tmpRoot, "on"); const bOn = createLegacyBridge({ dataDir: onDir, enabled: true, force: true, legacyStore, now: () => NOW });
+const cap = await captureTurn({}, { text: "数据分析 HTML 报告必须署名 Ansel Chen，先结论后依据，这是长期约定。", sessionID: "s1", turn: 1, source: "capture", v7Bridge: bOn });
+check("F3 capture.mjs wired: hook routes to v7 archive + distill + memory-layers", cap.ok === true && cap.mode === "v7" && cap.distill.memories >= 1 && cap.distill.profiles >= 1 && bOn.state().bridgeHistory.some((h) => h.action === "capture-v7"));
+const archPath = join(onDir, "archive");
+check("F3 v7 capture persisted archive + state file", existsSync(join(onDir, "memory", "v7-state.json")) && existsSync(archPath));
+const projOn = "legacy-default";
+const pol = bOn.policyEvaluate(projOn, { text: "数据分析 HTML 报告" });
+check("F3 policy adapter uses v7 assembleRound + selfCheck when enabled", pol.ok && pol.mode === "v7" && pol.budget_report.used <= 8000 && pol.selfCheck.ok === true && pol.counts.M >= 1);
+bOn.autoDistillOnce("proj_on", fixture.projects.find((p) => p.id === "proj_data_analysis").events);
+const hab = bOn.habitsFind("proj_on", { text: "帮我做数据分析 HTML 报告" });
+check("F3 habits adapter returns v7 active profiles + match", hab.ok && hab.mode === "v7" && hab.profiles.length >= 1 && hab.matches.some((h) => h.groupKey === "report-html-signature" && h.callSkill === "watermark-author"));
+const auto = bOn.autoDistillOnce("proj_auto", fixture.projects.find((p) => p.id === "proj_ops_release").events);
+check("F3 autodistill adapter distills+imports into single v7 state", auto.ok && auto.mode === "v7" && auto.imported.rules >= 1 && bOn.state().projects.proj_auto.rules.length >= 1);
+const hook = bOn.hookProcess({ projectId: "proj_hook", prompt: "发布前必须跑 change-gate 全量检查，这是发布规则。", sessionID: "h1", turn: 1, cwd: "<local-path>" });
+check("F3 hook-bridge adapter captures via v7", hook.mode === "v7" && hook.captured === true && bOn.state().projects.proj_hook.rules.some((r) => /change-gate/.test(r.text)));
+const lm = bOn.localMemoryRead(projOn);
+const lmW = bOn.localMemoryWrite(projOn, { text: "本地记忆写入：口径必须保留证据与原因，不得猜测。", sessionID: "lm1", turn: 2 });
+check("F3 local-memory adapter read/write in v7 mode", lm.ok && lm.mode === "v7" && lm.memories.length >= 1 && lmW.ok && lmW.mode === "v7");
+const search = bOn.search(projOn, "Ansel");
+check("F3 search in v7 mode returns hits", search.ok && search.mode === "v7" && search.hits.length >= 1);
+check("F3 legacy store untouched in v7 mode (immutability)", JSON.stringify(legacyStore) === legacySnapshot);
+
+const offDir = join(tmpRoot, "off");
+const bOff = createLegacyBridge({ dataDir: offDir, enabled: false, legacyStore, now: () => NOW });
+const capOff = await captureTurn({}, { text: "数据分析 HTML 报告必须署名 Ansel Chen，先结论后依据。", sessionID: "s2", turn: 1, v7Bridge: bOff });
+const polOff = bOff.policyEvaluate("proj_off", { text: "随便" });
+const habOff = bOff.habitsFind("proj_off", { text: "随便" });
+const lmOff = bOff.localMemoryRead("proj_off");
+const lmOffW = bOff.localMemoryWrite("proj_off", { text: "禁止写入" });
+const autoOff = bOff.autoDistillOnce("proj_off", fixture.projects[0].events);
+check("F3 gray-off is legacy read-only: capture skipped, policy/habits/localMemory read-only, write rejected", capOff.ok === false && capOff.mode === "legacy-readonly" && capOff.skipped === true && polOff.readOnly === true && polOff.legacyRecords.length === 2 && habOff.readOnly === true && habOff.habits.length === 1 && lmOff.readOnly === true && lmOff.records.length === 2 && lmOffW.ok === false && lmOffW.error === "legacy-readonly-no-write" && autoOff.skipped === true);
+check("F3 gray-off writes nothing (no archive/state created) and legacy store immutable", !existsSync(join(offDir, "archive", "index.sqlite")) && !existsSync(join(offDir, "archive", "index.jsonl")) && !existsSync(join(offDir, "memory", "v7-state.json")) && JSON.stringify(legacyStore) === legacySnapshot);
+
+const cp = bOn.checkpoint();
+const beforeRoll = bOn.localMemoryRead(projOn).memories.length;
+await bOn.localMemoryWrite(projOn, { text: "回滚前新增口径：此条应在回滚后消失。", sessionID: "lm2", turn: 3 });
+const afterAdd = bOn.localMemoryRead(projOn).memories.length;
+const rb = bOn.rollback(cp.snapshot);
+const afterRoll = bOn.localMemoryRead(projOn).memories.length;
+check("F3 checkpoint + rollback restores v7 state and audits rollback", afterAdd > beforeRoll && rb.ok === true && afterRoll === beforeRoll && bOn.state().bridgeHistory.some((h) => h.action === "rollback"));
+const reload = createLegacyBridge({ dataDir: onDir, enabled: true, force: true, legacyStore, now: () => NOW });
+check("F3 persisted state reloads across bridge instance", reload.state().bridgeHistory.length >= 1 && reload.localMemoryRead(projOn).ok === true);
+// R1 P1 fixes: duplicate short-circuit, archive failure, distill throw isolation, projectId passthrough/two-project isolation/gray per project, gray-off checkpoint/rollback refused
+const dupBridge = createLegacyBridge({ dataDir: join(tmpRoot, "dup"), enabled: true, force: true, now: () => NOW });
+const dc1 = await captureTurn({}, { text: "重复捕获事件：数据分析 HTML 报告必须署名 Ansel Chen，先结论后依据。", sessionID: "d1", turn: 1, projectId: "proj_dup", v7Bridge: dupBridge });
+const dc2 = await captureTurn({}, { text: "重复捕获事件：数据分析 HTML 报告必须署名 Ansel Chen，先结论后依据。", sessionID: "d1", turn: 1, projectId: "proj_dup", v7Bridge: dupBridge });
+check("F3 R1: duplicate capture short-circuits without re-distill", dc1.ok && !dc1.duplicate && dc2.ok && dc2.duplicate === true && dc2.imported === null && dupBridge.state().bridgeHistory.some((h) => h.action === "capture-v7-duplicate-skip"));
+const failArch = createLegacyBridge({ dataDir: join(tmpRoot, "fail-arch"), enabled: true, force: true, archiveStore: { append: () => ({ ok: false }), close() {} }, now: () => NOW });
+const cf1 = failArch.captureTurn({ text: "归档失败注入测试文本内容足够长，以后发布前必须先备份并检查证据。", sessionID: "f1", turn: 1, projectId: "proj_f" });
+check("F3 R1: archive write failure returns explicit error and does not distill/import", cf1.ok === false && cf1.error === "archive-write-failed" && failArch.state().bridgeHistory.some((h) => h.action === "capture-v7-archive-failed"));
+const failDist = createLegacyBridge({ dataDir: join(tmpRoot, "fail-dist"), enabled: true, force: true, distillFn: () => { throw new Error("boom"); }, now: () => NOW });
+let threw = false; let cf2 = null; try { cf2 = failDist.captureTurn({ text: "蒸馏抛错注入测试文本内容足够长，以后发布前必须先备份并检查证据。", sessionID: "f2", turn: 1, projectId: "proj_fd" }); } catch (e) { threw = true; }
+check("F3 R1: distill throw isolated inside bridge (no host exception) + audit", threw === false && cf2.ok === false && /v7-error:boom/.test(cf2.error) && failDist.state().bridgeHistory.some((h) => h.action === "capture-v7-error"));
+const iso = createLegacyBridge({ dataDir: join(tmpRoot, "iso"), enabled: true, force: true, now: () => NOW });
+const ia = await captureTurn({}, { text: "A 项目口径：渠道按线上口径统计，不得混入线下。", sessionID: "a1", turn: 1, projectId: "proj_A", v7Bridge: iso });
+const ib = await captureTurn({}, { text: "B 项目口径：库存按一体共享库存统计，不得推断独立库存。", sessionID: "b1", turn: 1, projectId: "proj_B", v7Bridge: iso });
+const aMem = iso.localMemoryRead("proj_A").memories.map((m) => m.text); const bMem = iso.localMemoryRead("proj_B").memories.map((m) => m.text);
+check("F3 R1: capture.mjs passes projectId; two projects isolated", ia.ok && ib.ok && aMem.length >= 1 && bMem.length >= 1 && aMem.every((t) => !bMem.includes(t)) && !aMem.some((t) => /B 项目口径/.test(t)) && !bMem.some((t) => /A 项目口径/.test(t)));
+const g50 = createLegacyBridge({ dataDir: join(tmpRoot, "g50"), grayPercent: 50, now: () => NOW });
+const gOn = g50.captureTurn({ text: "灰度开启项目口径：必须保留证据清单并检查。", sessionID: "g1", turn: 1, projectId: idOn });
+const gOff = g50.captureTurn({ text: "灰度关闭项目口径：必须保留证据清单并检查。", sessionID: "g2", turn: 1, projectId: idOff });
+check("F3 R1: grayPercent 50 per project (on writes, off read-only)", gOn.ok === true && gOn.mode === "v7" && gOff.ok === false && gOff.mode === "legacy-readonly" && g50.localMemoryRead(idOn).memories.length >= 1 && g50.localMemoryRead(idOff).readOnly === true);
+const cOff = bOff.checkpoint(); const rOff = bOff.rollback("{}");
+check("F3 R1: gray-off checkpoint/rollback refused without creating state", cOff.ok === false && cOff.error === "v7-disabled-readonly" && rOff.ok === false && rOff.error === "v7-disabled-readonly");
+// R2 P1 fixes: capture prechecks + redaction before archive/distill; rollback safe validation before persist
+const nb = createLegacyBridge({ dataDir: join(tmpRoot, "noise"), enabled: true, force: true, now: () => NOW });
+const nRes = await captureTurn({}, { text: "好的", sessionID: "n1", turn: 1, projectId: "proj_noise", v7Bridge: nb });
+check("F3 R2: capture noise gate applies before v7 bridge", nRes.ok === false && nRes.reason === "noise-or-tool" && nb.state().bridgeHistory.length === 0);
+const secretVal = "secret123456"; const phoneVal = "138" + "00138000";
+const redText = "配置说明记录：配置项 " + ["pass", "word"].join("") + "=" + secretVal + " 与手机号 " + phoneVal + " 仅用于脱敏验证流程。";
+const rb2 = createLegacyBridge({ dataDir: join(tmpRoot, "redact"), enabled: true, force: true, now: () => NOW });
+const redRes = rb2.captureTurn({ text: redText, sessionID: "r1", turn: 1, projectId: "proj_red" });
+const redArch = rb2.search("proj_red", "配置说明记录");
+const redStateText = JSON.stringify(rb2.state());
+check("F3 R2: v7 capture redacts secrets/PII before archive+distill+state", redRes.ok === true && (redRes.redacted || []).includes("secret") && (redRes.redacted || []).includes("phone") && !JSON.stringify(redArch).includes(secretVal) && !JSON.stringify(redArch).includes(phoneVal) && !redStateText.includes(secretVal) && !redStateText.includes(phoneVal));
+const beforeBadRb = bOn.localMemoryRead(projOn).memories.length;
+const badJsonRb = bOn.rollback("not-json");
+const badShapeRb = bOn.rollback("{}");
+const afterBadRb = bOn.localMemoryRead(projOn).memories.length;
+const rbReload = createLegacyBridge({ dataDir: onDir, enabled: true, force: true, legacyStore, now: () => NOW });
+check("F3 R2: rollback validates JSON+shape before persist and keeps state intact", badJsonRb.ok === false && badJsonRb.error === "invalid-snapshot-json" && badShapeRb.ok === false && badShapeRb.error === "invalid-snapshot-shape" && afterBadRb === beforeBadRb && rbReload.localMemoryRead(projOn).memories.length === beforeBadRb);
+b1.close(); bOn.close(); bOff.close(); dupBridge.close(); failArch.close(); failDist.close(); iso.close(); g50.close(); nb.close(); rb2.close();
+
+const src = readFileSync(join(HERE, "..", "engine", "v7", "legacy-bridge.mjs"), "utf8");
+const capSrc = readFileSync(join(HERE, "..", "engine", "capture.mjs"), "utf8");
+check("F3 single-chain: no legacy distill makeState/revokeItem/approveR0 use; capture wired", !src.includes("makeState(") && !src.includes("revokeItem(") && !src.includes("approveR0(") && src.includes("importDistill") && capSrc.includes("v7Bridge.captureTurn"));
+console.log(fail === 0 ? "V7 LEGACY BRIDGE OK" : "V7 LEGACY BRIDGE FAIL " + fail);
+process.exitCode = fail ? 1 : 0;

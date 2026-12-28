@@ -23,6 +23,7 @@ import { join, dirname, basename } from "node:path";
 import { randomBytes } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isIronRule } from "./iron-rule.mjs";
+import { isToolLogRecord } from "./tool-log-policy.mjs";
 
 const FORMAT = 2;
 const MAX_STATE_BYTES = 2 * 1024 * 1024;
@@ -263,7 +264,7 @@ export class JournalStore {
 
   recordCount() {
     let n = 0;
-    for (const k of this.map.keys()) if (k.startsWith(ENTRY_PREFIX)) n++;
+    for (const [k, v] of this.map) if (k.startsWith(ENTRY_PREFIX) && !isToolLogRecord(v)) n++;
     return n;
   }
 
@@ -439,6 +440,7 @@ export class JournalStore {
     for (const [k, v] of this.map) {
       if (k.startsWith(ENTRY_PREFIX)) {
         if (!v || typeof v !== "object" || v.disabled === true) continue;
+        if (isToolLogRecord(v)) continue; // 1.6.0 F1：tool-log 不进普通 recent/count 窗口
         const { window } = windowKeys(v);
         need.set(window, (need.get(window) || 0) + 1);
         continue;
@@ -467,6 +469,7 @@ export class JournalStore {
     for (const [k, rec] of this.map) {
       if (!k.startsWith(ENTRY_PREFIX) || !rec || typeof rec !== "object") continue;
       if (rec.disabled === true) continue;
+      if (isToolLogRecord(rec)) continue; // 1.6.0 F1：tool-log 不重建进普通窗口/计数
       const { window, count } = windowKeys(rec);
       const target = rec.kind === "fact" ? facts : recent;
       if (!target.has(window)) target.set(window, []);
@@ -483,6 +486,7 @@ export class JournalStore {
       this.map.set(window, list.slice(-FACT_WINDOW).map((x) => x.k));
     }
     for (const [count, n] of counts) this.map.set(count, n);
+    this.pruneToolLogWindows();
     const rules = all
       .map((k) => this.map.get(k))
       .filter((r) => r && Number(r.priority) === 0 && r.scope !== "session")
@@ -490,6 +494,25 @@ export class JournalStore {
       .slice(0, 200)
       .map((r) => r.id);
     if (rules.length) this.map.set("meta:rules", rules);
+  }
+
+  /** 1.6.0-fixed-r2 T805：清理专用 tool-log 窗口——仅保留仍存在且为 tool-log 的活跃 id（保持顺序/去重；空窗口删除），避免 gc/repair 后留下已删 id 残留。 */
+  pruneToolLogWindows() {
+    for (const k of [...this.map.keys()]) {
+      if (!k.startsWith("meta:tool-log:")) continue;
+      const raw = this.map.get(k);
+      const seen = new Set();
+      const next = [];
+      for (const id of Array.isArray(raw) ? raw : []) {
+        if (typeof id !== "string" || seen.has(id)) continue;
+        const rec = this.map.get(id);
+        if (!rec || rec.disabled === true || !isToolLogRecord(rec)) continue;
+        seen.add(id);
+        next.push(id);
+      }
+      if (next.length) this.map.set(k, next);
+      else this.map.delete(k);
+    }
   }
 
   async acquireLock({ timeoutMs = this.lockTimeoutMs } = {}) {
@@ -817,6 +840,7 @@ export class JournalStore {
     await this.ensureLoaded();
     // 1.4.8：repair 要真正重建窗口；旧实现只把计数改成残缺窗口的长度，把问题抹平了。
     if (this.windowsIncomplete()) this.rebuildWindows();
+    else this.pruneToolLogWindows(); // 1.6.0-fixed-r2 T805：窗口完整时也清理 tool-log 专用窗口悬空 id
     // 清理没有对应记录的孤儿向量。必须放在 rewriteShards 之后：
     // rewriteShards 走事务，事务持锁后强制重载会把 vectorPath 里的孤儿重新读回，
     // 若先删后重写，孤儿会被 783-785 的写回“复活”（实测 purge/resilience 失败）。
@@ -858,6 +882,14 @@ export class JournalStore {
     await this.acquireLock();
     try {
       // 1.5.11：rewriteShards 内部 refresh 可能回载旧 meta，最终持锁段重写真实 counts 与 state。
+      // 1.6.0-fixed-r2 T805：最终持锁段（refresh 之后）重建/清理窗口与域计数，保证持久化结果无 tool-log 专用窗口悬空 id 且计数与可见记录一致。
+      if (this.windowsIncomplete()) this.rebuildWindows();
+      else this.pruneToolLogWindows();
+      const domainCountsFinal = this.recordCountsByDomain();
+      for (const k of [...this.map.keys()]) {
+        if (!k.startsWith("meta:count:")) continue;
+        this.map.set(k, domainCountsFinal[k.slice("meta:count:".length)] || 0);
+      }
       this.meta.at = Date.now();
       this.meta.counts = { records: this.recordCount() };
       writeJson(this.metaPath, this.meta);
@@ -948,6 +980,8 @@ export class JournalStore {
     const counts = {};
     for (const [k, rec] of this.map) {
       if (!k.startsWith(ENTRY_PREFIX) || !rec || typeof rec !== "object") continue;
+      if (rec.disabled === true) continue; // 1.6.0-fixed-r2 T805：与 rebuildWindows/windowsIncomplete 口径一致（停用记录不计入可见域计数）
+      if (isToolLogRecord(rec)) continue; // 1.6.0 F1：tool-log 不计入域计数（M 层/项目计数口径）
       const dom =
         rec.scope === "global"
           ? "g"
