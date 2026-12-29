@@ -61,7 +61,7 @@ import { renderRecurrenceBlock, goalBudgetTokens } from "./engine/goal-budget.mj
 import { renderPendingConflictBlock } from "./engine/goal-conflict.mjs";
 import { renderUserAuthTokenBlock } from "./engine/goal-lifecycle.mjs";
 import { maybeSweep } from "./engine/sweep-schedule.mjs";
-import { skillIndexSnapshot, recallWithGate, renderSkillCard, auditSkillEvent } from "./engine/skill-recall.mjs";
+import { skillIndexSnapshot } from "./engine/skill-recall.mjs";
 import { priorityAllowed, priorityScoreFactor } from "./engine/priority-policy.mjs";
 import { ordinaryRecallEligible } from "./engine/memory-consumption-policy.mjs";
 
@@ -5337,35 +5337,11 @@ async function onContext(ctx, event) {
     const budgetChars = gate
       ? Math.max(0, Math.min(opts.contextBudget, Math.round(gate.plan.budgetTokens * charsPerTokenOf(sampleText))))
       : opts.contextBudget;
-    // 1.5.6 C3：skill 按需召回（全局 + 当前项目；P2 不自动；会话 gate 最多 3 次）。
-    let skillCards = "";
-    try {
-      const hitSkills = activeDataDir
-        ? recallWithGate(activeDataDir, query, {
-            sessionID,
-            projectId: projectIDOf(ctx),
-            limit: 2,
-          })
-        : [];
-      if (hitSkills.length) {
-        skillCards = hitSkills.map(renderSkillCard).join("\n");
-        auditSkillEvent(activeDataDir, {
-          event: "recall",
-          host: "opencode",
-          project: projectIDOf(ctx),
-          session: sessionID.slice(0, 12),
-          skills: hitSkills.map((h) => h.skill.id),
-        });
-      }
-    } catch {
-      skillCards = "";
-    }
-    // 1.5.6 C3：skill 卡片 ≤30% 预算，记忆召回保底 ≥30%（铁律按现有规则另占）。
+    // 1.6.0-fixed-r4：取消 skill 自动召回/注入——P1 不查询不显示，仅主动查询（MCP/CLI/API）才返回卡片/正文。
+    // 1.5.6 C3：记忆召回保底 ≥30%（铁律按现有规则另占）；skill 不占历史注入预算。
     const remainingAfterRule = Math.max(0, budgetChars - (ruleText ? ruleText.length : 0));
     const memoryFloor = Math.floor(budgetChars * 0.3);
-    const cardCap = Math.max(0, Math.min(Math.floor(budgetChars * 0.3), remainingAfterRule - memoryFloor));
-    if (skillCards.length > cardCap) skillCards = skillCards.slice(0, cardCap);
-    const skillChars = skillCards ? skillCards.length + 1 : 0;
+    const skillChars = 0;
     // 1.4.7：P0 已在 system，必须从同一总预算中扣除；否则 P0 356 + 历史 884 会超预算。
     const historyBudget = Math.max(
       0,
@@ -5382,7 +5358,6 @@ async function onContext(ctx, event) {
       flog("历史注入块超预算，丢弃", { block: block.length, budget: historyBudget });
       block = "";
     }
-    if (skillCards) block = block ? skillCards + "\n" + block : skillCards;
     // 1.5.13：handoff 块追加在普通记忆块之后；预算优先 P0 铁律 > 普通召回 > handoff（受 contextBudget 硬上限）。
     let handoffIncluded = false;
     if (handoff && handoff.block) {

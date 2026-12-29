@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { registerBuiltins, addSkill, approveSkill, getSkill, skillPaths } from "../engine/skill-registry.mjs";
+import { registerBuiltins, addSkill, approveSkill, getSkill, skillPaths, setSkillEnabled, deleteSkill } from "../engine/skill-registry.mjs";
 import {
   normalize,
   tokensOf,
@@ -94,7 +94,7 @@ try {
 
   const hit = recallSkills(data, "帮我部署上线流程并回滚", {});
   check("trigger+desc 双信号召回", hit.length >= 1 && hit[0].skill.name === "deploy-flow", JSON.stringify(hit.map((h) => [h.skill.name, h.score, h.signals])));
-  check("单个 trigger 不注入", recallSkills(data, "部署", {}).length === 0, JSON.stringify(recallSkills(data, "部署", {}).map((h) => h.skill.name)));
+  check("r4 主动查询放宽：单个 trigger 查询可命中（部署→deploy-flow）", recallSkills(data, "部署", {}).some((h) => h.skill.name === "deploy-flow"), JSON.stringify(recallSkills(data, "部署", {}).map((h) => [h.skill.name, h.score])));
   const hitGlmExact = recallSkills(data, "GLM 五问三查", {});
   check("完整短语触发词可命中（GLM 五问三查）", hitGlmExact.some((h) => h.skill.name === "glm-five-whys-three-checks" && h.signals.includes("exact")), JSON.stringify(hitGlmExact.map((h) => [h.skill.name, h.score, h.signals])));
   const hitWuwuExact = recallSkills(data, "五问三查", {});
@@ -105,10 +105,11 @@ try {
   }
   const negGlm = recallSkills(data, "查看 plugin-glm 状态与健康", {});
   check("普通 plugin-glm 状态查询不触发", negGlm.every((h) => h.skill.name !== "glm-five-whys-three-checks"), JSON.stringify(negGlm.map((h) => h.skill.name)));
-  check("泛化词不单独触发", recallSkills(data, "项目治理", {}).length === 0, "");
+  check("泛化词不单独计分（纯泛化词查询 0；专属 trigger 主动查询可命中 project-governance）", recallSkills(data, "用户 任务 系统", {}).length === 0 && recallSkills(data, "项目治理", {}).some((h) => h.skill.name === "project-governance"), JSON.stringify(recallSkills(data, "项目治理", {}).map((h) => h.skill.name)));
   check("无关文本不召回", recallSkills(data, "今天天气怎么样", {}).length === 0, "");
   check("技能清单去噪", recallSkills(data, "<available_skills>deploy-flow</available_skills>", {}).length === 0, "");
-  check("同一 token 不重复计", recallSkills(data, "部署", {}).length === 0, "");
+  const depHits = recallSkills(data, "部署", {});
+  check("同一 token 不重复计（去重后不重复 id）", depHits.length >= 1 && new Set(depHits.map((h) => h.skill.id)).size === depHits.length, JSON.stringify(depHits.map((h) => h.skill.name)));
 
   const both = recallSkills(data, "排序测试 优先级排序 排序专用词", {});
   check("Top2 限制", both.length === 2, String(both.length));
@@ -147,8 +148,8 @@ try {
   const g2 = recallWithGate(data, "帮我部署上线流程并回滚", { sessionID: "s1" });
   const g3 = recallWithGate(data, "帮我部署上线流程并回滚", { sessionID: "s1" });
   const g4 = recallWithGate(data, "帮我部署上线流程并回滚", { sessionID: "s1" });
-  check("会话 gate 3 次上限", g1.length === 1 && g2.length === 1 && g3.length === 1 && g4.length === 0, [g1.length, g2.length, g3.length, g4.length].join(","));
-  check("新会话重新计数", recallWithGate(data, "帮我部署上线流程并回滚", { sessionID: "s2" }).length === 1, "");
+  check("会话 gate 3 次上限", g1.length >= 1 && g2.length >= 1 && g3.length >= 1 && g4.length === 0, [g1.length, g2.length, g3.length, g4.length].join(","));
+  check("新会话重新计数", recallWithGate(data, "帮我部署上线流程并回滚", { sessionID: "s2" }).length >= 1, "");
 
   const index = buildSkillIndex(data);
   const indexLines = index.split(/\r?\n/);
@@ -194,6 +195,29 @@ try {
   const candGet = mk("cand-get", { level: "p2", description: "未批准候选", triggers: ["未批准候选"] });
   const candGot = skillGet(data, candGet.id);
   check("候选不可取正文", candGot.ok === false && /未批准/.test(candGot.error), JSON.stringify(candGot));
+
+  // 1.6.0-fixed-r4：ALM 库内开关（enabled）+ 查询传导 + 删除
+  const offSkill = mk("off-skill", { description: "开关测试技能", triggers: ["开关测试词"] });
+  setSkillEnabled(data, "off-skill", false);
+  const offSearch = skillSearch(data, "开关测试词 开关测试技能", {});
+  const offRecall = recallSkills(data, "开关测试词 开关测试技能", {});
+  check("关闭后查询/召回查不到", offSearch.every((s) => s.name !== "off-skill") && offRecall.every((h) => h.skill.name !== "off-skill"), JSON.stringify({ q: offSearch.map((s) => s.name), r: offRecall.map((h) => h.skill.name) }));
+  const offGet = skillGet(data, "off-skill");
+  check("关闭后取正文返回 disabled（无正文）", !!offGet && offGet.ok === false && offGet.disabled === true && offGet.text === undefined, JSON.stringify(offGet));
+  check("关闭后列表保留条目 enabled=false", getSkill(data, "off-skill").enabled === false, "");
+  setSkillEnabled(data, "off-skill", true);
+  const onHit = skillSearch(data, "开关测试词 开关测试技能", {}).find((s) => s.name === "off-skill");
+  check("开启后查询恢复 + 传导库内目录/调用提示（无正文）", !!onHit && onHit.enabled === true && onHit.text === undefined && !!onHit.skillDir && String(onHit.callHint || "").includes("库内目录") && String(onHit.callHint || "").includes("memory_skill_read"), JSON.stringify(onHit && { dir: onHit.skillDir, hint: onHit.callHint }));
+  const p0SnapBefore = skillIndexSnapshot(data);
+  check("P0 索引含 p0-sort（用于关闭刷新测试）", p0SnapBefore.includes("p0-sort"), "");
+  setSkillEnabled(data, "p0-sort", false);
+  const idxP0Off = buildSkillIndex(data);
+  const snapP0Off = skillIndexSnapshot(data);
+  setSkillEnabled(data, "p0-sort", true);
+  check("关闭 P0 后常驻索引与快照刷新（不含该 P0），开启恢复", !idxP0Off.includes("p0-sort") && !snapP0Off.includes("p0-sort") && buildSkillIndex(data).includes("p0-sort"), JSON.stringify({ off: idxP0Off.includes("p0-sort"), snap: snapP0Off.includes("p0-sort") }));
+  check("删除前 off-skill 存在", !!getSkill(data, "off-skill"), "");
+  deleteSkill(data, "off-skill");
+  check("删除后查询/取正文/库记录都不存在（不可恢复）", skillSearch(data, "开关测试词 开关测试技能", {}).every((s) => s.name !== "off-skill") && skillGet(data, "off-skill") === null && !getSkill(data, "off-skill") && !getSkill(data, "off-skill", { includeRetired: true }), "");
 
   auditSkillEvent(data, { event: "recall", session: "s1", skills: ["deploy-flow"] });
   const secretProbe = "sk-" + "A".repeat(24);

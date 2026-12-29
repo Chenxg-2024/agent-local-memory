@@ -9,6 +9,7 @@ import {
   copyFileSync,
   cpSync,
   readdirSync,
+  statSync,
   openSync,
   closeSync,
 } from "node:fs";
@@ -176,6 +177,7 @@ function writeMeta(dataDir, item) {
         projectId: item.projectId,
         source: item.source,
         status: item.status,
+        enabled: item.enabled !== false,
         triggers: item.triggers,
         whenToUse: item.whenToUse,
         relatedMemory: item.relatedMemory,
@@ -304,6 +306,7 @@ export function addSkill(dataDir, input) {
       projectId,
       source: "user",
       status: "candidate",
+      enabled: true,
       description: String(input.description || "").slice(0, 300),
       whenToUse: String(input.whenToUse || "").slice(0, 300),
       triggers: input.triggers.slice(0, 20).map((t) => String(t).slice(0, 40)),
@@ -374,6 +377,7 @@ export function importExternalSkill(dataDir, input = {}) {
       projectId: "",
       source,
       status: active ? "active" : "candidate",
+      enabled: true,
       description,
       whenToUse: String(input.whenToUse || "").slice(0, 300),
       triggers,
@@ -626,6 +630,140 @@ export function retireSkill(dataDir, idOrName, { projectId } = {}) {
   }
 }
 
+/** 1.6.0-fixed-r4：ALM 库内开关。enabled=false → ALM 内所有查询/召回/索引/get 均查不到（不删文件、不动宿主副本），可再开启。 */
+export function setSkillEnabled(dataDir, idOrName, enabled, { projectId } = {}) {
+  const release = acquire(dataDir);
+  try {
+    const reg = readRegistry(dataDir);
+    if (reg.corrupt) throw new Error("registry 损坏，请先运行 rebuild");
+    const item = findSkill(reg, idOrName, { projectId, includeRetired: false, forWrite: true });
+    if (!item) throw new Error("找不到 skill（或已归档/删除）");
+    if (item.status === "retired") throw new Error("已归档/退役 skill 不能开关");
+    const next = { ...item, enabled: enabled === true, updatedAt: new Date().toISOString() };
+    writeMeta(dataDir, next);
+    reg.items = reg.items.map((s) => (s.id === item.id ? next : s));
+    writeRegistry(dataDir, reg);
+    return next;
+  } finally {
+    release();
+  }
+}
+
+/** 1.6.0-fixed-r4：删除 = 从 ALM 库目录与 registry 移除（不改宿主副本）；删除后 ALM 内查不到、不可恢复。 */
+export function deleteSkill(dataDir, idOrName, { projectId } = {}) {
+  const release = acquire(dataDir);
+  try {
+    const reg = readRegistry(dataDir);
+    if (reg.corrupt) throw new Error("registry 损坏，请先运行 rebuild");
+    const item = findSkill(reg, idOrName, { projectId, includeRetired: true, forWrite: true });
+    if (!item) throw new Error("找不到 skill");
+    const p = skillPaths(dataDir);
+    const root = p.root;
+    const nroot = process.platform === "win32" ? resolve(root).toLowerCase() : resolve(root);
+    const removed = [];
+    const removeInside = (abs) => {
+      const r = resolve(abs);
+      const nr = process.platform === "win32" ? r.toLowerCase() : r;
+      if (nr === nroot || !nr.startsWith(nroot + sep)) return;
+      if (!existsSync(r)) return;
+      rmSync(r, { recursive: true, force: true });
+      removed.push(r.slice(resolve(root).length).replace(/^[\\/]+/, "").replace(/\\/g, "/"));
+    };
+    // 1) 归档索引（archiveSkill 的 tar.gz）
+    const idx = readArchiveIndex(dataDir);
+    const keep = [];
+    let idxChanged = false;
+    for (const e of idx.entries || []) {
+      const same =
+        String(e.host) === "global" &&
+        (String(e.id) === String(item.id) || String(e.name) === String(item.name) || String(e.name) === String(item.id));
+      if (!same) {
+        keep.push(e);
+        continue;
+      }
+      idxChanged = true;
+      const rel = String(e.archive || "");
+      if (rel) removeInside(join(root, rel));
+    }
+    if (idxChanged) writeArchiveIndex(dataDir, { entries: keep });
+    // 2) 正文/技能目录（global/<id>、projects/<pid>/<id>、candidates/<id>、bodyPath 所在目录）
+    const dirs = new Set();
+    dirs.add(join(root, "global", item.id));
+    dirs.add(join(root, "candidates", item.id));
+    if (item.scope === "project" && item.projectId) dirs.add(join(root, "projects", String(item.projectId), item.id));
+    const bp = String(item.bodyPath || "").replace(/\\/g, "/");
+    if (bp && !bp.startsWith("_archive/")) {
+      const d = dirname(join(root, bp));
+      if (resolve(d) !== resolve(root)) dirs.add(d);
+    }
+    // 3) 旧式退役目录 _archive/<id>
+    dirs.add(join(p.archive, item.id));
+    for (const d of dirs) removeInside(d);
+    // 4) registry 移除条目
+    reg.items = reg.items.filter((s) => s.id !== item.id);
+    writeRegistry(dataDir, reg);
+    return { ok: true, deleted: true, id: item.id, name: item.name, level: item.level, source: item.source, removed, hostCopiesKept: true };
+  } finally {
+    release();
+  }
+}
+
+const ATTACH_TOP_DIRS = new Set(["scripts", "bin", "references", "assets", "templates"]);
+const ATTACH_TOP_FILES = new Set(["requirements.txt", "package.json", "README.md", "pyproject.toml"]);
+const ATTACH_SKIP = new Set(["__pycache__", "node_modules", ".git", ".DS_Store", ".alm-managed.json", ".skill-meta.json"]);
+const ATTACH_MAX_FILES = 200;
+const ATTACH_MAX_BYTES = 8 * 1024 * 1024;
+
+/** 1.6.0-fixed-r4：列出技能目录可随库保存的附件（白名单：scripts|bin|references|assets|templates + 根级 requirements.txt 等）。 */
+export function listSkillAttachments(srcDir) {
+  const dir = String(srcDir || "");
+  if (!dir || !existsSync(dir)) return [];
+  const out = [];
+  let total = 0;
+  const push = (abs, rel) => {
+    const size = statSync(abs).size;
+    out.push({ rel, bytes: size });
+    total += size;
+  };
+  const walk = (abs, rel) => {
+    for (const e of readdirSync(abs, { withFileTypes: true })) {
+      if (ATTACH_SKIP.has(e.name) || e.name.startsWith(".")) continue;
+      const a = join(abs, e.name);
+      const r = rel + "/" + e.name;
+      if (e.isDirectory()) walk(a, r);
+      else if (e.isFile()) push(a, r);
+    }
+  };
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    if (ATTACH_SKIP.has(e.name) || e.name.startsWith(".")) continue;
+    if (e.isDirectory() && ATTACH_TOP_DIRS.has(e.name)) walk(join(dir, e.name), e.name);
+    else if (e.isFile() && ATTACH_TOP_FILES.has(e.name)) push(join(dir, e.name), e.name);
+  }
+  if (out.length > ATTACH_MAX_FILES) throw new Error("附件文件过多（>" + ATTACH_MAX_FILES + "）");
+  if (total > ATTACH_MAX_BYTES) throw new Error("附件总大小超限（>" + Math.round(ATTACH_MAX_BYTES / 1024 / 1024) + "MB）");
+  return out;
+}
+
+/** 1.6.0-fixed-r4：把源目录的附件复制进 ALM 库内技能目录（SKILL.md 同目录），返回已复制相对路径。 */
+export function copySkillAttachments(dataDir, item, srcDir) {
+  const list = listSkillAttachments(srcDir);
+  if (!list.length) return { ok: true, copied: [], dir: "" };
+  const root = skillPaths(dataDir).root;
+  const bodyAbs = join(root, String(item.bodyPath || ""));
+  assertInside(root, bodyAbs);
+  const skillDir = dirname(bodyAbs);
+  if (resolve(skillDir) === resolve(root)) throw new Error("技能正文路径异常，拒绝复制附件");
+  for (const f of list) {
+    const parts = f.rel.split("/");
+    const from = join(srcDir, ...parts);
+    const to = join(skillDir, ...parts);
+    assertInside(skillDir, to);
+    mkdirSync(dirname(to), { recursive: true });
+    copyFileSync(from, to);
+  }
+  return { ok: true, copied: list.map((x) => x.rel), dir: skillDir };
+}
+
 export function markUsed(dataDir, idOrName, { projectId } = {}) {
   const release = acquire(dataDir);
   try {
@@ -693,6 +831,7 @@ export function registerBuiltins(dataDir, builtinRoot) {
         projectId: "",
         source: "builtin",
         status: "active",
+        enabled: true,
         description: frontmatterDescription(body),
         whenToUse: "",
         triggers: BUILTIN_TRIGGERS[name] || [name],
@@ -775,6 +914,7 @@ export function rebuildRegistry(dataDir, { force = false } = {}) {
           projectId: meta && meta.projectId ? meta.projectId : kind === "projects" ? projectId : "",
           source,
           status,
+          enabled: meta && meta.enabled === false ? false : true,
           description: frontmatterDescription(body),
           whenToUse: meta && meta.whenToUse ? meta.whenToUse : "",
           triggers: meta && Array.isArray(meta.triggers) && meta.triggers.length ? meta.triggers : [name],
@@ -837,6 +977,7 @@ export function rebuildRegistry(dataDir, { force = false } = {}) {
             projectId: meta.projectId ? String(meta.projectId) : "",
             source: archiveSource,
             status: "retired",
+            enabled: true,
             description: frontmatterDescription(body),
             whenToUse: meta.whenToUse ? String(meta.whenToUse) : "",
             triggers: Array.isArray(meta.triggers) && meta.triggers.length ? meta.triggers : [name],
@@ -869,6 +1010,7 @@ export function rebuildRegistry(dataDir, { force = false } = {}) {
           projectId: e.projectId ? String(e.projectId) : "",
           source: e.source ? String(e.source) : "user",
           status: "retired",
+          enabled: true,
           description: String(e.description || ""),
           whenToUse: String(e.whenToUse || ""),
           triggers: Array.isArray(e.triggers) && e.triggers.length ? e.triggers : [String(e.name || e.id)],
@@ -942,13 +1084,15 @@ export function skillRegistryStats(dataDir) {
   const byLevel = {};
   const byScope = {};
   const byStatus = {};
+  let disabled = 0;
   for (const s of items) {
     const lv = LEVEL_NAMES[s.level] || String(s.level);
     byLevel[lv] = (byLevel[lv] || 0) + 1;
     byScope[s.scope] = (byScope[s.scope] || 0) + 1;
     byStatus[s.status] = (byStatus[s.status] || 0) + 1;
+    if (s.enabled === false) disabled += 1;
   }
-  return { total: items.length, byLevel, byScope, byStatus };
+  return { total: items.length, byLevel, byScope, byStatus, disabled };
 }
 
 // ── 1.6.0 F3：三级目录归档（本机库）_archive/global/<category>/<name>.tar.gz + _archive/index.json ──

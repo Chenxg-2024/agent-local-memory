@@ -29,7 +29,7 @@ import { statSync, writeFileSync, readFileSync, mkdirSync, renameSync } from "no
 import { homedir } from "node:os";
 import { resolveDataDir, migrateLegacyPluginFiles } from "./paths.mjs";
 import { maybeSweep } from "./sweep-schedule.mjs";
-import { skillIndexSnapshot, recallWithGate, renderSkillCard, auditSkillEvent } from "./skill-recall.mjs";
+import { skillIndexSnapshot } from "./skill-recall.mjs";
 import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -413,34 +413,19 @@ async function main() {
   const SMALL_TALK = /^((你好|您好|谢谢|多谢|感谢|在吗|在不在|早上好|晚上好|晚安|再见)|(ok|好的|收到|嗯|是的|对|可以|没问题)$)/i;
   const CHITCHAT = /^(现在几点|今天天气|天气怎么样|吃什么|讲个笑话|推荐.*(电影|歌|书|餐厅)|附近.*(吃|玩)|股票.*(涨|跌))/i;
   const isSmallTalk = !prompt || prompt.trim().length < 2 || SMALL_TALK.test(prompt.trim()) || CHITCHAT.test(prompt.trim());
-  // 1.5.6 C3：P0 skill 索引常驻；非闲聊按需召回摘要卡（独立会话 gate，最多 3 次）。
+  // 1.6.0-fixed-r4：只注入 P0 skill 索引；P1 不再按关键词自动召回/注入（不查询就不显示，仅主动查询才返回卡片/正文）。
   let skillIndex = "";
-  let skillCards = "";
   try {
     const sdd = resolveDataDir(DATA_ARG);
     skillIndex = skillIndexSnapshot(sdd);
-    if (!isSmallTalk) {
-      const skillHits = recallWithGate(sdd, prompt, { sessionID: gateKey, projectId: mem.pid, limit: 2 });
-      if (skillHits.length) {
-        skillCards = skillHits.map(renderSkillCard).join("\n");
-        auditSkillEvent(sdd, {
-          event: "recall",
-          host: HOST_ARG || "codex",
-          project: mem.pid,
-          session: String(gateKey || ""),
-          skills: skillHits.map((h) => h.skill.id),
-        });
-      }
-    }
   } catch {
     skillIndex = "";
-    skillCards = "";
   }
-  // 1.5.6 C3：skill 注入份额 ≤30%，记忆召回保底 ≥30%（铁律按 1.4.4 已 ≤40%）。
+  // 1.5.6 C3 / r4：skill 注入份额 ≤30%，记忆召回保底 ≥30%（铁律按 1.4.4 已 ≤40%）。
   const memoryFloor = Math.floor(MAX_CHARS * 0.3);
   const skillCap = Math.max(120, Math.min(Math.floor(MAX_CHARS * 0.3), MAX_CHARS - ruleBlock.length - memoryFloor));
   const skillIndexText = clipByLine(skillIndex, skillCap);
-  const skillTextAll = clipByLine(joinBlocks(skillIndex, skillCards), skillCap);
+  const skillTextAll = skillIndexText;
   // 1.4.7 动态预算：按上下文长度 + 模型 + agent + 模式（用户要求/历史召回）计算。
   const DIRECTIVE_RE = /(要求|必须|不要|严禁|设计|实现|修复|改造|升级|交付|标准|公式|矩阵|验收|测试|预算|准确率|命中率|一致性|安装包|删除|清理)/;
   const intentMode = isSmallTalk ? "chat" : DIRECTIVE_RE.test(prompt) ? "directive" : "recall";
@@ -456,7 +441,7 @@ async function main() {
       .filter((p) => p.length >= 2);
   try {
     if (isSmallTalk) {
-      // 寒暄/闲聊不注入历史与 skill 摘要；P0 铁律与 P0 skill 索引仍常驻。
+      // 寒暄/闲聊不注入历史；P0 铁律与 P0 skill 索引仍常驻（P1 不自动注入，仅主动查询才返回）。
       block = joinBlocks(ruleBlock, skillIndexText);
       writeStatus = "skip-intent";
     } else if (!injectGate.inject) {

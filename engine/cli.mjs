@@ -36,9 +36,13 @@ import {
   rejectSkill,
   retireSkill,
   markUsed as markSkillUsed,
+  setSkillEnabled as setLibrarySkillEnabled,
+  deleteSkill as deleteLibrarySkill,
+  copySkillAttachments,
+  listSkillAttachments,
 } from "./skill-registry.mjs";
 import { syncSkill, unsyncSkill } from "./skill-sync.mjs";
-import { recallSkills, writeSkillIndexFiles } from "./skill-recall.mjs";
+import { recallSkills, writeSkillIndexFiles, skillAttachments } from "./skill-recall.mjs";
 import { runAutoDistill, undoAutoDistill, autoDistillStatus } from "./autodistill.mjs";
 import { createRememberCandidate, listRememberCandidates, confirmRememberCandidate, rejectRememberCandidate } from "./remember.mjs";
 import { listP1Candidates, confirmP1Candidate, rejectP1Candidate } from "./p1-candidates.mjs";
@@ -1853,7 +1857,7 @@ try {
       includeRejected: flags.rejected === true,
     };
 
-    const importFromFile = (file, defaultLevel = "p1") => {
+    const importFromFile = (file, defaultLevel = "p1", attachDir = "") => {
       if (!file || !existsSync(file)) throw new Error("文件不存在：" + (file || "(未指定)"));
       const text = readFileSync(file, "utf8");
       const fm = skillFrontmatter(text);
@@ -1870,6 +1874,7 @@ try {
       }
       const level = defaultLevel === "p2" || flags.level === "p2" ? "p2" : "p1";
       const ownerProjectId = scope === "project" ? projectId : "";
+      if (attachDir) listSkillAttachments(attachDir); // 先校验附件（数量/大小超限在入库前中止）
       const created = addLibrarySkill(dataDir, {
         name,
         description,
@@ -1883,8 +1888,13 @@ try {
         level === "p1"
           ? approveSkill(dataDir, created.id, { by: "user", projectId: scope === "project" ? ownerProjectId : undefined })
           : created;
-      cliAudit({ type: "skill.update", action: "add", detail: final.name });
-      return final;
+      let attached = [];
+      if (attachDir) {
+        const cp = copySkillAttachments(dataDir, final, attachDir);
+        attached = cp.copied || [];
+      }
+      cliAudit({ type: "skill.update", action: "add", detail: final.name + (attached.length ? " (+" + attached.length + " 附件)" : "") });
+      return { ...final, attachments: attached };
     };
 
     if (sub === "register-builtins") {
@@ -1906,26 +1916,29 @@ try {
       else {
         for (const s of items) {
           const where = s.scope === "project" ? `project:${s.projectId}` : "global";
-          out(`[P${s.level}] ${s.name} (${where}) — ${s.description || ""}`);
+          out(`[P${s.level}] ${s.name} (${where})${s.enabled === false ? " [已关闭]" : ""} — ${s.description || ""}`);
         }
       }
       process.exit(0);
     } else if (sub === "add") {
       const file = typeof flags.file === "string" ? flags.file : positional[1];
       if (!file) throw new Error("用法：memory skill add --file <path> --scope global|project --description ... --triggers a,b [--level p1|p2]");
-      const item = importFromFile(file);
+      const attachDir = basename(file).toLowerCase() === "skill.md" ? resolve(file, "..") : "";
+      const item = importFromFile(file, "p1", attachDir);
       out(
         flags.json
           ? JSON.stringify(item, null, 2)
-          : `已添加 ${item.name}（${item.status === "active" ? "已批准 P" + item.level : "候选 P2"}，${item.scope}）`,
+          : `已添加 ${item.name}（${item.status === "active" ? "已批准 P" + item.level : "候选 P2"}，${item.scope}${item.attachments && item.attachments.length ? "，附件 " + item.attachments.length + " 个" : ""}）`,
       );
     } else if (sub === "install") {
       const dir = positional[1];
-      if (!dir) throw new Error("用法：memory skill install <草稿目录>（等价导入到库）");
+      if (!dir) throw new Error("用法：memory skill install <草稿目录>（目录入库，scripts/references 等附件一并收录）");
       const file = join(dir, "SKILL.md");
       if (!existsSync(file)) throw new Error("目录缺少 SKILL.md：" + dir);
-      const item = importFromFile(file);
-      out(`已导入 ${item.name}（${item.status === "active" ? "已批准 P" + item.level : "候选 P2"}）；同步用 memory skill sync`);
+      const item = importFromFile(file, "p1", dir);
+      out(
+        `已导入 ${item.name}（${item.status === "active" ? "已批准 P" + item.level : "候选 P2"}，附件 ${(item.attachments || []).length} 个）；同步用 memory skill sync`,
+      );
     } else if (sub === "approve") {
       const name = typeof flags.name === "string" ? flags.name : positional[1];
       if (!name) throw new Error("用法：memory skill approve <name> [--scope project] [--level p0|p1] [--evidence a,b,c]");
@@ -1968,9 +1981,14 @@ try {
       if (flags.json) out(JSON.stringify(item, null, 2));
       else {
         const where = item.scope === "project" ? "project:" + item.projectId : "global";
-        out(`[P${item.level}] ${item.name} (${where}) status=${item.status} v${item.version}`);
+        out(`[P${item.level}] ${item.name} (${where}) status=${item.status}${item.enabled === false ? " enabled=false（已关闭：ALM 查询/召回查不到，可再 enable）" : " enabled=true"} v${item.version}`);
         if (item.description) out("描述：" + item.description);
         if (item.triggers && item.triggers.length) out("触发：" + item.triggers.join("、"));
+        const att = skillAttachments(dataDir, item);
+        if (att.skillDir) out("库内目录：" + att.skillDir);
+        if (att.files && att.files.length) out("附件：" + att.files.map((f) => f.rel).join("、"));
+        if (att.scripts && att.scripts.length) out("脚本：" + att.scripts.join("、"));
+        if (att.callHint) out("调用：" + att.callHint);
         out("");
         out(item.text);
       }
@@ -1984,17 +2002,26 @@ try {
       if (flags.json) {
         out(
           JSON.stringify(
-            hits.map((h) => ({ name: h.skill.name, level: h.skill.level, score: h.score, signals: h.signals })),
+            hits.map((h) => ({
+              name: h.skill.name,
+              level: h.skill.level,
+              score: h.score,
+              signals: h.signals,
+              skillDir: h.skillDir || "",
+              scripts: h.scripts || [],
+              callHint: h.callHint || "",
+            })),
             null,
             2,
           ),
         );
       } else if (!hits.length) {
-        out("无命中（阈值不足或库为空；P0 索引仍常驻）");
+        out("无命中（阈值不足、skill 已关闭/删除或库为空；P0 索引仍常驻）");
       } else {
         for (const h of hits) {
           const hint = String(h.skill.whenToUse || h.skill.description || "").replace(/\s+/g, " ").slice(0, 120);
           out(`score=${h.score} [P${h.skill.level}] ${h.skill.name} — ${hint}`);
+          if (h.callHint) out(`  库内目录：${h.skillDir || ""}${h.scripts && h.scripts.length ? "；脚本：" + h.scripts.join("、") : ""}`);
         }
       }
     } else if (sub === "index") {
@@ -2093,12 +2120,34 @@ try {
       const item = markSkillUsed(dataDir, name, { projectId: scopeFlag === "project" ? projectId : undefined });
       if (!item) throw new Error("找不到 skill：" + name);
       out(`使用计数 ${item.name}=${item.useCount}`);
-    } else if (["set-priority", "disable", "enable"].includes(sub)) {
-      out("1.5.6 起 Skill 库与宿主清单分离：" + sub + " 已停用；请用 list/add/approve/reject/retire/sync/unsync。");
+    } else if (sub === "disable" || sub === "enable") {
+      const name = typeof flags.name === "string" ? flags.name : positional[1];
+      if (!name) throw new Error("用法：memory skill " + sub + " <name> [--scope project]");
+      const scope = scopeFlag === "project" ? "project" : "global";
+      const item = setLibrarySkillEnabled(dataDir, name, sub === "enable", {
+        projectId: scope === "project" ? projectId : undefined,
+      });
+      cliAudit({ type: "skill.update", action: sub, detail: item.name });
+      out(
+        flags.json
+          ? JSON.stringify(item, null, 2)
+          : sub === "enable"
+            ? `已开启 ${item.name}（ALM 查询/召回可命中）`
+            : `已关闭 ${item.name}（ALM 内查询/召回/索引查不到；可再 enable 开启；宿主副本未动）`,
+      );
+    } else if (sub === "delete") {
+      const name = typeof flags.name === "string" ? flags.name : positional[1];
+      if (!name) throw new Error("用法：memory skill delete <name> [--scope project]");
+      const scope = scopeFlag === "project" ? "project" : "global";
+      const r = deleteLibrarySkill(dataDir, name, { projectId: scope === "project" ? projectId : undefined });
+      cliAudit({ type: "skill.update", action: "delete", detail: r.name + ":" + (r.removed || []).length });
+      out(flags.json ? JSON.stringify(r, null, 2) : `已删除 ${r.name}（从 ALM 库目录与 registry 移除，ALM 内查不到；宿主副本未动）`);
+    } else if (sub === "set-priority") {
+      out("1.5.6 起 Skill 库与宿主清单分离：set-priority 已停用；请用 list/add/approve/reject/show/recall/sync/unsync/disable/enable/delete/retire。");
       process.exitCode = 2;
     } else {
       out(
-        "skill 子命令：list / register-builtins / add --file / install / approve / reject / show / recall / index / sync / unsync / retire / mark-used（旧宿主清单命令已停用）",
+        "skill 子命令：list / register-builtins / add --file / install / approve / reject / show / recall / index / sync / unsync / disable / enable / delete / retire / mark-used",
       );
       process.exitCode = 1;
     }

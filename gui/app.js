@@ -2390,6 +2390,7 @@ async function openSkillBulkMove(items) {
 }
 
 function skillBadgeHtml(x) {
+  if (x.enabled === false) return '<span class="pill warn" title="ALM 库内开关已关闭：查询/召回/索引查不到；开启后恢复，宿主副本未动">已关闭（不参与查询）</span>';
   const callMode = x.callMode || (Number(x.level) === 0 && x.status === "active" && x.scope === "global" ? "resident" : "on-demand");
   if (callMode === "resident") return '<span class="pill ok" title="每轮常驻索引注入（≤10 行/≤600 字符）">P0 常驻</span>';
   if (x.localCallable && x.localCallable.ok) return '<span class="pill ok" title="recall/get 自检通过：MCP memory_skill_recall / memory_skill_read 按需调用">P1 本地可调用</span>';
@@ -2662,7 +2663,7 @@ async function renderSkillLocalTab(body, st) {
             .slice(0, 6)
             .map((t) => `<span class="pill muted">${esc(t)}</span>`)
             .join(" ");
-          return `<div class="skill-card" data-name="${esc(x.name)}" data-scope="${esc(x.scope)}" data-status="${esc(x.status)}" style="border:1px solid #d8dee9;border-radius:10px;padding:12px;background:#fff;display:flex;flex-direction:column;gap:8px">
+          return `<div class="skill-card" data-name="${esc(x.name)}" data-scope="${esc(x.scope)}" data-status="${esc(x.status)}" data-enabled="${x.enabled === false ? "0" : "1"}" style="border:1px solid #d8dee9;border-radius:10px;padding:12px;background:#fff;display:flex;flex-direction:column;gap:8px">
           <div style="display:flex;align-items:center;gap:8px">
             <input type="checkbox" class="skill-check" data-name="${esc(x.name)}" ${selSet.has(x.name) ? "checked" : ""} title="选择">
             <b class="skill-name" style="flex:1;min-width:0;overflow-wrap:anywhere" title="${esc(x.name)}">${esc(x.name)}</b>
@@ -2670,6 +2671,7 @@ async function renderSkillLocalTab(body, st) {
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
             <span class="pill ${x.status === "active" ? "ok" : "muted"}">${esc(x.status)}</span>
+            ${x.enabled === false ? '<span class="pill warn" title="ALM 内查询/召回/索引查不到；可再开启">已关闭</span>' : ""}
             <span class="pill ${x.scope === "project" ? "warn" : "muted"}">${esc(where)}</span>
             ${skillBadgeHtml(x)}
             ${syncN ? `<span class="pill ok">${syncN} 宿主</span>` : '<span class="pill muted">未同步</span>'}
@@ -2684,8 +2686,9 @@ async function renderSkillLocalTab(body, st) {
                 <button type="button" data-act="preview">预览</button>
                 <button type="button" data-act="edit">编辑</button>
                 ${x.status === "candidate" ? '<button type="button" data-act="approve">批准</button><button type="button" data-act="reject">拒绝</button>' : ""}
-                ${x.status === "active" ? '<button type="button" data-act="sync">同步</button><button type="button" data-act="forceSync">强制同步</button><button type="button" data-act="unsync">取消同步</button><button type="button" data-act="retire">退役</button><button type="button" data-act="archive">归档</button>' : ""}
+                ${x.status === "active" ? `${x.enabled === false ? '<button type="button" data-act="enable">开启（恢复可查询）</button>' : '<button type="button" data-act="disable">关闭（ALM 内查不到）</button>'}<button type="button" data-act="sync">同步</button><button type="button" data-act="forceSync">强制同步</button><button type="button" data-act="unsync">取消同步</button><button type="button" data-act="retire">退役</button><button type="button" data-act="archive">归档</button>` : ""}
                 ${x.status === "retired" ? '<button type="button" data-act="unarchive">唤出</button>' : ""}
+                <button type="button" data-act="delete" class="danger">删除（从 ALM 库移除）</button>
               </div>
             </div>
           </div>
@@ -2701,10 +2704,10 @@ async function renderSkillLocalTab(body, st) {
           const lv = lvName[x.level] || "P" + x.level;
           const lc = x.localCallable || { recall: false, get: false, ok: false };
           const triggers = (x.triggers || []).slice(0, 4).map((t) => `<span class="pill muted">${esc(t)}</span>`).join(" ");
-          return `<tr class="skill-row" data-name="${esc(x.name)}" data-scope="${esc(x.scope)}" data-status="${esc(x.status)}">
+          return `<tr class="skill-row" data-name="${esc(x.name)}" data-scope="${esc(x.scope)}" data-status="${esc(x.status)}" data-enabled="${x.enabled === false ? "0" : "1"}">
             <td><input type="checkbox" class="skill-check" data-name="${esc(x.name)}" ${selSet.has(x.name) ? "checked" : ""} title="选择"></td>
             <td class="sk-name"><b class="skill-name" title="${esc(x.name)}">${esc(x.name)}</b> <span class="pri p${esc(String(x.level))}">${esc(lv)}</span></td>
-            <td class="cell-clamp1"><div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center"><span class="pill ${x.status === "active" ? "ok" : "muted"}">${esc(x.status)}</span><span class="pill ${x.scope === "project" ? "warn" : "muted"}">${esc(where)}</span>${skillBadgeHtml(x)}${syncN ? `<span class="pill ok">${syncN} 宿主</span>` : '<span class="pill muted">未同步</span>'}</div></td>
+            <td class="cell-clamp1"><div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center"><span class="pill ${x.status === "active" ? "ok" : "muted"}">${esc(x.status)}</span>${x.enabled === false ? '<span class="pill warn">已关闭</span>' : ""}<span class="pill ${x.scope === "project" ? "warn" : "muted"}">${esc(where)}</span>${skillBadgeHtml(x)}${syncN ? `<span class="pill ok">${syncN} 宿主</span>` : '<span class="pill muted">未同步</span>'}</div></td>
             <td><div class="cell-clamp2" title="${esc(x.description || "")}">${esc(x.summary || x.description || "（无描述）")}</div></td>
             <td class="sk-trig hint" title="触发词">${triggers || "—"}</td>
             <td class="sk-self hint">recall=${lc.recall ? "✓" : "✗"} · get=${lc.get ? "✓" : "✗"}</td>
@@ -2714,8 +2717,9 @@ async function renderSkillLocalTab(body, st) {
                 <button type="button" data-act="preview">预览</button>
                 <button type="button" data-act="edit">编辑</button>
                 ${x.status === "candidate" ? '<button type="button" data-act="approve">批准</button><button type="button" data-act="reject">拒绝</button>' : ""}
-                ${x.status === "active" ? '<button type="button" data-act="sync">同步</button><button type="button" data-act="forceSync">强制同步</button><button type="button" data-act="unsync">取消同步</button><button type="button" data-act="retire">退役</button><button type="button" data-act="archive">归档</button>' : ""}
+                ${x.status === "active" ? `${x.enabled === false ? '<button type="button" data-act="enable">开启（恢复可查询）</button>' : '<button type="button" data-act="disable">关闭（ALM 内查不到）</button>'}<button type="button" data-act="sync">同步</button><button type="button" data-act="forceSync">强制同步</button><button type="button" data-act="unsync">取消同步</button><button type="button" data-act="retire">退役</button><button type="button" data-act="archive">归档</button>` : ""}
                 ${x.status === "retired" ? '<button type="button" data-act="unarchive">唤出</button>' : ""}
+                <button type="button" data-act="delete" class="danger">删除（从 ALM 库移除）</button>
               </div>
             </div></td>
           </tr>`;
@@ -2731,7 +2735,7 @@ async function renderSkillLocalTab(body, st) {
       <div class="skill-stat"><div class="n">${candCount}</div><div class="l">候选池</div></div>
       <div class="skill-stat"><div class="n">${synced}</div><div class="l">已同步条目</div></div>
     </div>`;
-  const hintHtml = `<div class="alm-hint">MCP 自带 Skill 为主：<b>P0 常驻</b>（每轮自动注入索引，≤10 行/≤600 字符）；<b>P1 本地可调用</b>（不主动注入，调用 MCP <code>memory_skill_recall</code> / <code>memory_skill_read</code> 或 /api/skill-recall 才返回卡片/正文）；宿主同步仅分发副本，不是调用前提。</div>`;
+  const hintHtml = `<div class="alm-hint">ALM 自带 Skill：<b>P0 常驻</b>（每轮自动注入索引，≤10 行/≤600 字符）；<b>P1 按需</b>（默认不注入、不显示，只有主动查询才返回：<code>skill_search</code> / <code>memory_skill_recall</code> / <code>skill_get</code> / <code>memory_skill_read</code> 或 /api/skill-recall，返回卡片/正文、库内目录与脚本调用方式）；<b>关闭</b>后不参与 ALM 内查询/召回/索引（可再开启），<b>删除</b>即从 ALM 库移除；宿主同步仅分发副本，不是调用前提。</div>`;
   const filterBarHtml = `<div class="alm-toolbar" id="libFilterBar" style="gap:6px;flex-wrap:wrap">
       <button class="btn ${st.scope === "global" ? "primary" : ""}" data-scope="global">全局级</button>
       <button class="btn ${st.scope === "project" ? "primary" : ""}" data-scope="project">项目级</button>
@@ -2749,12 +2753,13 @@ async function renderSkillLocalTab(body, st) {
       <span id="libSelCount" class="hint">已选 ${selectedCount} 项</span>
       <select id="libBulkAct" class="select" style="min-width:180px">
         <option value="">批量操作…</option>
-        <option value="enable">启用（唤出）</option>
-        <option value="disable">停用（归档）</option>
-        <option value="sync">同步到宿主</option>
+        <option value="enable">开启（恢复 ALM 可查询）</option>
+        <option value="disable">关闭（ALM 内查不到，可再开）</option>
+        <option value="sync">同步到宿主（副本）</option>
         <option value="unsync">取消同步</option>
         <option value="archive">归档（压缩可唤出）</option>
-        <option value="delete">删除（=归档，可唤出）</option>
+        <option value="unarchive">唤出归档（解包恢复）</option>
+        <option value="delete">删除（从 ALM 库移除，不可恢复）</option>
         <option value="approve">批准为 P1</option>
         <option value="reject">拒绝</option>
       </select>
@@ -2762,7 +2767,7 @@ async function renderSkillLocalTab(body, st) {
       <button class="btn" id="libSyncAll" style="margin-left:auto">同步当前作用域</button>
     </div>`;
   const viewBarHtml = `<div class="alm-toolbar" id="libViewBar" style="gap:6px;flex-wrap:wrap"><button class="btn ${view === "card" ? "primary" : ""}" data-lib-view="card" aria-pressed="${view === "card" ? "true" : "false"}">卡片视图</button><button class="btn ${view === "list" ? "primary" : ""}" data-lib-view="list" aria-pressed="${view === "list" ? "true" : "false"}">列表视图</button><span id="libViewMode" class="hint">当前：${view === "list" ? "列表视图" : "卡片视图"}（两视图同一数据/状态/操作，切换保留勾选）</span></div>`;
-  const recallHtml = `<div class="alm-hint" style="margin-top:12px">召回测试（与 hook/插件同算法；P2 不自动召回；P0 常驻索引始终可用）</div>
+  const recallHtml = `<div class="alm-hint" style="margin-top:12px">显式查询测试（只测查询返回，不会自动注入任何会话；关闭/删除的 skill 查不到；P2 不自动召回；P0 常驻索引始终可用）</div>
     <div class="alm-toolbar"><input id="libRecallQ" placeholder="输入本轮用户文本" value="${esc(st.recall)}" style="width:320px"><button class="btn primary" id="libRecallGo">测试召回</button></div>
     <pre id="libRecallOut" class="hint" style="white-space:pre-wrap;max-height:220px;overflow:auto">—</pre>`;
   body.innerHTML = renderSkillLocalLayout({ statsHtml, hintHtml, filterBarHtml, bulkBarHtml, viewBarHtml, cardsHtml: cards, listHtml: rows, view, recallHtml });
@@ -2827,11 +2832,15 @@ async function renderSkillLocalTab(body, st) {
     const danger = ["archive", "delete", "disable", "reject", "unsync"].includes(action);
     if (danger) {
       const label = sel.selectedOptions && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : action;
-      const ok = await warnConfirm(
-        "批量操作确认",
-        `将对 ${ids.length} 个 Skill 执行「${label}」：${ids.join("、")}。归档/删除（含停用）均为可唤出的压缩归档 _archive/global/<category>/<name>.tar.gz；确认？`,
-        "执行",
-      );
+      const msg =
+        action === "delete"
+          ? `将从 ALM 库目录与 registry 删除 ${ids.length} 个 Skill：${ids.join("、")}。删除后 ALM 内查不到且不可恢复；不动宿主副本。确认？`
+          : action === "disable"
+            ? `将关闭 ${ids.length} 个 Skill：${ids.join("、")}。关闭后 ALM 内查询/召回/索引查不到；不删文件、可再开启；不动宿主副本。确认？`
+            : action === "archive"
+              ? `将把 ${ids.length} 个 Skill 压缩归档到 _archive/global/<category>/<name>.tar.gz（可唤出）：${ids.join("、")}；归档会从库目录与宿主同步副本移除。确认？`
+              : `将对 ${ids.length} 个 Skill 执行「${label}」：${ids.join("、")}。确认？`;
+      const ok = await warnConfirm("批量操作确认", msg, "执行");
       if (!ok) return;
     }
     try {
@@ -2880,9 +2889,9 @@ async function renderSkillLocalTab(body, st) {
       const out = $("#libRecallOut");
       out.textContent = x.items.length
         ? x.items
-            .map((it) => `score=${it.score} [P${it.level}] ${it.name}  信号=${(it.signals || []).join("+")}\n${it.card}`)
+            .map((it) => `score=${it.score} [P${it.level}] ${it.name}  信号=${(it.signals || []).join("+")}${it.skillDir ? "\n库内目录=" + it.skillDir + (it.scripts && it.scripts.length ? "；脚本=" + it.scripts.join("、") : "") : ""}\n${it.card}`)
             .join("\n\n")
-        : "无命中（阈值不足；P0 索引仍常驻）";
+        : "无命中（阈值不足或 skill 已关闭/删除；P0 索引仍常驻）";
     } catch (e) {
       $("#libRecallOut").textContent = "召回失败：" + (e.message || e);
     }
@@ -2902,7 +2911,14 @@ async function renderSkillLocalTab(body, st) {
         if (act === "edit") return openSkillLibEdit(name, scope, projectId);
         if (act === "preview") {
           const x = await api("/api/skill-registry/get?name=" + encodeURIComponent(name));
-          modal("Skill：" + name, `<pre class="skill-preview">${esc((x.item && x.item.text) || "")}</pre>`);
+          const it = x.item || {};
+          const meta = [
+            it.enabled === false ? "状态：已关闭（不参与 ALM 查询/召回/索引）" : "",
+            it.skillDir ? "库内目录：" + it.skillDir : "",
+            it.scripts && it.scripts.length ? "脚本：" + it.scripts.join("、") : "",
+            it.callHint ? "调用：" + it.callHint : "",
+          ].filter(Boolean).join("\n");
+          modal("Skill：" + name, (meta ? `<pre class="hint" style="white-space:pre-wrap">${esc(meta)}</pre>` : "") + `<pre class="skill-preview">${esc(it.text || "")}</pre>`);
           return;
         }
         if (act === "approve") {
@@ -2922,6 +2938,28 @@ async function renderSkillLocalTab(body, st) {
           if (!ok) return;
           await api("/api/skill-registry/reject", { method: "POST", body: JSON.stringify({ confirm: true, name, scope }) });
           toast("已拒绝");
+          return refresh();
+        }
+        if (act === "disable" || act === "enable") {
+          await api("/api/skill-registry/" + act, {
+            method: "POST",
+            body: JSON.stringify({ confirm: true, name, scope, projectId: projectId || undefined }),
+          });
+          toast(act === "enable" ? "已开启（ALM 查询可命中）" : "已关闭（ALM 内查询/召回/索引查不到；宿主副本未动）");
+          return refresh();
+        }
+        if (act === "delete") {
+          const ok = await warnConfirm(
+            "删除 Skill",
+            `将从 ALM 库目录与 registry 删除「${name}」，删除后 ALM 内查不到且不可恢复；不动宿主副本。`,
+            "删除",
+          );
+          if (!ok) return;
+          await api("/api/skill-registry/delete", {
+            method: "POST",
+            body: JSON.stringify({ confirm: true, name, scope, projectId: projectId || undefined }),
+          });
+          toast("已删除（从 ALM 库移除）");
           return refresh();
         }
         if (act === "retire") {

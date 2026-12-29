@@ -1,3 +1,16 @@
+作者：Ansel Chen
+
+## 1.6.0-fixed-r5（2026-12-29：R0 记忆治理 + P0 基线 v3；基础版本 1.6.0）
+
+在 1.6.0-fixed-r4 基础上治理全局 R0 铁律并升级内置基线，不升基础版本号（releaseLabel `1.6.0-fixed-r5`、buildTag `fixed-r5-20261229`）：
+- **P0 基线 v3（6 条）**：`engine/governance.mjs` 保留只读 `BASELINE_P0_V2`（8 条）；`BASELINE_P0` 改为 v3 6 条（决策、任务与方案精简版、任务完整性、记忆边界、Skill 使用、提请拍板），移除“项目治理与文件”“GLM 五问三查”基线项；`P0_BASELINE_VERSION="v3"`；`engine/p0-baseline.mjs` 注释同步；`tests/p0-baseline.mjs`/`tests/governance-bootstrap.mjs` 适配 v3。
+- **真实库 R0 治理**：全局 R0 12 条 2695/2800 → 9 条 1414/2800（保留语言铁律、模型使用限制、P0 注入与缓存、决策、任务完整性、记忆边界、Skill 使用、提请拍板；新增 260 字“任务与方案·开工许可闸门（精简版）”）；原“任务与方案 767”“项目治理与文件 238”“GLM 五问三查 184”“与梦数据可得性边界与口径红线 230”降 P6 归档（不注入、可恢复；备份 daily 2026-12-29）；agent-memory-cross 项目域 2 条项目铁律（项目治理与文件原文；任务与方案·ALM 完整原文 767），4 个与梦项目（016 商品诊断/绩效设计/999数据分析/003 厂牌工作）各 1 条与梦边界原文项目铁律；GLM 五问三查由 builtin P0 技能承担，与梦边界由项目铁律 + `yumeng-work-context` 技能承担。
+- **p0-baseline 状态**：`~/.agent-memory/p0-baseline.json` p0BaselineVersion v2→v3（写审计 logs/p0-write.jsonl）。
+- **验证**：包 796 文件 / 69,672,763 字节 / SHA-256 `ce1363a7…`；selfcheck/delivery-governance/full-consistency --predeploy ALL CONSISTENT；快照 517 文件/脱敏 123/verify ok；部署后 postcheck 10/10、full-consistency ALL CONSISTENT；p0-check：治理项目 11 条（9+2，2336/2800，baseline v3 ok）、4 与梦项目各 10 条（9+1，1622/2800，baseline v3 ok）。
+
+<!-- wm:7fc0ca1392 WMA:Ansel Chen byline=1 orig=5b5d -->
+​‌​‌​​​​​​​​​‌‌‌​​​‌‌​‌​​‌​​​​‌​​​‌​​​​​‌‌​‌​‌‌​​‌​‌​‌​​​‌‌‌‌​​​‌​‌​‌​​​‌‌​‌‌​‌​
+
 ## 1.6.0-fixed-r3（2026-12-28：GUI 五项修复 + Web 端口默认 8784；基础版本 1.6.0）
 
 在 1.6.0-fixed-r2 基础上修复界面问题，不升基础版本号（releaseLabel `1.6.0-fixed-r3`、buildTag `fixed-r3-20261228`）：

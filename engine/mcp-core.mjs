@@ -114,7 +114,7 @@ export const TOOLS = [
   },
   {
     name: "skill_search",
-    description: "查询插件自有 Skill 库（只返回元数据，不返回正文）。scope: global|project；项目级按 projectDir 解析当前项目。",
+    description: "查询 ALM 自带 Skill 库（仅 active 且开启的条目；关闭/删除的查不到；只返回元数据，不返回正文）。返回库内目录、附件/脚本绝对路径与调用提示；取正文用 skill_get。scope: global|project；项目级按 projectDir 解析当前项目。",
     inputSchema: {
       type: "object",
       properties: {
@@ -129,7 +129,7 @@ export const TOOLS = [
   },
   {
     name: "skill_get",
-    description: "读取插件自有 Skill 正文（≤200 行；超出截断并返回 path）。",
+    description: "读取 ALM 自带 Skill 正文（仅 active 且开启；关闭/删除的取不到；≤200 行，超出截断并返回 path）。同时返回库内目录、附件/脚本绝对路径与调用提示。",
     inputSchema: {
       type: "object",
       properties: {
@@ -141,7 +141,7 @@ export const TOOLS = [
   },
   {
     name: "memory_skill_recall",
-    description: "MCP 自带 Skill 按需召回：P0 常驻索引已自动注入不依赖本工具；P1 调用本工具才返回卡片（P2 默认不召回，includeP2=true 才含）。返回卡片含摘要/触发词/加载方式。",
+    description: "ALM 自带 Skill 主动查询（显式调用才返回；不调用不注入/不显示）：P0 常驻索引已自动注入不依赖本工具；P1 调用本工具才返回卡片（关闭/删除的查不到；P2 默认不召回，includeP2=true 才含）。返回卡片含摘要/触发词/加载方式、库内目录与脚本路径。",
     inputSchema: {
       type: "object",
       properties: {
@@ -155,7 +155,7 @@ export const TOOLS = [
   },
   {
     name: "memory_skill_read",
-    description: "MCP 自带 Skill 按需读取正文（仅 active；≤200 行，超出截断并返回 path）。",
+    description: "ALM 自带 Skill 按需读取正文（仅 active 且开启；关闭/删除的取不到；≤200 行，超出截断并返回 path）。同时返回库内目录、附件/脚本绝对路径与调用提示。",
     inputSchema: {
       type: "object",
       properties: {
@@ -396,7 +396,7 @@ export function createDispatcher({ projectDir, dataDir, agent } = {}) {
       if (name === "skill_get") {
         const r = skillGet(m.dataDir, args.name, { projectId: m.pid });
         if (!r) return errorResult("SKILL_NOT_FOUND", "找不到 skill: " + args.name);
-        if (r.ok === false) return errorResult("SKILL_NOT_ACTIVE", r.error);
+        if (r.ok === false) return errorResult(r.disabled ? "SKILL_DISABLED" : "SKILL_NOT_ACTIVE", r.error);
         auditSkillEvent(m.dataDir, {
           event: "get",
           agent: agentName || "mcp",
@@ -420,6 +420,9 @@ export function createDispatcher({ projectDir, dataDir, agent } = {}) {
           signals: h.signals,
           callMode: skillCallMode(h.skill),
           summary: String(h.skill.whenToUse || h.skill.description || "").replace(/\s+/g, " ").trim().slice(0, 120),
+          skillDir: h.skillDir || "",
+          scripts: h.scripts || [],
+          callHint: h.callHint || "",
           card: renderSkillCard(h),
         }));
         auditSkillEvent(m.dataDir, {
@@ -435,7 +438,7 @@ export function createDispatcher({ projectDir, dataDir, agent } = {}) {
         const maxLines = Math.max(1, Math.min(500, Number(args.maxLines) || 200));
         const r = skillGet(m.dataDir, args.name, { projectId: m.pid, maxLines });
         if (!r) return errorResult("SKILL_NOT_FOUND", "找不到 skill: " + args.name);
-        if (r.ok === false) return errorResult("SKILL_NOT_ACTIVE", r.error);
+        if (r.ok === false) return errorResult(r.disabled ? "SKILL_DISABLED" : "SKILL_NOT_ACTIVE", r.error);
         auditSkillEvent(m.dataDir, {
           event: "read",
           agent: agentName || "mcp",

@@ -1,6 +1,7 @@
 // 1.5.6 C3：Skill 召回（确定性关键词打分、P0 索引、会话 gate、MCP/CLI 查询辅助）。
-import { mkdirSync, readFileSync, writeFileSync, appendFileSync, renameSync, rmSync, statSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync, appendFileSync, renameSync, rmSync, statSync, existsSync, readdirSync } from "node:fs";
+import { join, dirname, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { listSkills, getSkill, skillPaths } from "./skill-registry.mjs";
 import { redactText } from "./redact.mjs";
@@ -120,16 +121,94 @@ export function scoreSkill(prompt, skill, { strict = true } = {}) {
   return { score, signals: [...signals] };
 }
 
-/** 候选范围：全局级 + 当前项目级；默认不召回 P2。 */
+function insideDir(root, file) {
+  const norm = (p) => (process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p));
+  const r = norm(root);
+  const f = norm(file);
+  return f === r || f.startsWith(r + sep);
+}
+
+function walkSkillDir(dir, base = dir, acc = [], depth = 0) {
+  if (depth > 6) return acc;
+  let entries = [];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return acc;
+  }
+  for (const e of entries) {
+    if (e.name === "__pycache__" || e.name === "node_modules" || e.name.startsWith(".")) continue;
+    const p = join(dir, e.name);
+    if (e.isDirectory()) walkSkillDir(p, base, acc, depth + 1);
+    else if (e.isFile()) {
+      let bytes = 0;
+      try {
+        bytes = statSync(p).size;
+      } catch {}
+      acc.push({ rel: p.slice(base.length + 1).replace(/\\/g, "/"), bytes });
+    }
+  }
+  return acc;
+}
+
+/**
+ * 1.6.0-fixed-r4：查询传导——返回技能库内目录、附件清单、可直接执行的脚本绝对路径与调用提示。
+ * 宿主拿到即可调用（正文用 memory_skill_read / skill_get；脚本按 scripts 绝对路径执行）。
+ */
+export function skillAttachments(dataDir, item) {
+  const empty = { skillDir: "", files: [], scripts: [], references: [], callHint: "" };
+  if (!item || item.status !== "active" || item.enabled === false) return empty;
+  const root = skillPaths(dataDir).root;
+  const bodyFile = join(root, String(item.bodyPath || ""));
+  if (!insideDir(root, bodyFile)) return empty;
+  const skillDir = dirname(bodyFile);
+  if (resolve(skillDir) === resolve(root)) return empty;
+  const files = walkSkillDir(skillDir).filter((f) => f.rel !== "SKILL.md" && f.rel !== ".skill-meta.json");
+  const scripts = files
+    .filter((f) => /^scripts\//.test(f.rel) || /\.(py|js|mjs|cjs|ps1|sh|cmd|bat)$/i.test(f.rel))
+    .map((f) => join(skillDir, ...f.rel.split("/")));
+  const references = files.filter((f) => /^references\//.test(f.rel)).map((f) => f.rel);
+  // builtin 的脚本随包放在 <包根>/skills/<name>/scripts 等，库内目录只有 SKILL.md；一并传导包内脚本绝对路径。
+  if (item.source === "builtin") {
+    try {
+      const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "skills");
+      const pkgDir = join(pkgRoot, String(item.name));
+      if (insideDir(pkgRoot, pkgDir) && existsSync(pkgDir)) {
+        const pkgFiles = walkSkillDir(pkgDir).filter((f) => f.rel !== "SKILL.md");
+        for (const f of pkgFiles) {
+          const abs = join(pkgDir, ...f.rel.split("/"));
+          if (!scripts.includes(abs) && (/^scripts\//.test(f.rel) || /\.(py|js|mjs|cjs|ps1|sh|cmd|bat)$/i.test(f.rel))) scripts.push(abs);
+          if (/^references\//.test(f.rel) && !files.some((x) => x.rel === f.rel)) files.push({ rel: f.rel, bytes: f.bytes });
+        }
+      }
+    } catch {}
+  }
+  const scriptsRel = scripts.map((p) => {
+    const d = dirname(p);
+    return d === resolve(skillDir) || insideDir(skillDir, p) ? p.slice(resolve(skillDir).length + 1).replace(/\\/g, "/") : p;
+  });
+  const dirAbs = resolve(skillDir);
+  const callHint =
+    "库内目录：" +
+    dirAbs +
+    "；脚本：" +
+    (scripts.length ? scripts.join("、") + "（用 python/node 等执行；相对路径以脚本所在目录为当前目录）" : "无") +
+    "；正文/使用说明：memory_skill_read(name=\"" + item.name + "\") 或 skill_get(name=\"" + item.name + "\")";
+  return { skillDir: dirAbs, files, scripts, scriptsRel, references, callHint };
+}
+
+/** 候选范围：全局级 + 当前项目级；默认不召回 P2。关闭（enabled=false）的 skill 不参与查询/召回。 */
 export function recallSkills(dataDir, prompt, { projectId, limit = CARD_MAX, includeP2 = false } = {}) {
   const scored = [];
   for (const skill of listSkills(dataDir)) {
     if (skill.status !== "active") continue;
+    if (skill.enabled === false) continue;
     if (!includeP2 && skill.level === 2) continue;
     if (skill.level !== 0 && skill.level !== 1 && !includeP2) continue;
     if (skill.scope === "project" && (!projectId || skill.projectId !== projectId)) continue;
-    const r = scoreSkill(prompt, skill);
-    if (r.score > 0) scored.push({ skill, score: r.score, signals: r.signals });
+    // 1.6.0-fixed-r4：取消自动注入后，recall 只用于主动查询；放宽为 score≥3 即命中（不再要求两类信号），保证单个触发词或自然语言查询也能返回。
+    const r = scoreSkill(prompt, skill, { strict: false });
+    if (r.score >= 3) scored.push({ skill, score: r.score, signals: r.signals, ...skillAttachments(dataDir, skill) });
   }
   scored.sort(
     (a, b) =>
@@ -196,11 +275,17 @@ export function renderSkillCard(hit) {
     .trim()
     .slice(0, CARD_SUMMARY_CHARS);
   const triggers = (s.triggers || []).slice(0, 4).join("、");
-  return [
+  const lines = [
     `[skill] ${s.name} (P${s.level}) — ${summary}`,
     `触发：${triggers}`,
     `按需读取：memory_skill_read(name="${s.name}")（MCP）；CLI：memory skill show ${s.name}`,
-  ].join("\n");
+  ];
+  if (hit.callHint) {
+    lines.push(hit.skillDir ? `库内目录：${hit.skillDir}` : "");
+    if (hit.scripts && hit.scripts.length) lines.push(`脚本：${hit.scripts.join("、")}`);
+    lines.push(`调用：${hit.callHint}`);
+  }
+  return lines.filter(Boolean).join("\n");
 }
 
 function registrySignature(dataDir) {
@@ -208,17 +293,17 @@ function registrySignature(dataDir) {
     const reg = JSON.parse(readFileSync(skillPaths(dataDir).registry, "utf8"));
     const parts = (reg.items || [])
       .filter((s) => s.status === "active" && Number(s.level) === 0 && s.scope === "global")
-      .map((s) => `${s.id}:${s.updatedAt || ""}:${s.bodySha || ""}:${hash12(s.description || "")}:${hash12(s.whenToUse || "")}`)
+      .map((s) => `${s.id}:${s.updatedAt || ""}:${s.bodySha || ""}:${hash12(s.description || "")}:${hash12(s.whenToUse || "")}:${s.enabled === false ? "0" : "1"}`)
       .sort();
-    return createHash("sha256").update("v3|" + parts.join("|")).digest("hex").slice(0, 16);
+    return createHash("sha256").update("v4|" + parts.join("|")).digest("hex").slice(0, 16);
   } catch {
     return "";
   }
 }
 
-/** P0 常驻索引（≤10 行 / ≤600 字符，按行截断不切半行）。 */
+/** P0 常驻索引（≤10 行 / ≤600 字符，按行截断不切半行）；关闭（enabled=false）的 P0 不进索引。 */
 export function buildSkillIndex(dataDir) {
-  const items = listSkills(dataDir).filter((s) => s.level === 0 && s.status === "active" && s.scope === "global");
+  const items = listSkills(dataDir).filter((s) => s.level === 0 && s.status === "active" && s.scope === "global" && s.enabled !== false);
   const lines = items.slice(0, INDEX_MAX_LINES).map((s) => {
     const hint = String(s.whenToUse || s.description || "")
       .replace(/\s+/g, " ")
@@ -272,20 +357,31 @@ export function skillSearch(dataDir, query, { level, scope, projectId, limit = 2
   }
   const items = listSkills(dataDir).filter((s) => {
     if (s.status !== "active") return false;
+    if (s.enabled === false) return false;
     if (lvNum !== undefined && s.level !== lvNum) return false;
     if (scope === "global") return s.scope === "global";
     if (scope === "project") return s.scope === "project" && !!projectId && s.projectId === projectId;
     return s.scope === "global" || (s.scope === "project" && !!projectId && s.projectId === projectId);
   });
-  const meta = (s, score) => ({
-    name: s.name,
-    level: s.level,
-    scope: s.scope,
-    projectId: s.projectId || "",
-    description: clip(s.description || "", 120),
-    whenToUse: clip(s.whenToUse || "", 120),
-    score,
-  });
+  const meta = (s, score) => {
+    const att = skillAttachments(dataDir, s);
+    return {
+      id: s.id,
+      name: s.name,
+      level: s.level,
+      scope: s.scope,
+      projectId: s.projectId || "",
+      enabled: s.enabled !== false,
+      callMode: skillCallMode(s),
+      description: clip(s.description || "", 120),
+      whenToUse: clip(s.whenToUse || "", 120),
+      skillDir: att.skillDir,
+      files: att.files,
+      scripts: att.scripts,
+      callHint: att.callHint,
+      score,
+    };
+  };
   const max = Math.max(1, Math.min(20, Number(limit) || 20));
   const rawQuery = String(query || "").trim();
   if (!rawQuery) return items.slice(0, max).map((s) => meta(s, 0));
@@ -306,18 +402,36 @@ export function skillGet(dataDir, name, { projectId, maxLines = 200 } = {}) {
   if (item.status !== "active") {
     return { ok: false, error: "skill 未批准（仅 active 可取正文）", name: item.name, status: item.status };
   }
+  if (item.enabled === false) {
+    return {
+      ok: false,
+      disabled: true,
+      error: "skill 已关闭（ALM 内查询不可用；开启后再取）",
+      name: item.name,
+      status: item.status,
+      enabled: false,
+    };
+  }
   const lines = String(item.text || "").split(/\r?\n/);
   const truncated = lines.length > maxLines;
+  const att = skillAttachments(dataDir, item);
   return {
     ok: true,
     name: item.name,
     level: item.level,
     scope: item.scope,
     projectId: item.projectId || "",
+    enabled: true,
+    callMode: skillCallMode(item),
     bodyPath: item.bodyPath,
     totalLines: lines.length,
     truncated,
     text: truncated ? lines.slice(0, maxLines).join("\n") : item.text,
+    skillDir: att.skillDir,
+    files: att.files,
+    scripts: att.scripts,
+    references: att.references,
+    callHint: att.callHint,
   };
 }
 
@@ -387,8 +501,8 @@ const callableCache = new Map();
 
 /** 1.6.0 F3：本地可调用自检——recall（按自身触发词/描述可被召回）+ get（active 可取正文）；60s 缓存，仅作 UI 徽章/验收自检。 */
 export function skillLocalCallable(dataDir, item, { projectId } = {}) {
-  if (!item || typeof item !== "object") return { recall: false, get: false, ok: false };
-  const cacheKey = [dataDir, item.id, item.updatedAt || "", item.bodySha || "", item.level, item.scope, item.projectId || "", projectId || ""].join("|");
+  if (!item || typeof item !== "object" || item.status !== "active" || item.enabled === false) return { recall: false, get: false, ok: false };
+  const cacheKey = [dataDir, item.id, item.updatedAt || "", item.bodySha || "", item.level, item.scope, item.projectId || "", projectId || "", item.enabled === false ? "0" : "1"].join("|");
   const cached = callableCache.get(cacheKey);
   if (cached && Date.now() - cached.at < 60000) return cached.value;
   let get = false;
@@ -424,8 +538,8 @@ export function skillCardSummary(item) {
   return String((item && (item.whenToUse || item.description)) || "").replace(/\s+/g, " ").trim().slice(0, CARD_SUMMARY_CHARS);
 }
 
-/** 1.6.0 F3：调用模式——P0 全局 active=常驻索引（每轮注入）；P1/P2=按需调用。 */
+/** 1.6.0 F3：调用模式——P0 全局 active 且开启=常驻索引（每轮注入）；P1/P2 或关闭=按需/不可查。 */
 export function skillCallMode(item) {
-  if (item && Number(item.level) === 0 && item.status === "active" && (item.scope || "global") === "global") return "resident";
+  if (item && Number(item.level) === 0 && item.status === "active" && item.enabled !== false && (item.scope || "global") === "global") return "resident";
   return "on-demand";
 }

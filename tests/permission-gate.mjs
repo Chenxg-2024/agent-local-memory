@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "nod
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { renderAgents, PERMISSION_GATE_SECTION, BASELINE_P0, checkProject, initProject } from "../engine/governance.mjs";
+import { renderAgents, PERMISSION_GATE_SECTION, BASELINE_P0, BASELINE_P0_V2, checkProject, initProject } from "../engine/governance.mjs";
 import { upgradeAgents } from "../engine/governance-upgrade.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -58,11 +58,17 @@ const gate = PERMISSION_GATE_SECTION.join("\n");
 for (const k of ["开工许可闸门", "复述理解", "给出方案", "P0 阻塞", "A 类", "关键决策", "是否开始动手", "你明白我的意思了吗", "你是否能够更改和理解", "你看看这个源码", "能否修改", "需求本身的描述", "祈使句", "否定/条件/转述", "不要再问", "自身是否还有疑问", "正面词只是示例", "不看是否出现某个词", "只读查看", "不得顺带修改", "远端推送", "已锁定的自动行为", "不因本闸门豁免"]) {
   check("闸门模板含 " + k, gate.includes(k));
 }
+// 基线 v3（6 条）：任务与方案为通用开工闸门精简版；完整细则保留在只读 v2（校验 v2 以保持全覆盖）。
 const baselineTask = BASELINE_P0.find((t) => t.startsWith("任务与方案：")) || "";
-for (const k of ["开工许可闸门", "复述理解", "P0 阻塞", "A 类", "你明白我的意思了吗", "你是否能够更改和理解", "你看看这个源码", "能否修改", "需求描述", "祈使句", "否定/条件/转述", "不要再问", "示例词不作关键词匹配", "只读分析", "不得顺带修改", "已锁定的自动行为", "不因本闸门豁免", "P0 写入"]) {
-  check("P0 基线含 " + k, baselineTask.includes(k));
+for (const k of ["开工许可闸门", "复述理解", "给出方案", "P0 阻塞", "A 类", "是否开始动手", "需求描述", "探讨/确认问句", "否定/条件", "转述外部审批", "不要再问", "如果你没有问题就直接开始", "已锁定的自动行为", "写入三问", "不豁免"]) {
+  check("P0 基线 v3 含 " + k, baselineTask.includes(k));
 }
-check("P0 基线保留 plugin-glm/grill-me/一次做完", baselineTask.includes("plugin-glm") && baselineTask.includes("grill-me") && baselineTask.includes("一次做完"));
+check("P0 基线 v3 共 6 条且不含项目治理与文件/GLM 五问三查", BASELINE_P0.length === 6 && !BASELINE_P0.some((t) => t.startsWith("项目治理与文件：") || t.startsWith("GLM 五问三查：")), String(BASELINE_P0.length));
+const baselineTaskV2 = BASELINE_P0_V2.find((t) => t.startsWith("任务与方案：")) || "";
+for (const k of ["开工许可闸门", "复述理解", "P0 阻塞", "A 类", "你明白我的意思了吗", "你是否能够更改和理解", "你看看这个源码", "能否修改", "需求描述", "祈使句", "否定/条件/转述", "不要再问", "示例词不作关键词匹配", "只读分析", "不得顺带修改", "已锁定的自动行为", "不因本闸门豁免", "P0 写入"]) {
+  check("P0 基线 v2 只读完整版含 " + k, baselineTaskV2.includes(k));
+}
+check("P0 基线 v2 完整版保留 plugin-glm/grill-me/一次做完", baselineTaskV2.includes("plugin-glm") && baselineTaskV2.includes("grill-me") && baselineTaskV2.includes("一次做完"));
 check("renderAgents 含 P0 基线同义被引", renderAgents("1.5.13").includes("## 开工许可闸门") && renderAgents("1.5.13").includes("A 类（关键决策/范围类）"));
 
 // Skill 三份内容

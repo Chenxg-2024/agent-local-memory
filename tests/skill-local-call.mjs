@@ -6,8 +6,8 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import net from "node:net";
-import { registerBuiltins, addSkill, approveSkill, skillPaths, recordSync, retireSkill } from "../engine/skill-registry.mjs";
-import { buildSkillIndex, skillIndexSnapshot } from "../engine/skill-recall.mjs";
+import { registerBuiltins, addSkill, approveSkill, getSkill, skillPaths, recordSync, retireSkill, setSkillEnabled, deleteSkill, copySkillAttachments, listSkillAttachments } from "../engine/skill-registry.mjs";
+import { buildSkillIndex, skillIndexSnapshot, skillSearch, skillGet } from "../engine/skill-recall.mjs";
 import { createDispatcher, TOOLS } from "../engine/mcp-core.mjs";
 import { resolveProjectIdentity } from "../engine/project-identity.mjs";
 
@@ -102,16 +102,82 @@ try {
     const idxJson2 = JSON.parse(readFileSync(join(skillPaths(data).archive, "index.json"), "utf8"));
     check("batch unarchive P0：原目录与正文恢复、status active、索引重新包含、tar 与 index 条目清理", un.status === 200 && un.json.ok === true && !!ur && ur.ok === true && existsSync(join(skillPaths(data).root, "global", "p0-resident-test", "SKILL.md")) && !existsSync(tarP0) && !(idxJson2.entries || []).some((e) => e.name === "p0-resident-test") && idxAfterUn.includes("p0-resident-test") && skillIndexSnapshot(data).includes("p0-resident-test"), JSON.stringify({ st: un.status, ur }));
 
-    // 6) delete=归档（P1）；enable=唤出；disable=归档；unarchive=恢复
-    const del = await post("/api/skill-registry/batch", { confirm: true, action: "delete", ids: ["ops-checklist"] });
-    const tarP1 = join(skillPaths(data).root, "_archive", "global", "general", "ops-checklist.tar.gz");
-    check("batch delete=归档：P1 进 tar.gz 且 retired", del.status === 200 && del.json.ok === true && existsSync(tarP1) && !existsSync(join(skillPaths(data).root, "global", "ops-checklist")), JSON.stringify(del.json && del.json.results));
-    const en = await post("/api/skill-registry/batch", { confirm: true, action: "enable", ids: ["ops-checklist"] });
-    const gP1 = await api("/api/skill-registry/get?name=ops-checklist");
-    check("batch enable=唤出：P1 恢复 active、正文可读、localCallable.ok 恢复", en.status === 200 && en.json.ok === true && existsSync(join(skillPaths(data).root, "global", "ops-checklist", "SKILL.md")) && gP1.status === 200 && String(gP1.json.item.text || "").includes("# ops checklist"), JSON.stringify(en.json && en.json.results));
-    const dis = await post("/api/skill-registry/batch", { confirm: true, action: "disable", ids: ["ops-checklist"] });
-    const un2 = await post("/api/skill-registry/batch", { confirm: true, action: "unarchive", ids: ["ops-checklist"] });
-    check("batch disable=归档 / unarchive=恢复（启停闭环）", dis.status === 200 && dis.json.ok === true && un2.status === 200 && un2.json.ok === true && existsSync(join(skillPaths(data).root, "global", "ops-checklist", "SKILL.md")) && !existsSync(tarP1), JSON.stringify({ dis: dis.json && dis.json.results, un: un2.json && un2.json.results }));
+    // 6) r4：disable/enable=ALM 库内开关（关闭后查询/召回/索引/get 查不到，不删文件，可再开）；delete=从 ALM 库删除
+    const p0Dir = join(skillPaths(data).root, "global", "p0-resident-test", "SKILL.md");
+    const p0Off = await post("/api/skill-registry/batch", { confirm: true, action: "disable", ids: ["p0-resident-test"] });
+    const idxP0Off = buildSkillIndex(data);
+    const recP0Off = parseRes(await dispatcher.callTool("memory_skill_recall", { prompt: "常驻测试甲 常驻测试乙 常驻测试丙 p0-resident-test" }));
+    const p0On = await post("/api/skill-registry/batch", { confirm: true, action: "enable", ids: ["p0-resident-test"] });
+    const idxP0On = buildSkillIndex(data);
+    check("r4 开关 P0：关闭后不自动注入索引/查询查不到（文件保留），开启后恢复", p0Off.status === 200 && p0Off.json.ok === true && p0Off.json.results[0].enabled === false && existsSync(p0Dir) && !idxP0Off.includes("p0-resident-test") && !(recP0Off && (recP0Off.items || []).some((x) => x.name === "p0-resident-test")) && p0On.status === 200 && p0On.json.ok === true && p0On.json.results[0].enabled === true && idxP0On.includes("p0-resident-test"), JSON.stringify({ off: p0Off.json && p0Off.json.results, on: p0On.json && p0On.json.results }));
+
+    const disP1 = await post("/api/skill-registry/batch", { confirm: true, action: "disable", ids: ["ops-checklist"] });
+    const qClosed = skillSearch(data, "巡检清单 发布检查 ops-checklist", {});
+    const recClosed = parseRes(await dispatcher.callTool("memory_skill_recall", { prompt: "巡检清单 发布检查 ops-checklist" }));
+    const readClosed = parseRes(await dispatcher.callTool("memory_skill_read", { name: "ops-checklist" }));
+    const getClosed = await api("/api/skill-registry/get?name=ops-checklist");
+    const rcClosed = await api("/api/skill-recall?q=" + encodeURIComponent("巡检清单 发布检查 ops-checklist"));
+    const adminClosed = await api("/api/skill-registry?scope=global");
+    const adminItem = ((adminClosed.json && adminClosed.json.items) || []).find((x) => x.name === "ops-checklist");
+    check("r4 开关 P1：关闭后 ALM 查询/召回/读取全查不到（skill_search/recall/get/read/API），管理列表可见 enabled=false，文件保留", disP1.status === 200 && disP1.json.ok === true && disP1.json.results[0].enabled === false && existsSync(join(skillPaths(data).root, "global", "ops-checklist", "SKILL.md")) && qClosed.every((x) => x.name !== "ops-checklist") && recClosed && (recClosed.items || []).every((x) => x.name !== "ops-checklist") && readClosed && readClosed.ok === false && readClosed.code === "SKILL_DISABLED" && getClosed.status === 200 && getClosed.json.item.enabled === false && (rcClosed.json.items || []).every((x) => x.name !== "ops-checklist") && !!adminItem && adminItem.enabled === false && adminItem.localCallable && adminItem.localCallable.ok === false, JSON.stringify({ dis: disP1.json && disP1.json.results, q: qClosed.map((x) => x.name), read: readClosed && readClosed.code, admin: adminItem && { enabled: adminItem.enabled, lc: adminItem.localCallable } }));
+    const getClosedDir = skillGet(data, "ops-checklist");
+    check("r4 skillGet 对已关闭条目返回 disabled（不返回正文/路径）", !!getClosedDir && getClosedDir.ok === false && getClosedDir.disabled === true && getClosedDir.text === undefined, JSON.stringify(getClosedDir));
+    const enP1 = await post("/api/skill-registry/batch", { confirm: true, action: "enable", ids: ["ops-checklist"] });
+    const qOpen = skillSearch(data, "巡检清单 发布检查 ops-checklist", {});
+    const getOpen = await api("/api/skill-registry/get?name=ops-checklist");
+    check("r4 开启恢复：enable 后查询/API 恢复命中（开关不动文件、不动宿主）", enP1.status === 200 && enP1.json.ok === true && enP1.json.results[0].enabled === true && qOpen.some((x) => x.name === "ops-checklist" && x.enabled === true) && getOpen.status === 200 && String(getOpen.json.item.text || "").includes("# ops checklist"), JSON.stringify(enP1.json && enP1.json.results));
+
+    // 6b) r4：查询传导——库内目录 + 附件/脚本绝对路径 + callHint（技能目录含 scripts 附件）
+    const attachDirSrc = join(root, "attach-src");
+    mkdirSync(join(attachDirSrc, "scripts"), { recursive: true });
+    mkdirSync(join(attachDirSrc, "references"), { recursive: true });
+    mkdirSync(join(attachDirSrc, "__pycache__"), { recursive: true });
+    writeFileSync(join(attachDirSrc, "SKILL.md"), "# watermark-like\n\n用法：python scripts/run.py add <file>\n", "utf8");
+    writeFileSync(join(attachDirSrc, "scripts", "run.py"), "print('ok')\n", "utf8");
+    writeFileSync(join(attachDirSrc, "references", "how.md"), "# how\n", "utf8");
+    writeFileSync(join(attachDirSrc, "requirements.txt"), "pypdf\n", "utf8");
+    writeFileSync(join(attachDirSrc, "__pycache__", "x.pyc"), "x", "utf8");
+    const attachBody = readFileSync(join(attachDirSrc, "SKILL.md"), "utf8");
+    const attach = addSkill(data, { name: "attach-skill", level: "p1", scope: "global", description: "带脚本附件的查询传导测试。", whenToUse: "脚本附件与调用传导测试专用。", triggers: ["附件检查", "脚本附件"], body: attachBody });
+    approveSkill(data, attach.id, { level: "p1", by: "user" });
+    const attList = listSkillAttachments(attachDirSrc);
+    const attCopy = copySkillAttachments(data, getSkill(data, attach.id), attachDirSrc);
+    const attFiles = ["scripts/run.py", "references/how.md", "requirements.txt"];
+    const attExcluded = !attList.some((f) => f.rel.includes("SKILL.md") || f.rel.includes("__pycache__")) && !existsSync(join(skillPaths(data).root, "global", attach.id, "__pycache__"));
+    const attSearch = skillSearch(data, "附件检查 脚本附件 带脚本附件", {});
+    const attHit = attSearch.find((x) => x.name === "attach-skill");
+    const attGet = skillGet(data, "attach-skill");
+    const attApi = await api("/api/skill-registry/get?name=attach-skill");
+    const attExpectDir = join(skillPaths(data).root, "global", attach.id);
+    check("r4 附件收录：copySkillAttachments 复制 scripts/references/requirements 到库目录，跳过 SKILL.md/__pycache__", attList.some((f) => f.rel === "scripts/run.py") && attCopy.ok === true && attCopy.copied.length === 3 && attFiles.every((rel) => existsSync(join(attExpectDir, rel))) && attExcluded, JSON.stringify({ list: attList.map((f) => f.rel), copied: attCopy.copied }));
+    check("r4 查询传导：skill_search 返回 skillDir/scripts(绝对路径)/callHint，正文仍不返回", !!attHit && attHit.enabled === true && attHit.text === undefined && attHit.skillDir && attHit.skillDir.toLowerCase() === attExpectDir.toLowerCase() && Array.isArray(attHit.scripts) && attHit.scripts.length === 1 && attHit.scripts[0].toLowerCase().endsWith(join("scripts", "run.py").toLowerCase()) && existsSync(attHit.scripts[0]) && String(attHit.callHint || "").includes("库内目录") && String(attHit.callHint || "").includes("memory_skill_read"), JSON.stringify(attHit && { dir: attHit.skillDir, scripts: attHit.scripts, hint: attHit.callHint }));
+    check("r4 查询传导：skill_get / API get 同样返回 skillDir/scripts/callHint 且正文可读", attGet.ok === true && attGet.skillDir && attGet.scripts && attGet.scripts.length === 1 && String(attGet.callHint || "").includes("脚本") && attApi.status === 200 && attApi.json.item.skillDir && (attApi.json.item.scripts || []).length === 1 && attApi.json.item.enabled === true && String(attApi.json.item.callHint || "").includes("库内目录"), JSON.stringify({ get: { ok: attGet.ok, dir: attGet.skillDir, scripts: attGet.scripts }, api: attApi.json && attApi.json.item && { dir: attApi.json.item.skillDir, scripts: attApi.json.item.scripts } }));
+    const recAtt = parseRes(await dispatcher.callTool("memory_skill_recall", { prompt: "附件检查 脚本附件 带脚本附件" }));
+    const recAttItem = recAtt && (recAtt.items || []).find((x) => x.name === "attach-skill");
+    check("r4 MCP memory_skill_recall：卡片/字段带库内目录与脚本路径", !!recAttItem && recAttItem.skillDir && (recAttItem.scripts || []).length === 1 && String(recAttItem.card || "").includes("库内目录") && String(recAttItem.card || "").includes("scripts"), JSON.stringify(recAttItem && { dir: recAttItem.skillDir, scripts: recAttItem.scripts }));
+    const mcpSearch = parseRes(await dispatcher.callTool("skill_search", { query: "附件检查 脚本附件 带脚本附件" }));
+    check("r4 MCP skill_search：返回元数据 + 传导字段（不返回正文）", !!mcpSearch && (mcpSearch.items || []).some((x) => x.name === "attach-skill" && x.text === undefined && x.skillDir && (x.scripts || []).length === 1 && String(x.callHint || "").includes("库内目录")), JSON.stringify(mcpSearch && mcpSearch.items && mcpSearch.items.map((x) => x.name)));
+
+    // 6c) r4：delete=从 ALM 库目录+registry 移除（查不到、不可恢复；不动宿主）
+    const delSkill = addSkill(data, { name: "ops-delete-me", level: "p1", scope: "global", description: "删除测试技能。", whenToUse: "删除测试专用。", triggers: ["删除测试技能"], body: "# delete me\n\n正文。\n" });
+    approveSkill(data, delSkill.id, { level: "p1", by: "user" });
+    const delDir = join(skillPaths(data).root, "global", delSkill.id);
+    const del = await post("/api/skill-registry/batch", { confirm: true, action: "delete", ids: ["ops-delete-me"] });
+    const qDel = skillSearch(data, "删除测试技能", {});
+    const gDel = await api("/api/skill-registry/get?name=ops-delete-me");
+    const lDel = await api("/api/skill-registry?scope=global&retired=1");
+    const delRetired = ((lDel.json && lDel.json.items) || []).some((x) => x.name === "ops-delete-me");
+    const delNoTar = !existsSync(join(skillPaths(data).root, "_archive", "global", "general", "ops-delete-me.tar.gz"));
+    const delReg = JSON.parse(readFileSync(skillPaths(data).registry, "utf8"));
+    check("r4 删除：从 ALM 库目录与 registry 移除、查询/取正文查不到、不进归档", del.status === 200 && del.json.ok === true && del.json.results[0].ok === true && del.json.results[0].deleted === true && !existsSync(delDir) && !delReg.items.some((x) => x.name === "ops-delete-me") && qDel.every((x) => x.name !== "ops-delete-me") && gDel.status === 404 && !delRetired && delNoTar, JSON.stringify({ del: del.json && del.json.results, dirGone: !existsSync(delDir) }));
+    // 单条 delete 接口 + 已删除再查：skill_get 返回 SKILL_NOT_FOUND
+    const del2Skill = addSkill(data, { name: "ops-delete-me2", level: "p1", scope: "global", description: "单条删除测试。", whenToUse: "单条删除测试专用。", triggers: ["单条删除测试"], body: "# delete me2\n\n正文。\n" });
+    approveSkill(data, del2Skill.id, { level: "p1", by: "user" });
+    const delOne = await post("/api/skill-registry/delete", { confirm: true, name: "ops-delete-me2", scope: "global" });
+    const readDel = parseRes(await dispatcher.callTool("memory_skill_read", { name: "ops-delete-me" }));
+    check("r4 单条 delete 接口 / 已删除条目 MCP 读取返回 SKILL_NOT_FOUND", delOne.status === 200 && delOne.json.ok === true && delOne.json.deleted === true && !existsSync(join(skillPaths(data).root, "global", del2Skill.id)) && readDel && readDel.ok === false && readDel.code === "SKILL_NOT_FOUND", JSON.stringify({ one: delOne.json && { ok: delOne.json.ok, deleted: delOne.json.deleted }, read: readDel && readDel.code }));
+    const enErr = await post("/api/skill-registry/enable", { confirm: true, name: "ops-delete-me", scope: "global" });
+    check("r4 已删除条目不能再开关（400 找不到）", enErr.status === 400, String(enErr.status));
 
     // 7) 批量 approve/reject 沿用单条语义
     const ap = await post("/api/skill-registry/batch", { confirm: true, action: "approve", ids: ["ops-candidate"] });

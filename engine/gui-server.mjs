@@ -41,10 +41,12 @@ import {
   retireSkill as libRetireSkill,
   archiveSkill as libArchiveSkill,
   unarchiveSkill as libUnarchiveSkill,
+  setSkillEnabled as libSetSkillEnabled,
+  deleteSkill as libDeleteSkill,
   skillRegistryStats,
 } from "./skill-registry.mjs";
 import { syncSkill, unsyncSkill } from "./skill-sync.mjs";
-import { recallSkills, renderSkillCard, writeSkillIndexFiles, skillLocalCallable, skillCallMode, skillCardSummary } from "./skill-recall.mjs";
+import { recallSkills, renderSkillCard, writeSkillIndexFiles, skillLocalCallable, skillCallMode, skillCardSummary, skillAttachments } from "./skill-recall.mjs";
 import { readPatrolConfig, savePatrolConfig, patrolConfigPath } from "./patrol-config.mjs";
 import { prepareTask, listTasks, readTask, readResult, renderReport, stopTask, deleteTask } from "./patrol-agent.mjs";
 import { detectHosts } from "./host-model.mjs";
@@ -5151,6 +5153,9 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
         signals: h.signals,
         callMode: skillCallMode(h.skill),
         summary: skillCardSummary(h.skill),
+        skillDir: h.skillDir || "",
+        scripts: h.scripts || [],
+        callHint: h.callHint || "",
         localCallable: skillLocalCallable(dd, h.skill, { projectId }),
         card: renderSkillCard(h),
       })),
@@ -5172,9 +5177,9 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       return true;
     }
     const actionIn = String(b.action || "").trim().toLowerCase();
-    const alias = { delete: "archive", disable: "archive", enable: "unarchive" };
-    const action = alias[actionIn] || actionIn;
-    const allowed = ["approve", "reject", "archive", "unarchive", "sync", "unsync"];
+    // 1.6.0-fixed-r4：disable/enable=ALM 库内开关；delete=从 ALM 库删除；archive/unarchive=压缩归档/唤出（保留原语义）。
+    const action = actionIn;
+    const allowed = ["approve", "reject", "archive", "unarchive", "sync", "unsync", "disable", "enable", "delete"];
     if (!allowed.includes(action)) {
       reply(res, 400, { ok: false, error: "不支持的批量操作: " + actionIn }, origin);
       return true;
@@ -5224,7 +5229,13 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       const pidOf = item.scope === "project" ? item.projectId : undefined;
       let out = { id: item.id, name: item.name, ok: true };
       try {
-        if (action === "approve") {
+        if (action === "disable" || action === "enable") {
+          const r = libSetSkillEnabled(dd, item.id, action === "enable", { projectId: pidOf });
+          out = { ...out, ok: true, enabled: r.enabled !== false, status: r.status };
+        } else if (action === "delete") {
+          const r = libDeleteSkill(dd, item.id, { projectId: pidOf });
+          out = { ...out, ok: true, deleted: true, removed: r.removed || [], hostCopiesKept: true };
+        } else if (action === "approve") {
           const r = libApproveSkill(dd, item.id, {
             level: b.level === "p0" ? "p0" : "p1",
             projectId: pidOf,
@@ -5309,6 +5320,7 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
       reply(res, 404, { ok: false, error: "找不到 skill" }, origin);
       return true;
     }
+    const att = skillAttachments(dd, item);
     reply(res, 200, {
       ok: true,
       item: {
@@ -5316,6 +5328,7 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
         level: item.level,
         scope: item.scope,
         status: item.status,
+        enabled: item.enabled !== false,
         source: item.source,
         projectId: item.projectId || "",
         description: item.description,
@@ -5324,6 +5337,10 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
         text: item.text,
         bodyPath: item.bodyPath,
         sync: item.sync,
+        skillDir: att.skillDir,
+        files: att.files,
+        scripts: att.scripts,
+        callHint: att.callHint,
       },
     }, origin);
     return true;
@@ -5445,6 +5462,12 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
           });
         }
       }
+    } else if (action === "disable" || action === "enable") {
+      // 1.6.0-fixed-r4：ALM 库内开关（关闭后 ALM 查询/召回/索引查不到；不删文件、不动宿主副本；可再开启）。
+      r = libSetSkillEnabled(dd, b.id || b.name, action === "enable", { projectId: pid });
+    } else if (action === "delete") {
+      // 1.6.0-fixed-r4：删除 = 从 ALM 库目录与 registry 移除，ALM 内查不到（不动宿主副本）。
+      r = libDeleteSkill(dd, b.id || b.name, { projectId: pid });
     } else if (action === "retire") {
       r = libRetireSkill(dd, b.id || b.name, { projectId: pid });
       if (r && r.ok !== false) {

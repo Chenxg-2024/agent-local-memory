@@ -95,7 +95,7 @@ server.close();
 const gs = readFileSync(join(W, "engine", "gui-server.mjs"), "utf8");
 check("F2 gui-server wired /api/v7/* + /v7 page + external js/css + resolved dataDir", gs.includes("/api/v7/") && gs.includes("handleV7Api") && gs.includes('parsed.pathname === "/v7"') && gs.includes("/v7.js") && gs.includes("V7_GUI_JS") && gs.includes("dataDir: resolveDataDir(dataDir)"));
 const appFixed = createHash("sha256").update(readFileSync(join(W, "gui", "app.js"))).digest("hex").toUpperCase();
-check("F2 GUI memory terms unified to v7 layers (app.js hash locked; T201 first-screen skeleton/retry + T203 coldread timeout + T304 filterIncludeToolLog + M5 T501–T503 refreshed hash; 1.6.0-fixed-r3 顶栏高度动态/市场双视图/端口默认8784/统一表格)", appFixed === "E35009844BFDE0156A7A6B3ED7E9C1B40E330C159D96DE7C517F0A54C35C030F" && appFixed !== "7A898FA36C242DF898AFC703EE67EA2749BBCFFBF0E95971BEFA890A8A642898", appFixed);
+check("F2 GUI memory terms unified to v7 layers (app.js hash locked; T201 first-screen skeleton/retry + T203 coldread timeout + T304 filterIncludeToolLog + M5 T501–T503 refreshed hash; 1.6.0-fixed-r4 ALM 库内开关/删除/查询传导/取消自动召回)", appFixed === "EAA936471AC678B93067E742FA74083C9F09D586AF7DA91CBA04DA20187119C1" && appFixed !== "7A898FA36C242DF898AFC703EE67EA2749BBCFFBF0E95971BEFA890A8A642898", appFixed);
 check("F2 v7 state/llm files created under dataDir/memory", existsSync(stateFile) && existsSync(join(dataDir, "memory", "llm.json")));
 console.log(fail === 0 ? "V7 GUI OK" : "V7 GUI FAIL " + fail);
 process.exitCode = fail ? 1 : 0;

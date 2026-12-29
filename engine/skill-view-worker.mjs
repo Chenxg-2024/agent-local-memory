@@ -24,7 +24,12 @@ function compute(msg) {
       ...s,
       localCallable: skillLocalCallable(dd, s, { projectId: p.projectId || "" }),
       callMode,
-      callModeLabel: callMode === "resident" ? "P0 常驻" : "P" + (Number.isFinite(Number(s.level)) ? Number(s.level) : "?") + " 按需",
+      callModeLabel:
+        s.enabled === false
+          ? "已关闭（不参与查询）"
+          : callMode === "resident"
+            ? "P0 常驻"
+            : "P" + (Number.isFinite(Number(s.level)) ? Number(s.level) : "?") + " 按需",
       summary: skillCardSummary(s),
     };
   });

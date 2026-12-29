@@ -21,9 +21,9 @@ try {
   mkdirSync(projectDir, { recursive: true });
   const mem = openMemory({ projectDir, dataDir, detectRoot: false });
   const first = await bootstrapP0(mem);
-  check("空库 bootstrap 写八条", first.added.length === 8, JSON.stringify(first));
+  check("空库 bootstrap 写六条（基线 v3）", first.added.length === 6, JSON.stringify(first));
   const second = await bootstrapP0(mem);
-  check("重复 bootstrap 不覆盖（已应用 v2 库返回 P0_BASELINE_ALREADY_APPLIED skipped 无告警）", second.added.length === 0 && second.ok === true && second.skipped === true && second.warning === "" && !!second.baseline && second.baseline.code === "P0_BASELINE_ALREADY_APPLIED" && second.baseline.applied === false, JSON.stringify(second));
+  check("重复 bootstrap 不覆盖（已应用 v3 库返回 P0_BASELINE_ALREADY_APPLIED skipped 无告警）", second.added.length === 0 && second.ok === true && second.skipped === true && second.warning === "" && !!second.baseline && second.baseline.code === "P0_BASELINE_ALREADY_APPLIED" && second.baseline.applied === false, JSON.stringify(second));
   const p0 = await mem.p0Check();
   check("bootstrap 后 p0-check 通过", p0.ok === true && p0.count >= 5, "count=" + p0.count);
   mem.flush();

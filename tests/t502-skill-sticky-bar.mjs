@@ -27,11 +27,11 @@ try {
   // 2) 静态：加载顺序、版本串与 app.js 接入
   const idxLayout = indexHtml.indexOf('script src="skill-layout.js?v=1601"');
   const idxHost = indexHtml.indexOf('script src="host-skill-view.js?v=1601"');
-  const idxApp = indexHtml.indexOf('script src="app.js?v=1601"');
+  const idxApp = indexHtml.indexOf('script src="app.js?v=1602"');
   const deconstruct = "const { filterLocalSkills, renderSkillLocalLayout } = globalThis.SkillLayout;";
   const layoutCall = "body.innerHTML = renderSkillLocalLayout({ statsHtml, hintHtml, filterBarHtml, bulkBarHtml, viewBarHtml, cardsHtml: cards, listHtml: rows, view, recallHtml });";
   const filterCall = "const items = filterLocalSkills(r.items || [], { q: st.q, status: st.status });";
-  check("静态·加载与接入：index.html 含 skill-layout.js?v=1601 且位于 app.js?v=1601 之前、host-skill-view.js?v=1601 也在 app.js 之前、style.css?v=1513；app.js 含解构行（filterLocalSkills/renderSkillLocalLayout 自 globalThis.SkillLayout）、布局调用体（renderSkillLocalLayout({...})）、客户端筛选调用（filterLocalSkills(r.items || [], { q: st.q, status: st.status })）；旧的内联卡片网格模板已移出 app.js（app.js 不再含 id=\"libCards\" / class=\"skill-cards\"）",
+  check("静态·加载与接入：index.html 含 skill-layout.js?v=1601 且位于 app.js?v=1602 之前、host-skill-view.js?v=1601 也在 app.js 之前、style.css?v=1513；app.js 含解构行（filterLocalSkills/renderSkillLocalLayout 自 globalThis.SkillLayout）、布局调用体（renderSkillLocalLayout({...})）、客户端筛选调用（filterLocalSkills(r.items || [], { q: st.q, status: st.status })）；旧的内联卡片网格模板已移出 app.js（app.js 不再含 id=\"libCards\" / class=\"skill-cards\"）",
     idxLayout >= 0 && idxApp > idxLayout && idxHost >= 0 && idxHost < idxApp && indexHtml.includes('href="style.css?v=1513"') && app.includes(deconstruct) && app.includes(layoutCall) && app.includes(filterCall) && !app.includes('id="libCards"') && !app.includes('class="skill-cards"'),
     JSON.stringify({ idxLayout, idxHost, idxApp, hasDeconstruct: app.includes(deconstruct), hasLayoutCall: app.includes(layoutCall), hasFilterCall: app.includes(filterCall), appStillHasCardsId: app.includes('id="libCards"') }));
 

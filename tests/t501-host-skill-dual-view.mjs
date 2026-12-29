@@ -28,10 +28,10 @@ try {
 
   // 2) 静态：index.html 先加载模块；app.js 解构 + 旧内联行为块/旧卡片映射已移除
   const idxMod = indexHtml.indexOf('script src="host-skill-view.js?v=1601"');
-  const idxApp = indexHtml.indexOf('script src="app.js?v=1601"');
+  const idxApp = indexHtml.indexOf('script src="app.js?v=1602"');
   const deconstructLine = "const { HOST_SKILL_VIEWS, HOST_SKILL_EMPTY, hostSkillViewOf, hostSkillSwitchView, hostSkillTagsHtml, hostSkillActionsHtml, hostSkillCheckHtml, hostSkillCardHtml, hostSkillRowHtml, renderHostSkillView } = globalThis.HostSkillView;";
   const oldFns = ["function hostSkillViewOf(", "function hostSkillSwitchView(", "function hostSkillCardHtml(", "function hostSkillRowHtml(", "function renderHostSkillView("].filter((s) => app.includes(s));
-  check("静态·加载与解构：index.html 含 script src=host-skill-view.js?v=1601 且位于 script src=app.js?v=1601 之前（app.js 版本串随改动升级，避免缓存旧界面）；app.js 含解构行（10 项从 globalThis.HostSkillView 取）；app.js 已无 [host-skill-view-behavior] 旧行为块、无重复函数定义（hostSkillViewOf/hostSkillSwitchView/hostSkillCardHtml/hostSkillRowHtml/renderHostSkillView 的 function 定义均不在 app.js）",
+  check("静态·加载与解构：index.html 含 script src=host-skill-view.js?v=1601 且位于 script src=app.js?v=1602 之前（app.js 版本串随改动升级，避免缓存旧界面）；app.js 含解构行（10 项从 globalThis.HostSkillView 取）；app.js 已无 [host-skill-view-behavior] 旧行为块、无重复函数定义（hostSkillViewOf/hostSkillSwitchView/hostSkillCardHtml/hostSkillRowHtml/renderHostSkillView 的 function 定义均不在 app.js）",
     idxMod >= 0 && idxApp > idxMod && app.includes(deconstructLine) && !app.includes("[host-skill-view-behavior]") && oldFns.length === 0,
     JSON.stringify({ idxMod, idxApp, hasDeconstruct: app.includes(deconstructLine), oldFns }));
 

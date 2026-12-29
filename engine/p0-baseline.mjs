@@ -1,4 +1,4 @@
-// 1.6.0-fixed-r2：预制 P0 基线 v2（8 条）+ 多版本归属/快照/候选/守卫（T103；M1 只生成候选/预览，不写真实库 P0）。
+// 1.6.0-fixed-r2/r5：预制 P0 基线（v3 6 条；v2 8 条与 legacy 7 条保留只读）+ 多版本归属/快照/候选/守卫（T103；M1 只生成候选/预览，不写真实库 P0）。
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -151,11 +151,11 @@ function appendAudit(dataDir, rows) {
 }
 
 /**
- * 写入/升级预制基线（v2 8 条）：
- * - 全新安装（库内无 P0 规则）：写 8 条；
+ * 写入/升级预制基线（v3 6 条）：
+ * - 全新安装（库内无 P0 规则）：写 6 条；
  * - 既有库（已有 P0 规则）：默认不应用，返回 P0_UPGRADE_CONFIRM_REQUIRED（保持原 P0 与 state 不变）；仅在用户确认后显式 allowExisting:true 升级；
  * - 已应用基线：lastAppliedHash 相同才替换；用户改过保留；tombstone 跳过。
- * 版本：BASELINE_VERSION=4 为 p0-baseline.json state 结构版本；P0_BASELINE_VERSION=v2 为基线内容版本（两者不同维度）。
+ * 版本：BASELINE_VERSION=4 为 p0-baseline.json state 结构版本；P0_BASELINE_VERSION=v3 为基线内容版本（两者不同维度）。
  */
 export async function applyBaseline(mem, { dataDir, now = Date.now(), source = "baseline", allowExisting = false, p0BudgetTokens } = {}) {
   const base = dataDir || mem.dataDir;

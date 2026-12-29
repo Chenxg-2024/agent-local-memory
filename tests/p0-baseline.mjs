@@ -26,7 +26,7 @@ try {
   const mem1 = openMemory({ projectDir: join(root, "p1"), dataDir: data1, detectRoot: false });
   const a1 = await applyBaseline(mem1, { dataDir: data1 });
   const t1 = await p0Texts(mem1);
-  check("全新安装写 8 条", a1.added.length === 8 && t1.length === 8, JSON.stringify({ added: a1.added, n: t1.length }));
+  check("全新安装写 6 条（基线 v3）", a1.added.length === 6 && t1.length === 6, JSON.stringify({ added: a1.added, n: t1.length }));
   check("全新安装也生成备份", !!a1.backup && existsSync(a1.backup), a1.backup);
   mem1.flush();
 
@@ -55,29 +55,29 @@ try {
   }
   const b1 = await applyBaseline(mem2, { dataDir: data2, allowExisting: true });
   const t5 = await p0Texts(mem2);
-  check("1.5.5 升级为 8 条", b1.replaced.length >= 4 && t5.length === 8 && b1.tombstones.length === 0, JSON.stringify({ replaced: b1.replaced, added: b1.added, tombstones: b1.tombstones, n: t5.length, texts: t5.map((t) => t.slice(0, 10)) }));
+  check("1.5.5 升级为 6 条（基线 v3）", b1.replaced.length >= 3 && t5.length === 6 && b1.tombstones.length === 0, JSON.stringify({ replaced: b1.replaced, added: b1.added, tombstones: b1.tombstones, n: t5.length, texts: t5.map((t) => t.slice(0, 10)) }));
   check("旧 key 不残留（旧任务完整性/记忆边界旧名）", !t5.some((t) => t.startsWith("任务完整性：每次任务必须")) && !t5.some((t) => t.startsWith("记忆边界与写入三问：")), "");
-  check("新基线 8 条 key 齐全", ["决策：", "任务与方案：", "任务完整性：", "项目治理与文件：", "记忆边界：", "Skill 使用：", "提请拍板：", "GLM 五问三查："].every((k) => t5.some((t) => t.startsWith(k))), "");
+  check("新基线 v3 6 条 key 齐全（不再含项目治理与文件/GLM）", ["决策：", "任务与方案：", "任务完整性：", "记忆边界：", "Skill 使用：", "提请拍板："].every((k) => t5.some((t) => t.startsWith(k))) && !t5.some((t) => t.startsWith("项目治理与文件：") || t.startsWith("GLM 五问三查：")), "");
   check("任务完整性新文案（含宿主配置与不得把收尾留给用户）", t5.some((t) => t.includes("一次做完任务") && t.includes("每做完一个功能即时汇报") && t.includes("宿主配置") && t.includes("未完成不得说“已完成”，也不得把收尾留给用户")), "");
   mem2.flush();
 
-  // v3 状态（旧 7 条基线）升级：v4 新基线缺失键（任务完整性新条/GLM）无 tombstone 时补入，不误当用户删除。
+  // 旧 state 升级：新基线 v3 缺失键（任务完整性/提请拍板）无 tombstone 时补入，不误当用户删除。
   const data3 = join(root, "d3");
   const mem3 = openMemory({ projectDir: join(root, "p3"), dataDir: data3, detectRoot: false });
-  const oldBaseline = BASELINE_P0.filter((t) => !t.startsWith("任务完整性：") && !t.startsWith("GLM 五问三查："));
+  const oldBaseline = BASELINE_P0.filter((t) => !t.startsWith("任务完整性：") && !t.startsWith("提请拍板："));
   for (const text of oldBaseline) await mem3.add({ text, kind: "rule", scope: "global", priority: 0, tags: ["iron"], source: "legacy-test" });
   writeFileSync(join(data3, "p0-baseline.json"), JSON.stringify({ version: 3, lastAppliedHash: {}, tombstones: [] }, null, 2));
   const c1 = await applyBaseline(mem3, { dataDir: data3, allowExisting: true });
   const t6 = await p0Texts(mem3);
-  check("v3 状态升级补入任务完整性新条与新版 GLM（不误 tombstone）", c1.added.includes("任务完整性：") && t6.length === 8 && t6.some((t) => t.startsWith("任务完整性：") && t.includes("一次做完任务")) && t6.some((t) => t.startsWith("GLM 五问三查：")), JSON.stringify({ added: c1.added, n: t6.length }));
+  check("旧 state 升级补入任务完整性与提请拍板（不误 tombstone）", c1.added.includes("任务完整性：") && c1.added.includes("提请拍板：") && t6.length === 6 && t6.some((t) => t.startsWith("任务完整性：") && t.includes("一次做完任务")) && t6.some((t) => t.startsWith("提请拍板：")), JSON.stringify({ added: c1.added, n: t6.length }));
   mem3.flush();
 
   const tokens = BASELINE_P0.reduce((s, t) => s + lineTokens("- [铁律] " + t), 0);
   check("基线 token ≤2700", tokens <= 2700, String(tokens));
   check("基线 token 余量 ≥10%（预算 2700，现行 p0BudgetTokens）", 2700 - tokens >= 270, "tokens=" + tokens + " margin=" + (2700 - tokens));
-  const glmRule = BASELINE_P0.find((t) => t.startsWith("GLM 五问三查：")) || "";
-  const requiredClauses = ["GLM 五问三查", "Spec Kit 可选", "spec/plan/tasks", "只提问不自答", "根因即止", "不必凑满 5 层", "还能优化吗", "更好的方法吗", "会造成冲突吗", "作者逐项回答举证", "修订后再送", "通过前不实施", "漏项不算通过"];
-  check("GLM 第 8 条新语义逐条保留（去 Spec Kit 硬依赖）", requiredClauses.every((k) => glmRule.includes(k)), JSON.stringify(requiredClauses.filter((k) => !glmRule.includes(k))));
+  const taskRule = BASELINE_P0.find((t) => t.startsWith("任务与方案：")) || "";
+  const requiredClauses = ["任务与方案", "开工许可闸门", "先复述理解", "是否开始动手", "不要再问", "视为许可", "写入三问"];
+  check("任务与方案 v3 精简版要点保留（开工闸门核心）", requiredClauses.every((k) => taskRule.includes(k)), JSON.stringify(requiredClauses.filter((k) => !taskRule.includes(k))));
   check("hash 稳定", hashText("x") === hashText("x"), "");
 
   // ===== T103：归属 / 快照 / 候选 / 守卫 =====
@@ -102,10 +102,10 @@ try {
   const initRules = ((await memInit.list({ scope: "global", limit: 300 })).items || []).filter((r) => Number(r.priority) === 0);
   const initState = JSON.parse(readFileSync(join(dataInit, "p0-baseline.json"), "utf8"));
   const taskRow = initRules.find((r) => String(r.text || "").startsWith("任务与方案："));
-  check("新装写 source=baseline/baselineId/baselineVersion 与 p0BaselineVersion=v2", initState.p0BaselineVersion === "v2" && !!taskRow && taskRow.source === "baseline" && taskRow.baselineId === "task-plan" && taskRow.baselineVersion === "v2", JSON.stringify({ marker: initState.p0BaselineVersion, task: taskRow && [taskRow.source, taskRow.baselineId, taskRow.baselineVersion] }));
+  check("新装写 source=baseline/baselineId/baselineVersion 与 p0BaselineVersion=v3", initState.p0BaselineVersion === "v3" && !!taskRow && taskRow.source === "baseline" && taskRow.baselineId === "task-plan" && taskRow.baselineVersion === "v3", JSON.stringify({ marker: initState.p0BaselineVersion, task: taskRow && [taskRow.source, taskRow.baselineId, taskRow.baselineVersion] }));
   const pcInit = await memInit.p0Check();
-  check("marked 新装守卫通过（v2 严格）", !!pcInit.baselineGuard && pcInit.baselineGuard.state === "marked" && pcInit.baselineGuard.ok === true && pcInit.baselineGuard.missing.length === 0 && pcInit.ok === true, JSON.stringify(pcInit.baselineGuard));
-  check("新装 8 条预算估算 ≤2700", pcInit.p0Tokens <= 2700 && pcInit.p0Over === false, String(pcInit.p0Tokens));
+  check("marked 新装守卫通过（v3 严格）", !!pcInit.baselineGuard && pcInit.baselineGuard.state === "marked" && pcInit.baselineGuard.ok === true && pcInit.baselineGuard.missing.length === 0 && pcInit.ok === true, JSON.stringify(pcInit.baselineGuard));
+  check("新装 6 条预算估算 ≤2700", pcInit.p0Tokens <= 2700 && pcInit.p0Over === false, String(pcInit.p0Tokens));
   memInit.flush();
 
   // 空库初始化前 uninitialized 不误报 missing
@@ -213,7 +213,7 @@ try {
   const gatedApplied = await applyBaseline(memOld, { dataDir: dataOld, allowExisting: true });
   const afterApplyState = JSON.parse(readFileSync(join(dataOld, "p0-baseline.json"), "utf8"));
   const gOldAfter = await checkBaselineGuard(memOld, { dataDir: dataOld });
-  check("既有库显式 allowExisting 确认后升级 v2 8 条并写标记", gatedApplied.ok === true && gatedApplied.added.includes("任务完整性：") && gatedApplied.replaced.includes("GLM 五问三查：") && afterApplyState.p0BaselineVersion === "v2" && gOldAfter.state === "marked" && gOldAfter.ok === true, JSON.stringify({ added: gatedApplied.added, replaced: gatedApplied.replaced, marker: afterApplyState.p0BaselineVersion, guard: { state: gOldAfter.state, ok: gOldAfter.ok } }));
+  check("既有库显式 allowExisting 确认后升级 v3 6 条并写标记", gatedApplied.ok === true && gatedApplied.added.includes("任务完整性：") && gatedApplied.replaced.includes("任务与方案：") && afterApplyState.p0BaselineVersion === "v3" && gOldAfter.state === "marked" && gOldAfter.ok === true, JSON.stringify({ added: gatedApplied.added, replaced: gatedApplied.replaced, marker: afterApplyState.p0BaselineVersion, guard: { state: gOldAfter.state, ok: gOldAfter.ok } }));
   memOld.flush();
 
   // 局部旧模板库（hasLegacy 场景）：缺映射旧键时新增而非误记墓碑（r3 P1-1 修复）
@@ -224,7 +224,7 @@ try {
   const gatedPart = await applyBaseline(memPart, { dataDir: dataPart, allowExisting: true });
   const partRules = (await memPart.list({ scope: "global", limit: 300 })).items.filter((r) => Number(r.priority) === 0);
   const pcPart = await memPart.p0Check();
-  check("局部旧模板库升级：缺失键新增不误记墓碑且补齐 8 条、p0Check 通过（r3 P1-1）", gatedPart.ok === true && gatedPart.added.length === 7 && gatedPart.tombstones.length === 0 && partRules.length === 8 && pcPart.ok === true && pcPart.baselineGuard.state === "marked" && pcPart.baselineGuard.ok === true, JSON.stringify({ added: gatedPart.added, tombstones: gatedPart.tombstones, count: partRules.length, pcOk: pcPart.ok }));
+  check("局部旧模板库升级：缺失键新增不误记墓碑且补齐 v3 6 条、p0Check 通过（r3 P1-1）", gatedPart.ok === true && gatedPart.added.length === 5 && gatedPart.tombstones.length === 0 && partRules.length === 6 && pcPart.ok === true && pcPart.baselineGuard.state === "marked" && pcPart.baselineGuard.ok === true, JSON.stringify({ added: gatedPart.added, tombstones: gatedPart.tombstones, count: partRules.length, pcOk: pcPart.ok }));
   memPart.flush();
 
   // r4 P2-1：显式升级路径与新装/候选同口径（预算闸门 + 旧基线降级）
@@ -234,7 +234,7 @@ try {
   await memUpOver.add({ text: "旧专属基线规则：历史遗留条目必须保留到迁移完成", kind: "rule", scope: "global", priority: 0, tags: ["iron"], source: "baseline", baselineId: "obsolete-legacy-rule", allowLowValue: true });
   for (let i = 0; i < 12; i++) await memUpOver.add({ text: `用户规则${i}：每次发布前必须完成完整回归测试并记录审计证据，不得省略任何检查项。`, kind: "rule", scope: "global", priority: 0, tags: ["iron"], source: "cli", allowLowValue: true });
   const upBefore = await snapOf(memUpOver);
-  const upOver = await applyBaseline(memUpOver, { dataDir: dataUpOver, allowExisting: true, p0BudgetTokens: 2250 });
+  const upOver = await applyBaseline(memUpOver, { dataDir: dataUpOver, allowExisting: true, p0BudgetTokens: 1000 });
   const upAfter = await snapOf(memUpOver);
   const upOverState = existsSync(join(dataUpOver, "p0-baseline.json")) ? JSON.parse(readFileSync(join(dataUpOver, "p0-baseline.json"), "utf8")) : {};
   check("显式升级预算闸门：用户规则导致超限→P0_BUDGET_OVER 拒绝并保持原状（r4 P2-1）", upOver.ok === false && upOver.code === "P0_BUDGET_OVER" && upOver.applied === false && !!upOver.budget && upOver.budget.over === true && JSON.stringify(upBefore) === JSON.stringify(upAfter) && upOverState.p0BaselineVersion === undefined, JSON.stringify({ code: upOver.code, budget: upOver.budget && { tokens: upOver.budget.tokens, budget: upOver.budget.budget, over: upOver.budget.over }, same: JSON.stringify(upBefore) === JSON.stringify(upAfter) }));
@@ -250,7 +250,7 @@ try {
   const upP0 = upList.filter((r) => Number(r.priority) === 0);
   const upOld = upList.find((r) => String(r.text || "").startsWith("旧专属基线规则："));
   const pcUp = await memUpOk.p0Check();
-  check("显式升级成功：旧基线未匹配者降 P3 user-migrated、8 条 baseline+保留用户、预算实算一致≤2700（r4 P2-1）", upOk.ok === true && upOk.applied !== false && upOk.budget && upOk.budget.over === false && Array.isArray(upOk.migrated) && upOk.migrated.includes("obsolete-legacy-rule") && upP0.length === 9 && upP0.filter((r) => r.source === "baseline").length === 8 && upP0.filter((r) => r.source === "baseline").every((r) => r.baselineVersion === "v2" && !!r.baselineId) && !upP0.some((r) => r.baselineId === "obsolete-legacy-rule") && !!upOld && upOld.source === "user-migrated" && Number(upOld.priority) === 3 && upOld.originBaselineId === "obsolete-legacy-rule" && String(upOld.baselineId || "") === "" && String(upOld.baselineVersion || "") === "" && pcUp.ok === true && pcUp.baselineGuard.state === "marked" && pcUp.count === 9 && pcUp.p0Tokens === upOk.budget.tokens && pcUp.p0Tokens <= 2700 && pcUp.p0Over === false, JSON.stringify({ upOk: upOk.ok, migrated: upOk.migrated, budget: upOk.budget && { tokens: upOk.budget.tokens, over: upOk.budget.over }, p0Count: upP0.length, p0Tokens: pcUp.p0Tokens, pcOk: pcUp.ok, old: upOld && { priority: upOld.priority, source: upOld.source, origin: upOld.originBaselineId, baselineId: upOld.baselineId || "", baselineVersion: upOld.baselineVersion || "" } }));
+  check("显式升级成功：旧基线未匹配者降 P3 user-migrated、v3 6 条 baseline+保留用户、预算实算一致≤2700（r4 P2-1）", upOk.ok === true && upOk.applied !== false && upOk.budget && upOk.budget.over === false && Array.isArray(upOk.migrated) && upOk.migrated.includes("obsolete-legacy-rule") && upP0.length === 7 && upP0.filter((r) => r.source === "baseline").length === 6 && upP0.filter((r) => r.source === "baseline").every((r) => r.baselineVersion === "v3" && !!r.baselineId) && !upP0.some((r) => r.baselineId === "obsolete-legacy-rule") && !!upOld && upOld.source === "user-migrated" && Number(upOld.priority) === 3 && upOld.originBaselineId === "obsolete-legacy-rule" && String(upOld.baselineId || "") === "" && String(upOld.baselineVersion || "") === "" && pcUp.ok === true && pcUp.baselineGuard.state === "marked" && pcUp.count === 7 && pcUp.p0Tokens === upOk.budget.tokens && pcUp.p0Tokens <= 2700 && pcUp.p0Over === false, JSON.stringify({ upOk: upOk.ok, migrated: upOk.migrated, budget: upOk.budget && { tokens: upOk.budget.tokens, over: upOk.budget.over }, p0Count: upP0.length, p0Tokens: pcUp.p0Tokens, pcOk: pcUp.ok, old: upOld && { priority: upOld.priority, source: upOld.source, origin: upOld.originBaselineId, baselineId: upOld.baselineId || "", baselineVersion: upOld.baselineVersion || "" } }));
   memUpOk.flush();
 
   const dataCust = join(root, "dcust");
@@ -301,7 +301,7 @@ try {
   const pcAp = await memAp.p0Check();
   check("候选应用门禁：未确认/快照哈希不符/预算超限均拒绝且不改库（P2-2）", noConfirm.ok === false && noConfirm.code === "CONFIRM_REQUIRED" && wrongSha.ok === false && wrongSha.code === "SNAPSHOT_MISMATCH" && lowBudget.ok === false && lowBudget.code === "P0_BUDGET_OVER" && preApGuard.state !== "marked", JSON.stringify({ a: noConfirm.code, b: wrongSha.code, c: lowBudget.code, guard: preApGuard.state }));
   const migOk = (r, origin) => !!r && r.source === "user-migrated" && Number(r.priority) === 3 && r.originBaselineId === origin && Array.isArray(r.tags) && r.tags.includes("legacy-baseline") && !r.tags.some((t) => ["iron", "rule", "p0", "铁律"].includes(String(t).toLowerCase()));
-  check("候选应用成功：8 条 baseline+marker、改名旧基线降 P3 user-migrated、无同义 P0 重复、保留规则>0 时预算与实算一致≤2700", ap.ok === true && ap.applied === true && apRules.length === 8 && apRules.every((r) => r.baselineVersion === "v2" && r.source === "baseline" && !!r.baselineId) && apRules.some((r) => r.baselineId === "task-complete") && migOk(apMigrated, "obsolete-legacy-rule") && migOk(apOldGovProj, "project-governance") && migOk(apOldGovMem, "memory-boundary") && !apAll.some((r) => Number(r.priority) === 0 && (String(r.text || "").startsWith("项目治理：") || String(r.text || "").startsWith("记忆边界与写入三问："))) && !!apCand && apCand.applied === true && apCand.appliedAt === ap.appliedAt && apCand.diff.oldOnly.length >= 3 && apCand.diff.oldOnly.every((x) => x.downgradeToPriority === 3 && x.removedFromP0 === true) && pcAp.ok === true && pcAp.baselineGuard.state === "marked" && pcAp.count === 9 && ap.budget.keptRules === 1 && pcAp.p0Tokens === ap.budget.tokens && pcAp.p0Tokens <= 2700 && pcAp.p0Over === false, JSON.stringify({ apOk: ap.ok, added: ap.added, replaced: ap.replaced, migrated: ap.migrated, apRules: apRules.length, pcOk: pcAp.ok, pcCount: pcAp.count, tokens: pcAp.p0Tokens, budgetTokens: ap.budget.tokens, keptRules: ap.budget.keptRules, oldOnly: apCand && apCand.diff && apCand.diff.oldOnly.length, candApplied: apCand && apCand.applied }));
+  check("候选应用成功：v3 6 条 baseline+marker、改名旧基线降 P3 user-migrated、无同义 P0 重复、保留规则>0 时预算与实算一致≤2700", ap.ok === true && ap.applied === true && apRules.length === 6 && apRules.every((r) => r.baselineVersion === "v3" && r.source === "baseline" && !!r.baselineId) && apRules.some((r) => r.baselineId === "task-complete") && migOk(apMigrated, "obsolete-legacy-rule") && migOk(apOldGovProj, "project-governance") && migOk(apOldGovMem, "memory-boundary") && !apAll.some((r) => Number(r.priority) === 0 && (String(r.text || "").startsWith("项目治理：") || String(r.text || "").startsWith("记忆边界与写入三问："))) && !!apCand && apCand.applied === true && apCand.appliedAt === ap.appliedAt && apCand.diff.oldOnly.length >= 3 && apCand.diff.oldOnly.every((x) => x.downgradeToPriority === 3 && x.removedFromP0 === true) && pcAp.ok === true && pcAp.baselineGuard.state === "marked" && pcAp.count === 7 && ap.budget.keptRules === 1 && pcAp.p0Tokens === ap.budget.tokens && pcAp.p0Tokens <= 2700 && pcAp.p0Over === false, JSON.stringify({ apOk: ap.ok, added: ap.added, replaced: ap.replaced, migrated: ap.migrated, apRules: apRules.length, pcOk: pcAp.ok, pcCount: pcAp.count, tokens: pcAp.p0Tokens, budgetTokens: ap.budget.tokens, keptRules: ap.budget.keptRules, oldOnly: apCand && apCand.diff && apCand.diff.oldOnly.length, candApplied: apCand && apCand.applied }));
   const rb = await rollbackBaseline(memAp, { dataDir: dataAp, to: ap.backup });
   const afterRbList = await memAp.list({ scope: "global", limit: 300 });
   const afterRbState = existsSync(join(dataAp, "p0-baseline.json")) ? JSON.parse(readFileSync(join(dataAp, "p0-baseline.json"), "utf8")) : {};
@@ -320,7 +320,7 @@ try {
   const preApplyStIds = (await memSt.list({ scope: "global", limit: 300 })).items.filter((r) => Number(r.priority) === 0).map((r) => String(r.id)).sort();
   const apSt2 = await applyBaselineCandidate(memSt, { dataDir: dataSt, confirmed: true, expectedSnapshotSha: candSt2.snapshotSha256 });
   const appliedStIds = (await memSt.list({ scope: "global", limit: 300 })).items.filter((r) => Number(r.priority) === 0).map((r) => String(r.id)).sort();
-  check("重新冻结生成候选后确认应用成功", apSt2.ok === true && apSt2.applied === true && apSt2.guard.state === "marked" && appliedStIds.length === preApplyStIds.length + 1, JSON.stringify({ ok: apSt2.ok, guard: apSt2.guard && { state: apSt2.guard.state, ok: apSt2.guard.ok }, before: preApplyStIds.length, after: appliedStIds.length }));
+  check("重新冻结生成候选后确认应用成功（v3 6 条 + 1 用户规则 = 7）", apSt2.ok === true && apSt2.applied === true && apSt2.guard.state === "marked" && appliedStIds.length === 7, JSON.stringify({ ok: apSt2.ok, guard: apSt2.guard && { state: apSt2.guard.state, ok: apSt2.guard.ok }, before: preApplyStIds.length, after: appliedStIds.length }));
   const rbSt = await rollbackBaseline(memSt, { dataDir: dataSt, to: apSt2.backup });
   const afterStIds = (await memSt.list({ scope: "global", limit: 300 })).items.filter((r) => Number(r.priority) === 0).map((r) => String(r.id)).sort();
   const afterStState = existsSync(join(dataSt, "p0-baseline.json")) ? JSON.parse(readFileSync(join(dataSt, "p0-baseline.json"), "utf8")) : {};
