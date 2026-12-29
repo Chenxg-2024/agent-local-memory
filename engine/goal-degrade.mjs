@@ -206,7 +206,7 @@ export function capabilityMatrixReport(matrix = GOAL_HOST_CAPABILITY_MATRIX) {
   for (const r of rows) if (CAPABILITY_LEVELS.includes(r.level)) byLevel[r.level]++;
   const uncounted = rows.filter((r) => !r.countedInPass).map((r) => r.host);
   return {
-    ok: v.ok, schema: CAPABILITY_MATRIX_SCHEMA, productVersion: "1.6.0", releaseLabel: "1.6.0-fixed-r2",
+    ok: v.ok, schema: CAPABILITY_MATRIX_SCHEMA, productVersion: "1.6.0", releaseLabel: "1.6.0-fixed-r3",
     total: rows.length, countedTotal: v.countedTotal, byLevel, rows, uncountedHosts: uncounted,
     noneCountedAsPass: false, unverifiedCountedAsPass: false,
     autoSupportedHosts: rows.filter((r) => r.autoSupported).map((r) => r.host),
@@ -228,7 +228,7 @@ export function renderCapabilityMatrixMarkdown(report = capabilityMatrixReport()
   const lines = [];
   lines.push("# T410 能力矩阵（8 类宿主；auto-hook / explicit-mcp / degraded）");
   lines.push("");
-  lines.push("- 产品版本：" + (r.productVersion || "1.6.0") + " / " + (r.releaseLabel || "1.6.0-fixed-r2") + "；schema：" + (r.schema || CAPABILITY_MATRIX_SCHEMA) + "；宿主总数 " + r.total + "；计入通过 " + r.countedTotal + "；none/unverified-fixture 不计通过（noneCountedAsPass=false）；校验 ok=" + (r.ok === true) + (r.validation && r.validation.errors && r.validation.errors.length ? "；errors=" + r.validation.errors.join(", ") : "。"));
+  lines.push("- 产品版本：" + (r.productVersion || "1.6.0") + " / " + (r.releaseLabel || "1.6.0-fixed-r3") + "；schema：" + (r.schema || CAPABILITY_MATRIX_SCHEMA) + "；宿主总数 " + r.total + "；计入通过 " + r.countedTotal + "；none/unverified-fixture 不计通过（noneCountedAsPass=false）；校验 ok=" + (r.ok === true) + (r.validation && r.validation.errors && r.validation.errors.length ? "；errors=" + r.validation.errors.join(", ") : "。"));
   lines.push("- 规则：仅 auto-hook 可声明每轮自动注入；explicit-mcp 按需/不保证每轮自动注入；degraded 显式降级 END-DEGRADED（不自动注入、不声明自动支持、提供可选手工路径）；real 或带协议依据的 fixture 才计入通过，none/unverified-fixture 不计通过。");
   lines.push("");
   lines.push("| 宿主 | 标签 | 能力等级 | 样本来源 | 自动每轮 autoEveryTurn | 显式 MCP 按需 explicitMcp | 需手工路径 degraded | 计入通过 countedInPass | 依据 |");

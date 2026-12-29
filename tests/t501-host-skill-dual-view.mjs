@@ -27,11 +27,11 @@ try {
     JSON.stringify({ loaded: !!B, frozen: !!(B && Object.isFrozen(B)), viewsFrozen: !!(B && Object.isFrozen(B.HOST_SKILL_VIEWS)), missingApi }));
 
   // 2) 静态：index.html 先加载模块；app.js 解构 + 旧内联行为块/旧卡片映射已移除
-  const idxMod = indexHtml.indexOf('script src="host-skill-view.js?v=1600"');
-  const idxApp = indexHtml.indexOf('script src="app.js?v=1516"');
+  const idxMod = indexHtml.indexOf('script src="host-skill-view.js?v=1601"');
+  const idxApp = indexHtml.indexOf('script src="app.js?v=1601"');
   const deconstructLine = "const { HOST_SKILL_VIEWS, HOST_SKILL_EMPTY, hostSkillViewOf, hostSkillSwitchView, hostSkillTagsHtml, hostSkillActionsHtml, hostSkillCheckHtml, hostSkillCardHtml, hostSkillRowHtml, renderHostSkillView } = globalThis.HostSkillView;";
   const oldFns = ["function hostSkillViewOf(", "function hostSkillSwitchView(", "function hostSkillCardHtml(", "function hostSkillRowHtml(", "function renderHostSkillView("].filter((s) => app.includes(s));
-  check("静态·加载与解构：index.html 含 script src=host-skill-view.js?v=1600 且位于 script src=app.js?v=1516 之前（app.js 版本串随改动升级，避免缓存旧界面）；app.js 含解构行（10 项从 globalThis.HostSkillView 取）；app.js 已无 [host-skill-view-behavior] 旧行为块、无重复函数定义（hostSkillViewOf/hostSkillSwitchView/hostSkillCardHtml/hostSkillRowHtml/renderHostSkillView 的 function 定义均不在 app.js）",
+  check("静态·加载与解构：index.html 含 script src=host-skill-view.js?v=1601 且位于 script src=app.js?v=1601 之前（app.js 版本串随改动升级，避免缓存旧界面）；app.js 含解构行（10 项从 globalThis.HostSkillView 取）；app.js 已无 [host-skill-view-behavior] 旧行为块、无重复函数定义（hostSkillViewOf/hostSkillSwitchView/hostSkillCardHtml/hostSkillRowHtml/renderHostSkillView 的 function 定义均不在 app.js）",
     idxMod >= 0 && idxApp > idxMod && app.includes(deconstructLine) && !app.includes("[host-skill-view-behavior]") && oldFns.length === 0,
     JSON.stringify({ idxMod, idxApp, hasDeconstruct: app.includes(deconstructLine), oldFns }));
 
@@ -94,9 +94,9 @@ try {
   });
   const rowSig = (s) => ({
     host: (s.match(/^ data-host="([^"]*)"/) || [])[1] || "",
-    cat: (s.match(/<td>(?:<span class="pill muted">([^<]*)<\/span>)?<\/td><td class="hint">/) || [])[1] || "",
-    desc: (s.match(/<td class="hint">([^<]*)<\/td>/) || [])[1] || "",
-    dir: (s.match(/<td class="hint mono">([^<]*)<\/td>/) || [])[1] || "",
+    cat: (s.match(/<td class="cell-clamp1">(?:<span class="pill muted">([^<]*)<\/span>)?<\/td><td class="host-skill-desc">/) || [])[1] || "",
+    desc: (s.match(/<td class="host-skill-desc"><div class="cell-clamp2"[^>]*>([^<]*)<\/div><\/td>/) || [])[1] || "",
+    dir: (s.match(/<td class="hint mono cell-clamp1"[^>]*>([^<]*)<\/td>/) || [])[1] || "",
     acts: actsOf(s), tags: tagsOf(s), checked: / checked>/.test(s),
   });
   const sigCards = segCard.map(cardSig);

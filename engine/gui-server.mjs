@@ -142,6 +142,10 @@ function argOf(name, def) {
 const rawPort = argOf("port", "8784");
 const parsedPort = Number(rawPort);
 let port = Number.isFinite(parsedPort) && parsedPort >= 0 && parsedPort <= 65535 ? parsedPort : 8784;
+// 1.6.0-fixed-r3：对外 Web 端口（Rust 网关 8784 等）；backend 仅监听内部端口，设置页默认显示对外端口而非 backend 端口
+const rawPublicPort = argOf("public-port", "");
+const parsedPublicPort = Number(rawPublicPort);
+let publicPort = Number.isFinite(parsedPublicPort) && parsedPublicPort >= 1 && parsedPublicPort <= 65535 ? parsedPublicPort : port;
 const host = argOf("host", "127.0.0.1");
 const projectDir = argOf("project", process.cwd());
 const dataDir = argOf("data-dir", undefined);
@@ -2274,6 +2278,9 @@ async function guiApi(req, res, url, origin) {
   }
   if (p === "/api/runtime") {
     const ng = nodeGuardView();
+    let savedGuiMeta = null;
+    try { savedGuiMeta = await guiMem.getMeta("meta:gui"); } catch {}
+    const guiPort = Number(savedGuiMeta && savedGuiMeta.port) || publicPort || port;
     reply(res, 200, {
       ok: true,
       version: VERSION,
@@ -2283,6 +2290,8 @@ async function guiApi(req, res, url, origin) {
       projectDir,
       runtime: ROOT,
       port,
+      publicPort: publicPort || port,
+      guiPort,
       auth: requireToken,
       agents: agentStatus(),
       nodeGuard: ng,
@@ -4029,7 +4038,7 @@ async function mergePathOwners(meta, targetId, resolvedPath) {
     let target = Number(b.port);
     if (!Number.isFinite(target) || target <= 0) {
       const saved = await guiMem.getMeta("meta:gui");
-      target = Number(saved && saved.port) || port;
+      target = Number(saved && saved.port) || publicPort || port;
     }
     const r = await switchPort(target);
     auditLog(dataDir, {

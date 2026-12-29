@@ -147,6 +147,31 @@ th .col-resize { position: absolute; right: 0; top: 0; width: 6px; height: 100%;
 .skill-fixed-bar .alm-toolbar { margin-bottom: 0; }
 .skill-scroll { max-height: min(62vh, 720px); overflow-y: auto; overflow-x: hidden; padding: 12px; background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; }
 .skill-scroll:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+/* 1.6.0-fixed-r3：顶栏高度由 app.js 动态写入 --alm-top-h（.top 换行变高时不再与固定栏穿模） */
+.skill-fixed-bar { top: 66px; top: var(--alm-top-h, 66px); }
+.skill-fixed-bar .alm-toolbar { width: 100%; }
+.skill-fixed-bar .alm-toolbar .btn { flex: 0 0 auto; }
+#libFilterBar input#libQ { flex: 1 1 220px; min-width: 200px; }
+#libBulkBar #libBulkAct { min-width: 180px; }
+#libBulkBar #libSyncAll { margin-left: auto; }
+#libViewBar .hint, #hostViewBar .hint, .alm-viewbar .hint { flex: 1 1 auto; min-width: 0; margin: 0; }
+/* 1.6.0-fixed-r3：ALM 统一表格样式（本机库 / Skill 市场 / 宿主 Skill 共用）：固定列宽、描述两行截断、行高紧凑 */
+.cell-clamp1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cell-clamp2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; white-space: normal; line-height: 1.45; color: #64748b; font-size: 11.5px; }
+.skill-table, .host-skill-list, .market-skill-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12px; }
+.skill-table thead th, .host-skill-list thead th, .market-skill-table thead th { padding: 7px 8px; font-size: 11px; color: #64748b; background: #f8fafc; border-bottom: 1px solid #e2e8f0; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.skill-table tbody td, .host-skill-list tbody td, .market-skill-table tbody td { padding: 6px 8px; border-bottom: 1px solid #eef2f7; vertical-align: middle; overflow: hidden; text-overflow: ellipsis; }
+.skill-table tbody td.sk-name { overflow-wrap: anywhere; }
+.skill-table tbody td.sk-trig { overflow: hidden; }
+.skill-table tbody td.sk-self { white-space: nowrap; color: #64748b; font-size: 11px; }
+.skill-table tbody td.sk-ops, .host-skill-list tbody td.host-skill-actions, .market-skill-table tbody td.sk-ops { white-space: nowrap; text-align: right; }
+.skill-table .pill, .host-skill-list .pill, .market-skill-table .pill { font-size: 10px; padding: 1px 6px; }
+.skill-table .btn, .host-skill-list .btn, .market-skill-table .btn { padding: 3px 7px; font-size: 10.5px; border-radius: 6px; }
+.skill-list, .host-skill-table-wrap, .market-skill-list-wrap { overflow-x: auto; }
+.skill-table { min-width: 1120px; }
+.host-skill-list { min-width: 1080px; }
+.market-skill-table { min-width: 1040px; }
+.skill-card .skill-sub { min-height: 0; }
 
 /* 底部路径 */
 .status { flex-wrap: wrap; row-gap: 4px; }

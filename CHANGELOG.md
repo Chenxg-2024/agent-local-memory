@@ -1,3 +1,15 @@
+## 1.6.0-fixed-r3（2026-12-28：GUI 五项修复 + Web 端口默认 8784；基础版本 1.6.0）
+
+在 1.6.0-fixed-r2 基础上修复界面问题，不升基础版本号（releaseLabel `1.6.0-fixed-r3`、buildTag `fixed-r3-20261228`）：
+- **顶栏穿模**：`.top` 换行变高后筛选栏仍按 66px 吸顶导致重叠；改为 app.js 动态测量顶栏高度写入 `--alm-top-h`，筛选栏 `top: var(--alm-top-h, 66px)`。
+- **表格间距/文字**：本机库、Skill 市场、宿主列表统一 `.skill-table/.market-skill-table/.host-skill-list` 固定列宽 + 描述列自适应剩余宽 + 两行截断（`.cell-clamp2`）+ 紧凑行高（padding 6px 8px），不再把文字挤成一团。
+- **查询栏留白**：搜索框 `flex:1 1 220px` 吸收空白；批量操作下拉加宽、同步按钮靠右；视图说明自动占位。
+- **Skill 市场双视图**：市场页新增卡片/列表切换（`data-mk-view`，切换保留筛选），列表使用统一表格列宽/两行截断/安装卸载操作；宿主列表同步统一表格样式。
+- **Web 端口默认 8784**：cli 启动后端传 `--public-port 8784`；`/api/runtime` 返回 `publicPort/guiPort`；设置页优先取浏览器地址栏端口（经 8784 访问即 8784）；`/api/gui/restart` 默认目标端口改用对外端口。
+- **测试**：t501/t502/t503/global-triage 版本串与表格断言适配；t307/t411 证据路径改为 `docs/reviews/1.6.0-fixed-r2/evidence/`；v7-gui app.js 哈希锁刷新；t410 releaseLabel r3。
+- **验证**：r3 重装 exit 0、安装后 10 项全过、部署前后全链路一致性 ALL CONSISTENT；全量回归 219 项（回执见发布记录）；公开快照 517 文件/脱敏 123/校验通过。
+
+
 ## 1.6.0（2026-12-28：v7 统一记忆分层 + 12 条铁律全宿主注入 + /goal 目标运行 + Skill 精简与市场 + 工具流水隔离；releaseLabel `1.6.0-fixed-r2`，buildTag `fixed-r2-20261226`）
 
 在 1.5.14 基础上完成大版本升级（数据自动迁移，旧 P0–P6 兼容别名），1.6.0-fixed-r2 修复轮并入本版不升新版本号：

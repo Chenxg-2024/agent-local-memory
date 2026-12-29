@@ -102,8 +102,8 @@
     {
       "path": "project-meta.json",
       "bytes": 548,
-      "sha256": "aff0490409f34294dab3dad53553e9c4f668c2cf1bf3850fd9fe1d08f972be5c",
-      "sourceSha256": "aff0490409f34294dab3dad53553e9c4f668c2cf1bf3850fd9fe1d08f972be5c",
+      "sha256": "189e126638ebac1ddcb1a376481894ffbe8f1cef622e7c7750d2f9e16e1ea2d0",
+      "sourceSha256": "189e126638ebac1ddcb1a376481894ffbe8f1cef622e7c7750d2f9e16e1ea2d0",
       "redacted": 0
     },
     {
@@ -332,9 +332,9 @@
     },
     {
       "path": "engine/cli.mjs",
-      "bytes": 181959,
-      "sha256": "08cc795258fac9be6473964a183a19a32a58ebaf6d5140179ac7592a81829e6c",
-      "sourceSha256": "08cc795258fac9be6473964a183a19a32a58ebaf6d5140179ac7592a81829e6c",
+      "bytes": 181993,
+      "sha256": "7110a92d711350ee73ef0d6785db75554a0eac58c923ea45d4f774dfa0dd506f",
+      "sourceSha256": "7110a92d711350ee73ef0d6785db75554a0eac58c923ea45d4f774dfa0dd506f",
       "redacted": 0
     },
     {
@@ -410,8 +410,8 @@
     {
       "path": "engine/goal-degrade.mjs",
       "bytes": 18955,
-      "sha256": "3dfe7a0b37bca070517907ef6c382466de5c7763bf7ae95dd663b7d4b67ffe6b",
-      "sourceSha256": "3dfe7a0b37bca070517907ef6c382466de5c7763bf7ae95dd663b7d4b67ffe6b",
+      "sha256": "de39057a956030385f9b1ae14df3379b2763116bdbc63a042f2d8341f1920782",
+      "sourceSha256": "de39057a956030385f9b1ae14df3379b2763116bdbc63a042f2d8341f1920782",
       "redacted": 0
     },
     {
@@ -486,9 +486,9 @@
     },
     {
       "path": "engine/gui-server.mjs",
-      "bytes": 308197,
-      "sha256": "60dea307b009adb47cfcb25bee8debfeb5caa088239c9f45a4cc7c8e9d224296",
-      "sourceSha256": "60dea307b009adb47cfcb25bee8debfeb5caa088239c9f45a4cc7c8e9d224296",
+      "bytes": 308829,
+      "sha256": "bf1e4a1b69b838b237fab15a23e92c573ebe42d12bd49ad711c3e20801c07ad6",
+      "sourceSha256": "bf1e4a1b69b838b237fab15a23e92c573ebe42d12bd49ad711c3e20801c07ad6",
       "redacted": 0
     },
     {
@@ -1151,9 +1151,9 @@
     },
     {
       "path": "gui/app.js",
-      "bytes": 350444,
-      "sha256": "c384eec46ecb1b9e99d9fe0c75f4c3287d00af9e683f0610cafb626ab54c5014",
-      "sourceSha256": "c384eec46ecb1b9e99d9fe0c75f4c3287d00af9e683f0610cafb626ab54c5014",
+      "bytes": 355057,
+      "sha256": "e35009844bfde0156a7a6b3ed7e9c1b40e330c159d96de7c517f0a54c35c030f",
+      "sourceSha256": "e35009844bfde0156a7a6b3ed7e9c1b40e330c159d96de7c517f0a54c35c030f",
       "redacted": 0
     },
     {
@@ -1165,16 +1165,16 @@
     },
     {
       "path": "gui/host-skill-view.js",
-      "bytes": 5580,
-      "sha256": "82781dbadc9b1c4d45e762774cbcf0165b1e8b65cf7ce9eb139a8bd88b4be32f",
-      "sourceSha256": "82781dbadc9b1c4d45e762774cbcf0165b1e8b65cf7ce9eb139a8bd88b4be32f",
+      "bytes": 6119,
+      "sha256": "dfd5f1d5f3a7e411314657c8af519f4abf69edf4800bec9cbb7b9da973347773",
+      "sourceSha256": "dfd5f1d5f3a7e411314657c8af519f4abf69edf4800bec9cbb7b9da973347773",
       "redacted": 0
     },
     {
       "path": "gui/index.html",
       "bytes": 40684,
-      "sha256": "6f463b70714048f19c9023abc89ba973821e12e84ab29e00289b347979c2ec7a",
-      "sourceSha256": "6f463b70714048f19c9023abc89ba973821e12e84ab29e00289b347979c2ec7a",
+      "sha256": "8341ee6c09d604667d054a3bf8a9262e00474281a06bd443cffe252cccc35b84",
+      "sourceSha256": "8341ee6c09d604667d054a3bf8a9262e00474281a06bd443cffe252cccc35b84",
       "redacted": 0
     },
     {
@@ -1186,16 +1186,16 @@
     },
     {
       "path": "gui/skill-layout.js",
-      "bytes": 4248,
-      "sha256": "5e0e8ca5771703f44435da04c866d7a0bcc171ee4e36a367f00d7c035fe5bc0d",
-      "sourceSha256": "5e0e8ca5771703f44435da04c866d7a0bcc171ee4e36a367f00d7c035fe5bc0d",
+      "bytes": 4541,
+      "sha256": "69e573f69ef5c4db5f314ba085f3314f65e82c48b70bef8d72535ae514cc9481",
+      "sourceSha256": "69e573f69ef5c4db5f314ba085f3314f65e82c48b70bef8d72535ae514cc9481",
       "redacted": 0
     },
     {
       "path": "gui/style.css",
-      "bytes": 18039,
-      "sha256": "5b0d5590c40c57ce85be7993f47e67deb4bc20cd6ea02510c68520cd3ed78142",
-      "sourceSha256": "5b0d5590c40c57ce85be7993f47e67deb4bc20cd6ea02510c68520cd3ed78142",
+      "bytes": 20441,
+      "sha256": "69dd84edb2fa024d34dafcad1ebe0182d26cd91d88aa4397f0f20fe1f382b783",
+      "sourceSha256": "69dd84edb2fa024d34dafcad1ebe0182d26cd91d88aa4397f0f20fe1f382b783",
       "redacted": 0
     },
     {
@@ -1698,8 +1698,8 @@
     {
       "path": "tests/global-triage.mjs",
       "bytes": 34213,
-      "sha256": "9ea95074297be7954c935b1eb71781d5c33dea59754fcd637163e88da59d7c6a",
-      "sourceSha256": "9ea95074297be7954c935b1eb71781d5c33dea59754fcd637163e88da59d7c6a",
+      "sha256": "8504765d597c3e2cf3c06443140d5a27a0bb51cc56b5b998461c3a69a350f571",
+      "sourceSha256": "8504765d597c3e2cf3c06443140d5a27a0bb51cc56b5b998461c3a69a350f571",
       "redacted": 0
     },
     {
@@ -2859,9 +2859,9 @@
     },
     {
       "path": "tests/t307-data-governance.mjs",
-      "bytes": 12848,
-      "sha256": "e43d3a42e5866ab6ab4d7cc5db127c89da6703adc2ad753a7d25c2e55013b024",
-      "sourceSha256": "e43d3a42e5866ab6ab4d7cc5db127c89da6703adc2ad753a7d25c2e55013b024",
+      "bytes": 12887,
+      "sha256": "8f587efeb4c3701379a585812d96be408061429b4bfb92292eeabf5ca40cb667",
+      "sourceSha256": "8f587efeb4c3701379a585812d96be408061429b4bfb92292eeabf5ca40cb667",
       "redacted": 0
     },
     {
@@ -2937,36 +2937,36 @@
     {
       "path": "tests/t410-goal-degrade.mjs",
       "bytes": 39534,
-      "sha256": "9284ea9976592a9655e2eb3804489c7025ba9c3bb52100e6bbdd2d2d6fdc5629",
-      "sourceSha256": "9284ea9976592a9655e2eb3804489c7025ba9c3bb52100e6bbdd2d2d6fdc5629",
+      "sha256": "32f4aa55aaaa972c915ca0a422ed3618b911605b782647dc6f84d819d84fa30c",
+      "sourceSha256": "32f4aa55aaaa972c915ca0a422ed3618b911605b782647dc6f84d819d84fa30c",
       "redacted": 0
     },
     {
       "path": "tests/t411-goal-governance.mjs",
-      "bytes": 27430,
-      "sha256": "5f30154974dc644dde415d54c81167f6e1e7c2aadd38cff47b01be4c5e538145",
-      "sourceSha256": "5f30154974dc644dde415d54c81167f6e1e7c2aadd38cff47b01be4c5e538145",
+      "bytes": 27469,
+      "sha256": "2d1956f544d3af156f4333b3770ae38bf00e0805e8bef476f174cd2a7e33ab4e",
+      "sourceSha256": "2d1956f544d3af156f4333b3770ae38bf00e0805e8bef476f174cd2a7e33ab4e",
       "redacted": 0
     },
     {
       "path": "tests/t501-host-skill-dual-view.mjs",
-      "bytes": 22153,
-      "sha256": "0bfa58351e3a77d09abf995eeb8ce0dc780c214ac4c0d7886a92417476fd3692",
-      "sourceSha256": "0bfa58351e3a77d09abf995eeb8ce0dc780c214ac4c0d7886a92417476fd3692",
+      "bytes": 22249,
+      "sha256": "f4b84bc9d20105a90ebe025e849621cef297c72a9ef46a75be5062ef58b9c8d7",
+      "sourceSha256": "f4b84bc9d20105a90ebe025e849621cef297c72a9ef46a75be5062ef58b9c8d7",
       "redacted": 0
     },
     {
       "path": "tests/t502-skill-sticky-bar.mjs",
       "bytes": 25042,
-      "sha256": "65d36d2b15ced34dd1bb8bb8d3718679aade462f6d16e91a62afcc18a0f3b075",
-      "sourceSha256": "35b7dd7c67e27174ee176a31a208590f952ecc427055977ce3060d43fa2b2cee",
+      "sha256": "a96831d43eaa4e2b18ab451db355b74e3cdcfd5fb31d8aad8fbfbcee4a3f0e14",
+      "sourceSha256": "4cbb4ba41df843721a771b2e4cd1bf00a54c1ea4abe7f6fcb8eeda7e9c33754f",
       "redacted": 2
     },
     {
       "path": "tests/t503-col-widths.mjs",
       "bytes": 22680,
-      "sha256": "7311ceedfc2e0974d38f4d2db3211735029dc7ce97e1e6f6f645acdcc80a385c",
-      "sourceSha256": "7311ceedfc2e0974d38f4d2db3211735029dc7ce97e1e6f6f645acdcc80a385c",
+      "sha256": "e803106cd3561c1edfadf8d8572b9c2f980230513683ced66fdbb38e75c8c0c7",
+      "sourceSha256": "e803106cd3561c1edfadf8d8572b9c2f980230513683ced66fdbb38e75c8c0c7",
       "redacted": 0
     },
     {
@@ -3055,9 +3055,9 @@
     },
     {
       "path": "tests/v7-gui.mjs",
-      "bytes": 10616,
-      "sha256": "eeef3cb3feaccaf4ad3a6b0a0cd09cb375eed47eb1921a9604e75f2710851a3c",
-      "sourceSha256": "eeef3cb3feaccaf4ad3a6b0a0cd09cb375eed47eb1921a9604e75f2710851a3c",
+      "bytes": 10697,
+      "sha256": "a6c98061f7cd5c3c30b492b525d360278b200d167b472db80252eda6f1dfcdee",
+      "sourceSha256": "a6c98061f7cd5c3c30b492b525d360278b200d167b472db80252eda6f1dfcdee",
       "redacted": 0
     },
     {

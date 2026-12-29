@@ -2850,7 +2850,7 @@ try {
       if (useRust) {
         try {
           const backendPort = await pickFreePort();
-          const backend = spawn(process.execPath, [guiScript, "--backend-only", "--host", "127.0.0.1", "--port", String(backendPort), "--data-dir", dataRoot, "--project", flags.project || process.cwd(), ...authArgs], { detached: true, stdio: "ignore", windowsHide: true });
+          const backend = spawn(process.execPath, [guiScript, "--backend-only", "--host", "127.0.0.1", "--port", String(backendPort), "--public-port", String(portNum), "--data-dir", dataRoot, "--project", flags.project || process.cwd(), ...authArgs], { detached: true, stdio: "ignore", windowsHide: true });
           backend.unref();
           const gw = spawn(gatewayBin, ["--host", "127.0.0.1", "--port", String(portNum), "--gui-dir", guiDir, "--backend-port", String(backendPort), "--data-dir", dataRoot, "--project", flags.project || process.cwd(), "--product-version", VERSION, ...authArgs], { detached: true, stdio: "ignore", windowsHide: true });
           gw.unref();

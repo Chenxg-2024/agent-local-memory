@@ -12,7 +12,7 @@ import { repoRootOf } from "../engine/project-paths.mjs";
 let fail = 0;
 const check = (name, ok, detail = "") => { console.log((ok ? "PASS" : "FAIL") + "  " + name + (detail ? "  :: " + String(detail).slice(0, 900) : "")); if (!ok) fail++; };
 const HERE = dirname(fileURLToPath(import.meta.url));
-const OUT = join(repoRootOf(join(HERE, "..")), "output");
+const OUT = join(repoRootOf(join(HERE, "..")), "docs", "reviews", "1.6.0-fixed-r2", "evidence");
 const REV = join(repoRootOf(join(HERE, "..")), "docs", "reviews", "1.6.0-fixed-r2");
 const readJson = (p) => JSON.parse(readFileSync(p, "utf8"));
 const local = readJson(join(OUT, "t411-local-session-20261227.json"));

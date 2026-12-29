@@ -49,7 +49,8 @@
     const cards = String(p.cardsHtml == null ? "" : p.cardsHtml);
     const listHtml = String(p.listHtml == null ? "" : p.listHtml);
     const recall = String(p.recallHtml == null ? "" : p.recallHtml);
-    const listTable = `<table class="skill-table" style="width:100%;border-collapse:collapse"><thead><tr><th style="width:32px">选</th><th>名称 / 等级</th><th>状态 / 范围 / 宿主</th><th>描述</th><th>触发词</th><th>本地自检</th><th>操作</th></tr></thead><tbody>${listHtml}</tbody></table>`;
+    // 1.6.0-fixed-r3：统一 ALM 表格列宽（描述列自适应占满剩余宽；固定布局 + 两行截断，行高不再拉高）
+    const listTable = `<table class="skill-table" style="width:100%;border-collapse:collapse"><colgroup><col style="width:34px"><col style="width:210px"><col style="width:180px"><col><col style="width:150px"><col style="width:118px"><col style="width:86px"></colgroup><thead><tr><th>选</th><th>名称 / 等级</th><th>状态 / 范围 / 宿主</th><th>描述</th><th>触发词</th><th>本地自检</th><th>操作</th></tr></thead><tbody>${listHtml}</tbody></table>`;
     const bodyHtml =
       view === "list"
         ? `<div class="skill-list" id="libList" style="overflow-x:auto">${listTable}</div>`

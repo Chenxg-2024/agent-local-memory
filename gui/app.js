@@ -207,7 +207,17 @@ function bindRowMenus(root) {
 }
 document.addEventListener("click", closeRowMenus);
 document.addEventListener("keydown", (e) => { if (e.code === "Escape") closeRowMenus(); });
+// 1.6.0-fixed-r3：顶栏 .top 可换行变高；动态写入 --alm-top-h 供 .skill-fixed-bar sticky top 使用，避免与顶栏穿模
+function syncAlmTopHeight() {
+  try {
+    const el = document.querySelector(".top");
+    if (!el) return;
+    const h = Math.max(66, Math.round(el.getBoundingClientRect().height));
+    document.documentElement.style.setProperty("--alm-top-h", h + "px");
+  } catch {}
+}
 window.addEventListener("resize", closeRowMenus);
+window.addEventListener("resize", syncAlmTopHeight);
 window.addEventListener("scroll", closeRowMenus, true);
 // 1.4.6（P3-2）：CSP 去掉 script-src 'unsafe-inline' 后内联 onclick 会被拦截，
 // 关闭按钮统一走事件委托。
@@ -2455,16 +2465,35 @@ function marketSkillGridHtml(items) {
   return `<div class="market-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px">${list.map(marketSkillCardHtml).join("")}</div>`;
 }
 
+// 1.6.0-fixed-r3：Skill 市场列表视图（与 ALM 统一表格样式/列宽一致：摘要自适应两行截断）
+function marketSkillRowHtml(x) {
+  const srcName = x.sourceId === "builtin" ? "内置官方" : esc(x.sourceId);
+  const srcPill = x.sourceId === "builtin" ? '<span class="pill ok">内置</span>' : x.trust === "local" ? '<span class="pill info">本地源</span>' : '<span class="pill warn">第三方</span>';
+  const sha = x.hasSha256 ? '<span class="pill ok">sha256 ✓</span>' : '<span class="pill warn">无 sha256</span>';
+  const trig = (x.triggers || []).slice(0, 3).map((t) => `<span class="pill muted">${esc(t)}</span>`).join(" ");
+  const act = x.installed
+    ? `<button class="btn" data-mk-uninstall="${esc(x.name)}" data-mk-src="${esc(x.sourceId)}">卸载</button> <span class="pill ok">已安装</span>`
+    : `<button class="btn primary" data-mk-install="${esc(x.name)}" data-mk-src="${esc(x.sourceId)}" data-mk-entry="${esc(x.id || x.name)}">安装</button>`;
+  return `<tr class="market-skill-row" data-name="${esc(x.name)}"><td class="cell-clamp1"><b title="${esc(x.name)}">${esc(x.name)}</b></td><td class="cell-clamp1">${srcPill} <span class="hint" style="margin:0">${esc(x.sourceId === "builtin" ? "内置 Skill 包" : srcName)}</span></td><td class="cell-clamp1">v${esc(x.version || "0.0.0")}</td><td class="cell-clamp1">${x.category ? `<span class="pill muted">${esc(x.category)}</span>` : "—"}</td><td><div class="cell-clamp2" title="${esc(x.summary || "（无摘要）")}">${esc(x.summary || "（无摘要）")}${trig ? " " + trig : ""}</div></td><td class="cell-clamp1">${sha}</td><td class="sk-ops">${act}</td></tr>`;
+}
+function marketSkillListHtml(items) {
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) return `<div class="alm-hint">没有匹配的市场技能。可在“市场源管理”添加并启用 https 仓库/索引/zip URL 或本地目录。</div>`;
+  return `<div class="market-skill-list-wrap"><table class="market-skill-table" style="width:100%;border-collapse:collapse"><colgroup><col style="width:200px"><col style="width:170px"><col style="width:76px"><col style="width:108px"><col><col style="width:110px"><col style="width:130px"></colgroup><thead><tr><th>名称</th><th>来源</th><th>版本</th><th>分类</th><th>摘要 / 触发词</th><th>校验</th><th>操作</th></tr></thead><tbody>${list.map(marketSkillRowHtml).join("")}</tbody></table></div>`;
+}
+
 function marketSourceRowHtml(s) {
   if (!s || s.type === "builtin") return '<div class="alm-item" style="padding:6px 8px"><b>内置 Skill 包</b> <span class="pill ok">官方</span> <span class="alm-hint">本机安装包自带（只读，不联网）</span></div>';
   return `<div class="alm-item" style="padding:6px 8px;display:flex;gap:6px;align-items:center;flex-wrap:wrap"><b>${esc(s.id)}</b><span class="pill muted">${esc(s.type)}</span><span class="mono" style="flex:1;word-break:break-all">${esc(s.url)}</span><span class="pill ${s.enabled ? "ok" : "muted"}">${s.enabled ? "已启用" : "默认关闭"}</span><button class="btn" data-src-toggle="${esc(s.id)}">${s.enabled ? "停用" : "启用"}</button><button class="btn danger" data-src-del="${esc(s.id)}">移除</button></div>`;
 }
 
 async function renderSkillMarketTab(body, st) {
-  const mst = state.marketLib || (state.marketLib = { q: "", cat: "", showSources: false, testUrl: "", testResult: null, sources: null, data: null, err: "" });
-  body.innerHTML = `<div class="alm-toolbar" style="gap:6px;flex-wrap:wrap"><input data-mk-search id="marketQ" placeholder="搜索 Skill 市场（名称/摘要/触发词）" value="${esc(mst.q || "")}" style="min-width:220px"><button class="btn" data-mk-refresh id="marketRefresh">刷新</button><button class="btn" id="marketSrcToggle">市场源管理</button></div>
+  const mst = state.marketLib || (state.marketLib = { q: "", cat: "", showSources: false, testUrl: "", testResult: null, sources: null, data: null, err: "", view: "card" });
+  if (!mst.view) mst.view = "card";
+  body.innerHTML = `<div class="alm-toolbar" style="gap:6px;flex-wrap:wrap"><input data-mk-search id="marketQ" placeholder="搜索 Skill 市场（名称/摘要/触发词）" value="${esc(mst.q || "")}" style="min-width:220px;flex:1 1 260px"><button class="btn" data-mk-refresh id="marketRefresh">刷新</button><button class="btn" id="marketSrcToggle">市场源管理</button></div>
     <div id="marketSrcBox" style="display:none"></div>
     <div id="marketCatChips" class="alm-toolbar" style="gap:4px;flex-wrap:wrap;margin:6px 0"></div>
+    <div class="alm-toolbar alm-viewbar" id="marketViewBar" style="gap:6px;flex-wrap:wrap"></div>
     <div id="marketGrid"><div class="market-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px">${'<div class="alm-item" style="height:120px"><div class="alm-hint">加载骨架…</div></div>'.repeat(4)}</div></div>`;
   const gridEl = () => body.querySelector("#marketGrid");
   const chipsEl = () => body.querySelector("#marketCatChips");
@@ -2493,6 +2522,20 @@ async function renderSkillMarketTab(body, st) {
       await load(false);
     } catch (e) { toast("卸载失败：" + (e.message || e), true); }
   };
+  // 1.6.0-fixed-r3：市场卡片/列表双视图切换条（与 ALM 统一视图条一致）
+  const paintViewBar = () => {
+    const vb = body.querySelector("#marketViewBar");
+    if (!vb) return;
+    const view = mst.view === "list" ? "list" : "card";
+    vb.innerHTML = `<button class="btn ${view === "card" ? "primary" : ""}" data-mk-view="card" aria-pressed="${view === "card" ? "true" : "false"}">卡片视图</button><button class="btn ${view === "list" ? "primary" : ""}" data-mk-view="list" aria-pressed="${view === "list" ? "true" : "false"}">列表视图</button><span class="hint">当前：${view === "list" ? "列表视图" : "卡片视图"}（两视图同一数据/状态/操作，切换保留筛选）</span>`;
+    vb.querySelectorAll("[data-mk-view]").forEach((b) => (b.onclick = () => {
+      const next = b.dataset.mkView === "list" ? "list" : "card";
+      if ((mst.view === "list" ? "list" : "card") === next) return;
+      mst.view = next;
+      paintViewBar();
+      paintGrid(mst.data || { items: [] });
+    }));
+  };
   const paintGrid = (data) => {
     const q = String(mst.q || "").trim().toLowerCase();
     const items = ((data && data.items) || []).filter((x) => {
@@ -2501,9 +2544,11 @@ async function renderSkillMarketTab(body, st) {
       return [x.name, x.summary, x.category, ...(x.triggers || []), x.sourceId].some((v) => String(v || "").toLowerCase().includes(q));
     });
     paintChips(data || { items: [] });
+    paintViewBar();
     const g = gridEl();
     if (!g) return;
-    g.innerHTML = marketSkillGridHtml(items) + ((data && (data.warnings || []).length) ? `<div class="alm-hint" style="margin-top:8px">提示：${esc((data.warnings || []).slice(0, 4).join("；"))}</div>` : "");
+    const viewBody = mst.view === "list" ? marketSkillListHtml(items) : marketSkillGridHtml(items);
+    g.innerHTML = viewBody + ((data && (data.warnings || []).length) ? `<div class="alm-hint" style="margin-top:8px">提示：${esc((data.warnings || []).slice(0, 4).join("；"))}</div>` : "");
     g.querySelectorAll("[data-mk-install]").forEach((b) => (b.onclick = () => doInstall(b.dataset.mkInstall, b.dataset.mkSrc, b.dataset.mkEntry || b.dataset.mkInstall)));
     g.querySelectorAll("[data-mk-uninstall]").forEach((b) => (b.onclick = () => doUninstall(b.dataset.mkUninstall)));
   };
@@ -2658,12 +2703,12 @@ async function renderSkillLocalTab(body, st) {
           const triggers = (x.triggers || []).slice(0, 4).map((t) => `<span class="pill muted">${esc(t)}</span>`).join(" ");
           return `<tr class="skill-row" data-name="${esc(x.name)}" data-scope="${esc(x.scope)}" data-status="${esc(x.status)}">
             <td><input type="checkbox" class="skill-check" data-name="${esc(x.name)}" ${selSet.has(x.name) ? "checked" : ""} title="选择"></td>
-            <td><b class="skill-name" style="overflow-wrap:anywhere" title="${esc(x.name)}">${esc(x.name)}</b> <span class="pri p${esc(String(x.level))}">${esc(lv)}</span></td>
-            <td><div style="display:flex;flex-wrap:wrap;gap:5px;align-items:center"><span class="pill ${x.status === "active" ? "ok" : "muted"}">${esc(x.status)}</span><span class="pill ${x.scope === "project" ? "warn" : "muted"}">${esc(where)}</span>${skillBadgeHtml(x)}${syncN ? `<span class="pill ok">${syncN} 宿主</span>` : '<span class="pill muted">未同步</span>'}</div></td>
-            <td class="hint" title="${esc(x.description || "")}">${esc(x.summary || x.description || "（无描述）")}</td>
-            <td class="hint" title="触发词">${triggers || "—"}</td>
-            <td class="hint" style="white-space:nowrap">recall=${lc.recall ? "✓" : "✗"} · get=${lc.get ? "✓" : "✗"}</td>
-            <td><div class="rowMenu" data-name="${esc(x.name)}" data-scope="${esc(x.scope)}" data-status="${esc(x.status)}" data-project="${esc(x.projectId || "")}">
+            <td class="sk-name"><b class="skill-name" title="${esc(x.name)}">${esc(x.name)}</b> <span class="pri p${esc(String(x.level))}">${esc(lv)}</span></td>
+            <td class="cell-clamp1"><div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center"><span class="pill ${x.status === "active" ? "ok" : "muted"}">${esc(x.status)}</span><span class="pill ${x.scope === "project" ? "warn" : "muted"}">${esc(where)}</span>${skillBadgeHtml(x)}${syncN ? `<span class="pill ok">${syncN} 宿主</span>` : '<span class="pill muted">未同步</span>'}</div></td>
+            <td><div class="cell-clamp2" title="${esc(x.description || "")}">${esc(x.summary || x.description || "（无描述）")}</div></td>
+            <td class="sk-trig hint" title="触发词">${triggers || "—"}</td>
+            <td class="sk-self hint">recall=${lc.recall ? "✓" : "✗"} · get=${lc.get ? "✓" : "✗"}</td>
+            <td class="sk-ops"><div class="rowMenu" data-name="${esc(x.name)}" data-scope="${esc(x.scope)}" data-status="${esc(x.status)}" data-project="${esc(x.projectId || "")}">
               <button type="button" class="rowMenuBtn" aria-haspopup="true" aria-expanded="false">操作 ▾</button>
               <div class="rowMenuList" hidden>
                 <button type="button" data-act="preview">预览</button>
@@ -2691,7 +2736,7 @@ async function renderSkillLocalTab(body, st) {
       <button class="btn ${st.scope === "global" ? "primary" : ""}" data-scope="global">全局级</button>
       <button class="btn ${st.scope === "project" ? "primary" : ""}" data-scope="project">项目级</button>
       <button class="btn ${st.candidates ? "primary" : ""}" data-cand="1">候选池</button>
-      <input id="libQ" placeholder="名称 / 描述 / 触发词" value="${esc(st.q)}" style="width:160px">
+      <input id="libQ" placeholder="名称 / 描述 / 触发词" value="${esc(st.q)}" style="flex:1 1 220px;min-width:200px">
       <select id="libLevel"><option value="">全部等级</option>${["p0", "p1", "p2"].map((l) => `<option value="${l}" ${st.level === l ? "selected" : ""}>${l.toUpperCase()}</option>`).join("")}</select>
       <select id="libStatus"><option value="">全部状态</option>${["active", "candidate", "rejected", "retired"].map((v) => `<option value="${v}" ${st.status === v ? "selected" : ""}>${v}</option>`).join("")}</select>
       <button class="btn" id="libQuery">查询</button>
@@ -2702,7 +2747,7 @@ async function renderSkillLocalTab(body, st) {
       <button class="btn" id="libSelAll">全选</button>
       <button class="btn" id="libSelInv">反选</button>
       <span id="libSelCount" class="hint">已选 ${selectedCount} 项</span>
-      <select id="libBulkAct" class="select">
+      <select id="libBulkAct" class="select" style="min-width:180px">
         <option value="">批量操作…</option>
         <option value="enable">启用（唤出）</option>
         <option value="disable">停用（归档）</option>
@@ -2714,7 +2759,7 @@ async function renderSkillLocalTab(body, st) {
         <option value="reject">拒绝</option>
       </select>
       <button class="btn primary" id="libBulkGo">执行批量</button>
-      <button class="btn" id="libSyncAll">同步当前作用域</button>
+      <button class="btn" id="libSyncAll" style="margin-left:auto">同步当前作用域</button>
     </div>`;
   const viewBarHtml = `<div class="alm-toolbar" id="libViewBar" style="gap:6px;flex-wrap:wrap"><button class="btn ${view === "card" ? "primary" : ""}" data-lib-view="card" aria-pressed="${view === "card" ? "true" : "false"}">卡片视图</button><button class="btn ${view === "list" ? "primary" : ""}" data-lib-view="list" aria-pressed="${view === "list" ? "true" : "false"}">列表视图</button><span id="libViewMode" class="hint">当前：${view === "list" ? "列表视图" : "卡片视图"}（两视图同一数据/状态/操作，切换保留勾选）</span></div>`;
   const recallHtml = `<div class="alm-hint" style="margin-top:12px">召回测试（与 hook/插件同算法；P2 不自动召回；P0 常驻索引始终可用）</div>
@@ -4422,7 +4467,7 @@ async function showPanel(name) {
     } else if (name === "插件管理") {
       const [cfg, rt] = await Promise.all([api("/api/config"), api("/api/runtime")]);
       const autoGui = !cfg.params || cfg.params.autoGui !== false;
-      const port = rt.port || 8784;
+      const port = (window.location && window.location.port ? Number(window.location.port) : 0) || rt.guiPort || rt.publicPort || 8784;
       body.innerHTML = `
         <div class="alm-item"><b>GUI 自启</b><p>宿主启动时是否自动拉起 GUI（autoGui）</p><label><input type="checkbox" id="plAuto" ${autoGui ? "checked" : ""}> 开启自动启动</label></div>
         <div class="alm-item"><b>项目记忆归属</b><p>按文件夹名整理；无路径的项目标记为孤儿</p><button class="btn" id="plOrganize">一键重命名项目记忆归属</button></div>
@@ -5395,6 +5440,10 @@ bootstrapAuth().then((ok) => {
   if (impFile) impFile.addEventListener("change", onImportFile);
   refreshP0Badge();
   upgradeUI();
+  syncAlmTopHeight();
+  if (typeof ResizeObserver === "function") {
+    try { const topEl = document.querySelector(".top"); if (topEl) new ResizeObserver(syncAlmTopHeight).observe(topEl); } catch {}
+  }
   const patrolTpl = document.getElementById("patrolTpl");
   if (patrolTpl && patrolTpl.parentElement !== document.body) document.body.appendChild(patrolTpl);
   enableColumnResize();

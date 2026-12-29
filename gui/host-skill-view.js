@@ -46,13 +46,14 @@
         </div>`;
   }
   function hostSkillRowHtml(x, selSet) {
-    return `<tr class="host-skill-row" data-host="${hsvEsc(x.host)}" data-name="${hsvEsc(x.name)}"><td>${hostSkillCheckHtml(x, selSet)}</td><td><b>${hsvEsc(x.name)}</b></td><td class="host-skill-tags">${hostSkillTagsHtml(x)}</td><td>${x.category ? `<span class="pill muted">${hsvEsc(x.category)}</span>` : ""}</td><td class="hint">${hsvEsc(x.description || "（无描述）")}</td><td class="hint mono">${hsvEsc(x.dir || "")}</td><td class="host-skill-actions"><div style="display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap">${hostSkillActionsHtml(x)}</div></td></tr>`;
+    return `<tr class="host-skill-row" data-host="${hsvEsc(x.host)}" data-name="${hsvEsc(x.name)}"><td>${hostSkillCheckHtml(x, selSet)}</td><td class="cell-clamp1"><b title="${hsvEsc(x.name)}">${hsvEsc(x.name)}</b></td><td class="host-skill-tags cell-clamp1">${hostSkillTagsHtml(x)}</td><td class="cell-clamp1">${x.category ? `<span class="pill muted">${hsvEsc(x.category)}</span>` : ""}</td><td class="host-skill-desc"><div class="cell-clamp2" title="${hsvEsc(x.description || "（无描述）")}">${hsvEsc(x.description || "（无描述）")}</div></td><td class="hint mono cell-clamp1" title="${hsvEsc(x.dir || "")}">${hsvEsc(x.dir || "")}</td><td class="host-skill-actions"><div style="display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap">${hostSkillActionsHtml(x)}</div></td></tr>`;
   }
   function renderHostSkillView(items, view, selSet) {
     const list = Array.isArray(items) ? items : [];
     if (view === "list") {
       const rows = list.length ? list.map((x) => hostSkillRowHtml(x, selSet)).join("") : `<tr class="host-skill-empty"><td colspan="7" class="hint" style="padding:20px;text-align:center;color:#94a3b8">${HOST_SKILL_EMPTY}</td></tr>`;
-      return `<table class="host-skill-list" id="hostList" style="width:100%;border-collapse:collapse"><thead><tr><th>选</th><th>名称</th><th>状态</th><th>类别</th><th>描述</th><th>目录</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`;
+      // 1.6.0-fixed-r3：统一 ALM 表格列宽（描述自适应 + 两行截断；目录单行省略）
+      return `<div class="host-skill-table-wrap"><table class="host-skill-list" id="hostList" style="width:100%;border-collapse:collapse"><colgroup><col style="width:34px"><col style="width:200px"><col style="width:132px"><col style="width:96px"><col><col style="width:220px"><col style="width:150px"></colgroup><thead><tr><th>选</th><th>名称</th><th>状态</th><th>类别</th><th>描述</th><th>目录</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`;
     }
     const cards = list.length ? list.map((x) => hostSkillCardHtml(x, selSet)).join("") : `<div class="hint host-skill-empty" style="padding:20px;text-align:center;color:#94a3b8">${HOST_SKILL_EMPTY}</div>`;
     return `<div class="skill-cards" id="hostCards" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:12px">${cards}</div>`;

@@ -55,12 +55,12 @@ try {
   const thead = (indexHtml.match(/<div class="table-wrap">[\s\S]*?<thead>([\s\S]*?)<\/thead>/) || [])[1] || "";
   const thTags = [...thead.matchAll(/<th\b[^>]*>/g)].map((m) => m[0]);
   const htmlDefaults = thTags.map((t) => { const m = t.match(/width:(\d+)px/); return m ? m[1] + "px" : ""; });
-  const iHost = indexHtml.indexOf('script src="host-skill-view.js?v=1600"');
-  const iSkill = indexHtml.indexOf('script src="skill-layout.js?v=1600"');
-  const iCol = indexHtml.indexOf('script src="col-widths.js?v=1600"');
-  const iApp = indexHtml.indexOf('script src="app.js?v=1516"');
+  const iHost = indexHtml.indexOf('script src="host-skill-view.js?v=1601"');
+  const iSkill = indexHtml.indexOf('script src="skill-layout.js?v=1601"');
+  const iCol = indexHtml.indexOf('script src="col-widths.js?v=1601"');
+  const iApp = indexHtml.indexOf('script src="app.js?v=1601"');
   const deconstruct = "const { bindColumnResize: colBindColumnResize } = globalThis.ColWidths;";
-  check("静态·默认列宽/加载/入口/处理链：index.html 记忆表 thead 为 8 列且初始宽度（40/92/62/74/118/空/104/118px）=== DEFAULT_WIDTHS；加载顺序 host-skill-view.js → skill-layout.js → col-widths.js → app.js?v=1516（索引递增）；app.js 解构行 bindColumnResize；enableColumnResize 仅 return colBindColumnResize({ document, window })（app.js 不再含 grip.onmousedown/grip.ondblclick/旧直接 localStorage 列宽读写/Math.max(40, startW）；模块内含 bindColumnResize、窗口外松开终止（ev.buttons === 0 → up(); return;）、window blur 清理（win.addEventListener(\"blur\", up) / removeEventListener）、双击恢复 COL_DEFAULT_WIDTHS[i] || \"\"、storage try/catch 安全获取",
+  check("静态·默认列宽/加载/入口/处理链：index.html 记忆表 thead 为 8 列且初始宽度（40/92/62/74/118/空/104/118px）=== DEFAULT_WIDTHS；加载顺序 host-skill-view.js → skill-layout.js → col-widths.js → app.js?v=1601（索引递增）；app.js 解构行 bindColumnResize；enableColumnResize 仅 return colBindColumnResize({ document, window })（app.js 不再含 grip.onmousedown/grip.ondblclick/旧直接 localStorage 列宽读写/Math.max(40, startW）；模块内含 bindColumnResize、窗口外松开终止（ev.buttons === 0 → up(); return;）、window blur 清理（win.addEventListener(\"blur\", up) / removeEventListener）、双击恢复 COL_DEFAULT_WIDTHS[i] || \"\"、storage try/catch 安全获取",
     thTags.length === 8 && JSON.stringify(htmlDefaults) === JSON.stringify([...C.DEFAULT_WIDTHS]) && iHost >= 0 && iSkill > iHost && iCol > iSkill && iApp > iCol && app.includes(deconstruct) &&
     app.includes("function enableColumnResize() {") && app.includes("return colBindColumnResize({ document, window });") &&
     !app.includes("grip.onmousedown") && !app.includes("grip.ondblclick") && !app.includes("colLoadWidths") && !app.includes("colSaveWidths") && !app.includes("colApplyWidths") && !app.includes("colClampWidth") &&

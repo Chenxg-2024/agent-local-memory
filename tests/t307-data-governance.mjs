@@ -10,7 +10,7 @@ import { repoRootOf } from "../engine/project-paths.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PROJECT = repoRootOf(join(HERE, ".."));
-const OUT = join(PROJECT, "output");
+const OUT = join(PROJECT, "docs", "reviews", "1.6.0-fixed-r2", "evidence");
 let fail = 0;
 const check = (name, ok, detail = "") => { console.log((ok ? "PASS" : "FAIL") + "  " + name + (detail ? "  :: " + String(detail).slice(0, 240) : "")); if (!ok) fail++; };
 const readJson = (f) => JSON.parse(readFileSync(join(OUT, f), "utf8"));
